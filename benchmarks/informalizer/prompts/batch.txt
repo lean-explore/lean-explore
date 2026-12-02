@@ -11,7 +11,7 @@
 * **Output Format:** For each name listed under "Declarations to Describe", in the order listed, write a line `### ` followed by the full name exactly as listed, then the description on the following lines in this exact format:
   **{{informal_name}}.** {{informal_description}}
 
-  Where {{informal_name}} is a concise name for the concept (e.g., "Fundamental Theorem of Calculus", "Associativity of Addition", "Continuous Function") and {{informal_description}} is the full informal description. Describe every listed name once. Provide only these sections, with no preamble or explanation about your process.
+  Where {{informal_name}} is a concise name for the concept (e.g., "Fundamental Theorem of Calculus", "Associativity of Addition", "Continuous Function") and {{informal_description}} is the full informal description. Describe every listed name once. End each description with a line containing only `<!-- END DESCRIPTION -->`. Provide only these sections, with no preamble or explanation about your process.
 
 **Declarations to Describe:**
 {items}

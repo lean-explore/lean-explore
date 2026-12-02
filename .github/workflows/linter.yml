@@ -55,3 +55,6 @@ jobs:
 
       - name: Run tests
         run: make test
+
+      - name: Test informalization benchmark
+        run: python -m pytest benchmarks/informalizer/tests -q

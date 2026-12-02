@@ -39,18 +39,23 @@ from benchmarks.informalizer.client import (
     Request,
     parse_temperature,
     run_requests,
+    usable,
 )
 from benchmarks.informalizer.comparisons import bootstrap_interval, default_pairs
 from benchmarks.informalizer.dry_run import add_dry_run_arguments, write_estimate
 from benchmarks.informalizer.inputs import read_jsonl, write_jsonl
-from benchmarks.informalizer.judge import DEFAULT_JUDGE, load_arms
+from benchmarks.informalizer.judge import EVALUATION_EFFORT, load_arms
 from benchmarks.informalizer.lean_check import LeanWorker, reference_path
 from benchmarks.informalizer.sample import PROVED_KINDS, load_order
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_FORMALIZER = "anthropic/claude-sonnet-5.5"
+"""A family that wrote none of the descriptions, and a model stronger than the
+judge, since its theorems must elaborate against Mathlib."""
+
 PROMPT_PATH = Path(__file__).parent / "prompts" / "formalize.txt"
-_LEAN_BLOCK = re.compile(r"```lean\s*\n(.*?)```", re.DOTALL)
+_LEAN_BLOCK = re.compile(r"```(?:lean4?)?[ \t]*\n(.*?)```", re.DOTALL)
 
 
 def round_trip_sample(statements: Path, selection: dict, size: int, seed: int) -> list:
@@ -69,16 +74,16 @@ def formalize_request(arm: str, name: str, module: str, description: str) -> Req
 
 
 def candidate_theorem(content: str | None) -> str | None:
-    """The theorem in an answer, without imports or `open` lines."""
+    """The theorem in an answer, without imports.
+
+    Lines such as `open Filter` stay: BEq+ keeps the text before the theorem,
+    and the statement may need them to elaborate.
+    """
     if not content:
         return None
     blocks = _LEAN_BLOCK.findall(content)
     code = blocks[-1] if blocks else content
-    lines = [
-        line
-        for line in code.splitlines()
-        if not line.startswith(("import ", "open ", "set_option "))
-    ]
+    lines = [line for line in code.splitlines() if not line.startswith("import ")]
     code = "\n".join(lines).strip()
     code = re.sub(r"^lemma\b", "theorem", code, flags=re.MULTILINE)
     return code if "theorem" in code else None
@@ -99,28 +104,48 @@ def _start_worker(mathlib: str, reference: str, timeout: int) -> None:
 
 
 def _check(task: dict) -> dict:
-    """Typecheck one candidate and run BEq+ against its reference."""
+    """Typecheck one candidate and run BEq+ against its reference.
+
+    A Lean server failure is recorded as an error, so that one bad check does
+    not stop the others and is checked again on the next run.
+    """
     assert _worker is not None
     result = dict(task)
     reference = reference_theorem(task["name"])
-    result["reference_typechecks"] = _worker.typechecks(reference)
-    candidate = task["candidate"]
-    result["typechecks"] = candidate is not None and _worker.typechecks(candidate)
-    result["equivalent"] = bool(
-        result["typechecks"]
-        and result["reference_typechecks"]
-        and _worker.equivalent(reference, candidate)
-    )
+    try:
+        result["reference_typechecks"] = _worker.typechecks(reference)
+        candidate = task["candidate"]
+        result["typechecks"] = candidate is not None and _worker.typechecks(candidate)
+        result["equivalent"] = bool(
+            result["typechecks"]
+            and result["reference_typechecks"]
+            and _worker.equivalent(reference, candidate)
+        )
+    except Exception as error:  # The REPL can fail in many ways; record them.
+        result.update(
+            reference_typechecks=False,
+            typechecks=False,
+            equivalent=False,
+            error=repr(error),
+        )
     return result
 
 
+def _task_key(task: dict) -> tuple:
+    """What a Lean result depends on: the arm, the name and the candidate."""
+    return (task["arm"], task["name"], task["candidate"])
+
+
 def check_all(tasks: list[dict], arguments: argparse.Namespace) -> list[dict]:
-    """Run the Lean checks in parallel, resuming from ``lean.jsonl``."""
+    """Run the Lean checks in parallel and return one result per task.
+
+    Results in ``lean.jsonl`` are reused when the arm, the name and the
+    candidate all match and the check did not fail; anything else is checked.
+    """
     path = arguments.out / "lean.jsonl"
-    done = {
-        (r["arm"], r["name"]): r for r in (read_jsonl(path) if path.exists() else [])
-    }
-    pending = [t for t in tasks if (t["arm"], t["name"]) not in done]
+    earlier = read_jsonl(path) if path.exists() else []
+    done = {_task_key(r): r for r in earlier if "error" not in r}
+    pending = [t for t in tasks if _task_key(t) not in done]
     reference = reference_path(arguments.out / "reference")
     context = multiprocessing.get_context("spawn")
     with (
@@ -132,14 +157,20 @@ def check_all(tasks: list[dict], arguments: argparse.Namespace) -> list[dict]:
         path.open("a", encoding="utf-8") as stream,
     ):
         for result in pool.imap_unordered(_check, pending):
-            done[(result["arm"], result["name"])] = result
+            done[_task_key(result)] = result
             stream.write(json.dumps(result, ensure_ascii=False) + "\n")
             stream.flush()
-    return list(done.values())
+    errors = sum("error" in done[_task_key(task)] for task in tasks)
+    if errors:
+        logger.warning("%d Lean checks failed; run again to check them", errors)
+    return [done[_task_key(task)] for task in tasks]
 
 
 def summarize(results: list[dict], sample_size: int, pairs: list[str]) -> dict:
-    """Rates per arm over the whole sample, and paired differences."""
+    """Rates per arm over the sampled theorems whose reference elaborates.
+
+    A theorem an arm left undescribed counts as not formalized.
+    """
     by_arm: dict[str, dict[str, dict]] = {}
     for result in results:
         if result["reference_typechecks"]:
@@ -149,6 +180,7 @@ def summarize(results: list[dict], sample_size: int, pairs: list[str]) -> dict:
         values = list(entries.values())
         summary["arms"][arm] = {
             "checked": len(values),
+            "described": sum(not v.get("undescribed") for v in values),
             "formalized": sum(v["candidate"] is not None for v in values),
             "typechecks": float(np.mean([v["typechecks"] for v in values])),
             "equivalent": float(np.mean([v["equivalent"] for v in values])),
@@ -178,13 +210,14 @@ def markdown(summary: dict) -> str:
     lines = [
         f"Theorems in the sample: {summary['sample']}",
         "",
-        "| Arm | Checked | Formalized | Type-checks | BEq+ equivalent |",
-        "| --- | ---: | ---: | ---: | ---: |",
+        "| Arm | Checked | Described | Formalized | Type-checks | BEq+ equivalent |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for arm, values in summary["arms"].items():
         lines.append(
-            f"| {arm} | {values['checked']} | {values['formalized']} | "
-            f"{values['typechecks']:.3f} | {values['equivalent']:.3f} |"
+            f"| {arm} | {values['checked']} | {values['described']} | "
+            f"{values['formalized']} | {values['typechecks']:.3f} | "
+            f"{values['equivalent']:.3f} |"
         )
     lines += ["", "| Comparison | Theorems | Difference | 95% interval |"]
     lines.append("| --- | ---: | ---: | --- |")
@@ -208,10 +241,11 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--size", type=int, default=300)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--formalizer-model", default=DEFAULT_JUDGE)
+    parser.add_argument("--formalizer-model", default=DEFAULT_FORMALIZER)
     parser.add_argument(
         "--formalizer-temperature", type=parse_temperature, default=None
     )
+    parser.add_argument("--formalizer-reasoning-effort", default=EVALUATION_EFFORT)
     parser.add_argument("--concurrency", type=int, default=20)
     parser.add_argument("--mathlib", type=Path, help="Mathlib checkout at the pin")
     parser.add_argument("--workers", type=int, default=4)
@@ -245,23 +279,32 @@ def main() -> None:
         expected = {
             r.key: "theorem candidate : 0 = 0 := by sorry" * 4 for r in requests
         }
-        write_estimate(arguments, requests, expected, arguments.out / "estimate.json")
+        path = arguments.out / "estimate.json"
+        write_estimate(
+            arguments, requests, expected, path, model=arguments.formalizer_model
+        )
         return
     settings = ModelSettings(
-        model=arguments.formalizer_model, temperature=arguments.formalizer_temperature
+        model=arguments.formalizer_model,
+        temperature=arguments.formalizer_temperature,
+        reasoning_effort=arguments.formalizer_reasoning_effort,
     )
     journal = Journal(arguments.out / "journal.jsonl")
     records = asyncio.run(
         run_requests(requests, settings, journal, arguments.concurrency)
     )
-    tasks = [
-        {
-            "arm": key.split(":")[1],
-            "name": key.split(":", 2)[2],
-            "candidate": candidate_theorem(record.get("content")),
-        }
-        for key, record in records.items()
-    ]
+    tasks = []
+    for reference in sample:
+        name = reference["name"]
+        for arm, descriptions in arms.items():
+            if not descriptions.get(name):
+                tasks.append(
+                    {"arm": arm, "name": name, "candidate": None, "undescribed": True}
+                )
+                continue
+            record = records[f"formalize:{arm}:{name}"]
+            candidate = candidate_theorem(record["content"]) if usable(record) else None
+            tasks.append({"arm": arm, "name": name, "candidate": candidate})
     write_jsonl(arguments.out / "candidates.jsonl", tasks)
     if arguments.skip_lean or arguments.mathlib is None:
         logger.info("Wrote %d candidates; Lean checks skipped", len(tasks))

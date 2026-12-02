@@ -2,12 +2,12 @@
 //!
 //! A statement such as `theorem mul_comm' : a * b = b * a` means nothing without the
 //! `variable {G : Type*} [CommGroup G] (a b : G)` line above it. The scope is kept as Lean
-//! keeps it: a stack with one frame per open `namespace` or `section`, each holding the
-//! `open`, `variable`, `universe`, `include`, `omit` and notation commands written in it, and
-//! `end` drops a frame with everything it held. A command that ends in `in` applies only to
-//! the next command.
+//! keeps it: a stack with one frame per open `namespace` or `section` name component, each
+//! holding the `open`, `variable`, `universe`, `include`, `omit` and notation commands written
+//! in it, and `end` drops one frame per component of its name, with everything they held. A
+//! command that ends in `in` applies only to the next command.
 
-use lean_source::{CommandKind, DeclKind, Parsed, Span};
+use lean_source::{Command, CommandKind, DeclKind, Parsed, Span};
 
 /// A top-level declaration with the scope it is read in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,7 +26,12 @@ pub struct Unit {
 
 #[derive(Default)]
 struct Frame {
+    /// The command shown where the frame starts. A dotted name opens one frame per component,
+    /// and only the innermost shows the command.
     header: Option<String>,
+    /// The frame as a command of its own, such as `namespace A` for the first frame of
+    /// `namespace A.B`, shown once an `end` has closed the frames inside it.
+    alone: Option<String>,
     lines: Vec<String>,
 }
 
@@ -47,32 +52,54 @@ impl Walk {
         lines
     }
 
-    /// Records a command that changes the scope, or only the next command if it ends in `in`.
+    /// Records a command that changes the scope, with the `in` prefixes written before it.
     fn scope_line(&mut self, text: &str) {
-        if ends_with_in(text) {
-            self.prefix.push(text.to_string());
-        } else {
-            self.stack
-                .last_mut()
-                .expect("the root frame is never dropped")
-                .lines
-                .push(text.to_string());
-            self.between.push(text.to_string());
+        let mut line = std::mem::take(&mut self.prefix);
+        line.push(text.to_string());
+        let line = line.join("\n");
+        self.stack
+            .last_mut()
+            .expect("the root frame is never dropped")
+            .lines
+            .push(line.clone());
+        self.between.push(line);
+    }
+
+    /// Opens one frame per component of `name`, or one frame if it has none.
+    fn open_frame(&mut self, text: &str, keyword: &str, name: Option<&str>) {
+        self.prefix.clear();
+        self.between.push(text.to_string());
+        let parts = name.map(components).unwrap_or_default();
+        if parts.is_empty() {
+            self.stack.push(Frame {
+                header: Some(text.to_string()),
+                ..Frame::default()
+            });
+            return;
+        }
+        for depth in 1..=parts.len() {
+            self.stack.push(Frame {
+                header: (depth == parts.len()).then(|| text.to_string()),
+                alone: Some(format!("{keyword} {}", parts[..depth].join("."))),
+                lines: Vec::new(),
+            });
         }
     }
 
-    fn open_frame(&mut self, text: &str) {
+    /// Closes one frame per component of `name`, or one frame if it has none.
+    fn close_frame(&mut self, text: &str, name: Option<&str>) {
+        self.prefix.clear();
         self.between.push(text.to_string());
-        self.stack.push(Frame {
-            header: Some(text.to_string()),
-            lines: Vec::new(),
-        });
-    }
-
-    fn close_frame(&mut self, text: &str) {
-        self.between.push(text.to_string());
-        if self.stack.len() > 1 {
-            self.stack.pop();
+        let count = name.map_or(1, |name| components(name).len().max(1));
+        for _ in 0..count {
+            if self.stack.len() > 1 {
+                self.stack.pop();
+            }
+        }
+        if let Some(top) = self.stack.last_mut()
+            && top.header.is_none()
+        {
+            top.header = top.alone.clone();
         }
     }
 
@@ -100,6 +127,35 @@ fn ends_with_in(text: &str) -> bool {
     trimmed.ends_with(" in") || trimmed.ends_with("\nin") || trimmed == "in"
 }
 
+/// The name written after a command's keyword, as in `namespace A.B` or `end A.B`.
+fn written_name(src: &[u8], command: &Command) -> Option<String> {
+    let after = text(src, Span::new(command.head.end, command.range.end));
+    let name = after.split_whitespace().next()?;
+    (!name.starts_with("--") && !name.starts_with("/-")).then(|| name.to_string())
+}
+
+/// The components of a dotted name; `«...»` may hold dots.
+fn components(name: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for c in name.chars() {
+        match c {
+            '«' => escaped = true,
+            '»' => escaped = false,
+            '.' if !escaped => {
+                parts.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        current.push(c);
+    }
+    parts.push(current);
+    parts.retain(|part| !part.is_empty());
+    parts
+}
+
 /// Commands of kind `Other` that change which variables a statement includes.
 fn is_variable_command(head: &str) -> bool {
     matches!(head, "include" | "omit")
@@ -109,7 +165,7 @@ fn is_variable_command(head: &str) -> bool {
 fn is_notation_command(head: &str) -> bool {
     matches!(
         head,
-        "notation" | "infix" | "infixl" | "infixr" | "prefix" | "postfix"
+        "notation" | "notation3" | "infix" | "infixl" | "infixr" | "prefix" | "postfix"
     )
 }
 
@@ -148,19 +204,35 @@ pub fn units(src: &[u8], parsed: &Parsed, wanted: impl Fn(usize) -> bool) -> Vec
     let mut out = Vec::new();
     for command in &parsed.commands {
         let command_text = text(src, command.range).trim_end();
-        match command.kind {
-            CommandKind::Namespace | CommandKind::Section | CommandKind::Mutual => {
-                walk.open_frame(command_text)
+        if command.kind != CommandKind::Declaration && ends_with_in(command_text) {
+            // `set_option ... in` changes nothing a reader needs; any other such command,
+            // `open ... in` or `attribute [local instance] ... in`, belongs to the next one.
+            if command.kind != CommandKind::SetOption {
+                walk.prefix.push(command_text.to_string());
             }
-            CommandKind::End => walk.close_frame(command_text),
+            continue;
+        }
+        match command.kind {
+            CommandKind::Namespace => walk.open_frame(
+                command_text,
+                "namespace",
+                written_name(src, command).as_deref(),
+            ),
+            CommandKind::Section => walk.open_frame(
+                command_text,
+                "section",
+                written_name(src, command).as_deref(),
+            ),
+            CommandKind::Mutual => walk.open_frame(command_text, "mutual", None),
+            CommandKind::End => {
+                walk.close_frame(command_text, written_name(src, command).as_deref())
+            }
             CommandKind::Open | CommandKind::Variable | CommandKind::Universe => {
                 walk.scope_line(command_text)
             }
             CommandKind::Other if is_variable_command(text(src, command.head)) => {
                 walk.scope_line(command_text)
             }
-            // `set_option ... in` sits between an `open ... in` and its declaration.
-            CommandKind::SetOption if ends_with_in(command_text) => {}
             CommandKind::Declaration if is_notation_command(text(src, command.head)) => {
                 walk.scope_line(command_text)
             }

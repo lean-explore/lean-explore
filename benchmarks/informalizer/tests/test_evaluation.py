@@ -7,6 +7,7 @@ import numpy as np
 from benchmarks.informalizer.calibrate import agreement
 from benchmarks.informalizer.comparisons import bootstrap_interval, default_pairs
 from benchmarks.informalizer.judge import (
+    UNDESCRIBED,
     aggregate,
     majority,
     parts_of,
@@ -42,7 +43,22 @@ def test_parts_and_ratings_are_read_strictly():
         "unsupported": "none",
     }
     assert ratings_of('{"ratings": [{"id": "P1", "rating": "match"}]}', PARTS) is None
-    assert ratings_of(rating("match", "match", "odd"), PARTS)["unsupported"] == "major"
+    assert parts_of('{"parts": [{"text": "no id"}, {"id": ["P1"]}]}') is None
+
+
+def test_unusable_ratings_are_rejected_without_crashing():
+    """Odd values make an answer unusable instead of crashing or scoring 0."""
+    assert ratings_of(rating("match", "match", "odd"), PARTS) is None
+    assert ratings_of(rating("match", "none"), PARTS) is None
+    listed = json.dumps({"ratings": [{"id": "P1", "rating": ["match"]}]})
+    assert ratings_of(listed, PARTS) is None
+    claims = json.loads(rating("match", "match"))
+    claims["unsupported"] = ["a claim"]
+    assert ratings_of(json.dumps(claims), PARTS) is None
+    for empty in (None, "", " "):
+        claims["unsupported"] = empty
+        assert ratings_of(json.dumps(claims), PARTS)["unsupported"] == "none"
+    assert ratings_of(rating("Match", "MINOR"), PARTS)["P2"] == "minor"
 
 
 def test_majority_breaks_ties_towards_the_worse_rating():
@@ -64,16 +80,22 @@ def test_scores_follow_leanscorer_levels():
 
 def test_summaries_compare_paired_declarations():
     """Summaries compare paired declarations."""
+
+    def verdict(arm: str, name: str, score: float, majors: int) -> dict:
+        return {
+            "arm": arm,
+            "name": name,
+            "described": True,
+            "score": score,
+            "faithful": score == 1.0,
+            "majors": majors,
+        }
+
     results = [
-        {"arm": "m/per-file", "name": "a", "score": 1.0, "faithful": True, "majors": 0},
-        {"arm": "m/current", "name": "a", "score": 0.5, "faithful": False, "majors": 0},
-        {
-            "arm": "m/per-file",
-            "name": "b",
-            "score": 0.0,
-            "faithful": False,
-            "majors": 1,
-        },
+        verdict("m/per-file", "a", 1.0, 0),
+        verdict("m/current", "a", 0.5, 0),
+        verdict("m/per-file", "b", 0.0, 1),
+        {"arm": "m/current", "name": "b"} | UNDESCRIBED,
     ]
     pairs = default_pairs(["published", "m/current", "m/per-file"])
     assert pairs[-1] == "m/per-file:m/current"
@@ -81,7 +103,11 @@ def test_summaries_compare_paired_declarations():
     assert efforts[-1] == "m-low/current:m-default/current"
     summary = summarize(results, pairs)
     assert summary["arms"]["m/per-file"]["major"] == 0.5
-    assert summary["comparisons"]["m/per-file:m/current"]["declarations"] == 1
+    # An undescribed declaration stays in the mean, as a failure.
+    current = summary["arms"]["m/current"]
+    assert current["judged"] == 2 and current["described"] == 1
+    assert current["score"] == 0.25 and current["major"] == 0.5
+    assert summary["comparisons"]["m/per-file:m/current"]["declarations"] == 2
 
 
 def test_agreement_matches_hand_computed_values():
@@ -100,7 +126,11 @@ def test_candidates_are_cleaned_for_lean():
         "Here it is.\n```lean\nimport Mathlib\nopen Real\n"
         "lemma candidate (x : ℝ) : x = x := by sorry\n```"
     )
-    assert candidate_theorem(answer) == "theorem candidate (x : ℝ) : x = x := by sorry"
+    assert candidate_theorem(answer) == (
+        "open Real\ntheorem candidate (x : ℝ) : x = x := by sorry"
+    )
+    lean4 = "```lean4\ntheorem t : True := by sorry\n```"
+    assert candidate_theorem(lean4) == "theorem t : True := by sorry"
     assert candidate_theorem("no code here") is None
     assert reference_theorem("Nat.cast_pos") == (
         "theorem reference_statement : type_of% @Nat.cast_pos := by sorry"

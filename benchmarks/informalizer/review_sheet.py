@@ -4,8 +4,10 @@ The sheet takes the first declarations of the evaluation order that every run
 described, the same order the judge samples from, so every graded
 description also has a judge verdict to calibrate against. Each declaration
 shows its Lean statement in scope and each description under a letter, in an
-order shuffled per declaration. ``key.json`` maps the letters back to runs,
-and ``grades.csv`` has one row per description to fill in: faithful (0 wrong
+order shuffled per declaration. The key that maps the letters back to runs is
+written outside the sheet's folder, as ``<folder>-key.json`` next to it, so
+that grading does not reveal it. ``grades.csv`` has one row per description to
+fill in: faithful (0 wrong
 or missing something that changes the meaning, 1 loose but readable, 2
 equivalent to the statement) and clear (0 to 2).
 
@@ -97,8 +99,13 @@ def arm_texts(arguments: argparse.Namespace) -> dict[str, dict[str, str]]:
     return arms
 
 
+def key_path(review: Path) -> Path:
+    """Where the key of the sheet in ``review`` is kept: beside that folder."""
+    return review.parent / f"{review.name}-key.json"
+
+
 def write_sheet(out: Path, sections: list[str], key: dict, rows: list) -> None:
-    """Write review.html, key.json and grades.csv."""
+    """Write review.html and grades.csv, and the key beside their folder."""
     out.mkdir(parents=True, exist_ok=True)
     page = (
         "<!doctype html><html><head><meta charset='utf-8'><title>Description review"
@@ -107,7 +114,7 @@ def write_sheet(out: Path, sections: list[str], key: dict, rows: list) -> None:
         + "</body></html>"
     )
     (out / "review.html").write_text(page, encoding="utf-8")
-    (out / "key.json").write_text(json.dumps(key, indent=1) + "\n")
+    key_path(out).write_text(json.dumps(key, indent=1) + "\n")
     with (out / "grades.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         writer.writerow(["name", "letter", "faithful", "clear", "notes"])

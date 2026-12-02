@@ -1,15 +1,21 @@
 """Tests of the journal, the per-file prompt and the cost scoring."""
 
+import os
 from collections import Counter
+from dataclasses import replace
 
+import pytest
 from openai.types import CompletionUsage
 
 from benchmarks.informalizer.arm_per_file import render_batch, render_items
 from benchmarks.informalizer.client import (
     Journal,
+    ModelSettings,
     Request,
+    configure_api_key,
     parse_temperature,
     prompt_digest,
+    run_requests,
     usage_fields,
 )
 from benchmarks.informalizer.estimate_cost import Price, generation_cost
@@ -29,6 +35,25 @@ def test_journal_resumes_only_identical_answered_prompts(tmp_path):
     assert reopened.answered(request)["content"] == "x"
     changed = Request(key="declaration:A", kind="declaration", module="M", prompt="q")
     assert reopened.answered(changed) is None
+
+
+def test_blank_cut_off_and_rejected_answers_are_sent_again(tmp_path):
+    """Only complete answers that the request accepts count as answered."""
+    digest = prompt_digest("p")
+    journal = Journal(tmp_path / "journal.jsonl")
+    request = Request(key="k", kind="rate", module="M", prompt="p")
+    for record in (
+        {"content": "  "},
+        {"content": "half an answ", "finish_reason": "length"},
+    ):
+        journal.append({"key": "k", "prompt_sha256": digest} | record)
+        assert journal.answered(request) is None
+    journal.append({"key": "k", "prompt_sha256": digest, "content": "not json"})
+    assert journal.answered(request) is not None
+    strict = Request(
+        key="k", kind="rate", module="M", prompt="p", accept=lambda c: c.startswith("{")
+    )
+    assert journal.answered(strict) is None
 
 
 def test_usage_reads_openrouter_extras():
@@ -104,3 +129,69 @@ def test_prefix_caching_applies_above_the_provider_minimum():
     price = Price(1.0, 1.0, 0.1, cache_minimum=500)
     assert generation_cost(estimate, price, 0, 600, cached=True) == (4_000 + 600) / 1e6
     assert generation_cost(estimate, price, 0, 400, cached=True) == 10_000 / 1e6
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"model": "another-model"}, {"temperature": 0.9}, {"reasoning_effort": "low"}],
+)
+def test_journal_rejects_changed_settings(tmp_path, changes):
+    """Resuming cannot silently combine different model configurations."""
+    journal = Journal(tmp_path / "journal.jsonl")
+    settings = ModelSettings(model="test", reasoning_effort="none")
+    journal.bind(settings)
+    reopened = Journal(journal.path)
+    reopened.bind(settings)
+    with pytest.raises(ValueError, match="Model settings changed"):
+        reopened.bind(replace(settings, **changes))
+
+
+def test_journal_without_settings_is_not_reused(tmp_path):
+    """Old journals need a separate run directory to preserve their provenance."""
+    journal = Journal(tmp_path / "journal.jsonl")
+    journal.append({"key": "k", "content": "old"})
+    with pytest.raises(ValueError, match="no saved model settings"):
+        journal.bind(ModelSettings())
+
+
+@pytest.mark.asyncio
+async def test_cached_run_needs_no_api_key(tmp_path, monkeypatch):
+    """A complete journal can be assembled without opening an API client."""
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    request = Request(key="k", kind="batch", module="M", prompt="p", max_tokens=50)
+    settings = ModelSettings(model="test")
+    journal = Journal(tmp_path / "journal.jsonl")
+    journal.bind(settings)
+    journal.append(
+        {
+            "key": "k",
+            "content": "answer",
+            "prompt_sha256": prompt_digest("p"),
+            "max_tokens": 50,
+        }
+    )
+    records = await run_requests([request], settings, journal, 1)
+    assert records["k"]["content"] == "answer"
+    assert journal.answered(replace(request, max_tokens=100)) is None
+    assert journal.answered(replace(request, json_output=True)) is None
+
+
+@pytest.mark.asyncio
+async def test_invalid_concurrency_fails_before_client(tmp_path):
+    """Zero concurrency fails instead of hanging before the first answer."""
+    with pytest.raises(ValueError, match="concurrency"):
+        await run_requests([], ModelSettings(), Journal(tmp_path / "j.jsonl"), 0)
+
+
+def test_key_file_accepts_windows_text_without_logging_it(tmp_path, monkeypatch):
+    """A UTF-8 BOM and final newline are stripped from the key file."""
+    key_file = tmp_path / "key.txt"
+    key_file.write_text("test-key\n", encoding="utf-8-sig")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY_FILE", str(key_file))
+    configure_api_key()
+    assert os.environ["OPENROUTER_API_KEY"] == "test-key"
+    key_file.write_text("", encoding="utf-8")
+    monkeypatch.delenv("OPENROUTER_API_KEY")
+    with pytest.raises(ValueError, match="one non-empty key"):
+        configure_api_key()

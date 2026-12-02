@@ -80,14 +80,21 @@ def write_estimate(
     requests: list[Request],
     expected: dict[str, str],
     path: Path,
+    model: str | None = None,
 ) -> dict:
-    """Estimate a run with the command-line settings and write it as JSON."""
+    """Estimate a run with the command-line settings and write it as JSON.
+
+    ``model`` records which model the requests go to, for stages whose model is
+    fixed; generation arms are priced for every model and leave it out.
+    """
     result = estimate(
         requests,
         expected,
         token_counter(arguments.tokenizer),
         (arguments.input_price, arguments.output_price),
     )
+    if model is not None:
+        result["model"] = model
     result["tokenizer"] = arguments.tokenizer or "3.2 characters per token"
     result["prices_per_million"] = {
         "input": arguments.input_price,

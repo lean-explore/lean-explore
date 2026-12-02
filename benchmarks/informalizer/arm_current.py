@@ -24,6 +24,7 @@ from benchmarks.informalizer.client import (
     add_model_arguments,
     model_settings,
     run_requests,
+    usable,
 )
 from benchmarks.informalizer.dry_run import add_dry_run_arguments, write_estimate
 from benchmarks.informalizer.inputs import (
@@ -89,12 +90,12 @@ def current_requests(inputs: Path, limit: int | None) -> list[Request]:
 
 
 def descriptions_from(records: dict[str, dict], kind: str) -> dict[str, str]:
-    """Return the stripped answers of the records of one kind, by name."""
+    """Return the stripped usable answers of the records of one kind, by name."""
     prefix = f"{kind}:"
     return {
         key.removeprefix(prefix): record["content"].strip()
         for key, record in records.items()
-        if key.startswith(prefix) and record.get("content")
+        if key.startswith(prefix) and usable(record)
     }
 
 
@@ -141,6 +142,8 @@ def main() -> None:
         ),
     )
     logger.info("%d of %d declarations described", len(descriptions), len(requests))
+    if len(descriptions) != len(requests):
+        raise SystemExit("Generation incomplete; rerun the same command to retry.")
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ use lean_informal::context::{self, ContextLine};
 use lean_informal::input::{ContextEntry, Knowledge, Target};
 use lean_informal::plan::{Budget, Route, alias_source, plan_file};
 use lean_informal::scope;
+use std::collections::HashSet;
 
 const SOURCE: &str = r#"import Mathlib.Foo
 /-! # Module doc -/
@@ -207,36 +208,197 @@ fn unknown_names_are_left_to_the_fallback() {
 }
 
 #[test]
-fn alias_targets_resolve_from_the_innermost_namespace() {
-    let targets = vec![target("A.B.x", 1, &[]), target("A.y", 1, &[])];
+fn alias_targets_resolve_from_the_namespace_the_alias_is_written_in() {
+    let targets = vec![
+        target("A.B.x", 1, &[]),
+        target("A.y", 1, &[]),
+        target("y", 1, &[]),
+        target("P.q", 1, &[]),
+        target("q", 1, &[]),
+        target("Function.Injective.f", 1, &[]),
+    ];
     let knowledge = knowledge(&targets);
+    let none = HashSet::new();
+    let source = |text: &str, namespace: &str, name: &str| {
+        alias_source(text, namespace, &[], name, &knowledge, &none)
+    };
+    // `open Function` makes `Injective.f` reach `Function.Injective.f`.
     assert_eq!(
-        alias_source("alias z := x", "A.B.z", &knowledge),
+        alias_source(
+            "alias _root_.Function.Injective.g := Injective.f",
+            "Fintype",
+            &["Function".to_string()],
+            "Function.Injective.g",
+            &knowledge,
+            &none
+        ),
+        Some("Function.Injective.f".to_string())
+    );
+    assert_eq!(
+        source("alias z := x", "A.B", "A.B.z"),
         Some("A.B.x".to_string())
     );
     assert_eq!(
-        alias_source("alias z := y", "A.B.z", &knowledge),
+        source("alias z := y", "A.B", "A.B.z"),
         Some("A.y".to_string())
     );
     assert_eq!(
-        alias_source("alias z := Rare.thing", "A.B.z", &knowledge),
+        source("alias z := Rare.thing", "A.B", "A.B.z"),
         Some("Rare.thing".to_string())
     );
+    assert_eq!(source("alias ⟨mp, mpr⟩ := x", "A.B", "A.B.mp"), None);
+    assert_eq!(source("alias z := missing", "A.B", "A.B.z"), None);
     assert_eq!(
-        alias_source("alias ⟨mp, mpr⟩ := x", "A.B.mp", &knowledge),
-        None
-    );
-    assert_eq!(
-        alias_source("alias z := missing", "A.B.z", &knowledge),
-        None
-    );
-    assert_eq!(
-        alias_source(
+        source(
             "@[deprecated (since := \"2026-01-16\")] alias z := x",
-            "A.B.z",
-            &knowledge
+            "A.B",
+            "A.B.z"
         ),
         Some("A.B.x".to_string())
+    );
+    // `alias _root_.r := q` inside `namespace P` reads `q` as `P.q`.
+    assert_eq!(
+        source("alias _root_.r := q", "P", "r"),
+        Some("P.q".to_string())
+    );
+    assert_eq!(
+        source("alias r := _root_.q", "P", "P.r"),
+        Some("q".to_string())
+    );
+    // A protected `P.q` is not reached by the short name `q`.
+    let protected: HashSet<String> = ["P.q".to_string()].into_iter().collect();
+    assert_eq!(
+        alias_source("alias r := q", "P", &[], "P.r", &knowledge, &protected),
+        Some("q".to_string())
+    );
+    assert_eq!(
+        alias_source("alias r := P.q", "P", &[], "P.r", &knowledge, &protected),
+        Some("P.q".to_string())
+    );
+}
+
+const SCOPES: &str = r#"section
+variable {G : Type*} [Group G]
+namespace A.B
+theorem one : True := trivial
+end B
+theorem two : True := trivial
+end A
+theorem three (g : G) : g = g := rfl
+end
+namespace C
+namespace D
+theorem four : True := trivial
+end C.D
+theorem five : True := trivial
+open Bar in
+local notation "𝔹" => Bar.b
+attribute [local instance] Classical.dec in
+scoped[C] notation3 "⨁ " => Sum
+theorem six : True := trivial
+alias ⟨seven, eight⟩ := Iff.rfl
+"#;
+
+#[test]
+fn end_closes_one_frame_per_name_component() {
+    let parsed = lean_source::parse(SCOPES.as_bytes());
+    let units = scope::units(SCOPES.as_bytes(), &parsed, |_| true);
+    let scope_of = |name: &str| {
+        units
+            .iter()
+            .find(|unit| parsed.decls[unit.decl].name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("{name} has no unit"))
+            .scope
+            .clone()
+    };
+    assert_eq!(
+        scope_of("A.B.one"),
+        ["section", "variable {G : Type*} [Group G]", "namespace A.B"]
+    );
+    assert_eq!(
+        scope_of("A.two"),
+        ["section", "variable {G : Type*} [Group G]", "namespace A"]
+    );
+    assert_eq!(
+        scope_of("three"),
+        ["section", "variable {G : Type*} [Group G]"]
+    );
+    assert_eq!(scope_of("C.D.four"), ["namespace C", "namespace D"]);
+    assert!(scope_of("five").is_empty());
+    let six = units
+        .iter()
+        .find(|unit| parsed.decls[unit.decl].name.as_deref() == Some("six"))
+        .unwrap();
+    assert_eq!(
+        six.scope,
+        [
+            "open Bar in\nlocal notation \"𝔹\" => Bar.b",
+            "attribute [local instance] Classical.dec in\nscoped[C] notation3 \"⨁ \" => Sum",
+        ]
+    );
+    assert!(six.prefix.is_empty());
+}
+
+#[test]
+fn both_names_of_an_iff_alias_are_placed() {
+    let targets = vec![target("eight", 20, &[]), target("seven", 20, &[])];
+    let knowledge = knowledge(&targets);
+    let references: Vec<&Target> = targets.iter().collect();
+    let plan = plan_file(
+        "Mathlib/Test.lean",
+        "Mathlib.Test",
+        SCOPES.as_bytes(),
+        &references,
+        &knowledge,
+        &Budget::default(),
+    );
+    assert!(plan.unmatched.is_empty(), "{:?}", plan.unmatched);
+    let names: Vec<&str> = plan.batches[0]
+        .items
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect();
+    assert_eq!(names, ["seven", "eight"]);
+    assert_eq!(
+        plan.batches[0]
+            .excerpt
+            .matches("alias ⟨seven, eight⟩")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn an_anonymous_to_additive_instance_is_the_multiplicative_name() {
+    let source = "@[to_additive] instance : Inhabited (MulAut M) := ⟨1⟩\n";
+    let targets = vec![
+        target("AddAut.instInhabited", 1, &[]),
+        target("MulAut.instInhabited", 1, &[]),
+    ];
+    let knowledge = knowledge(&targets);
+    let references: Vec<&Target> = targets.iter().collect();
+    let plan = plan_file(
+        "Mathlib/Test.lean",
+        "Mathlib.Test",
+        source.as_bytes(),
+        &references,
+        &knowledge,
+        &Budget::default(),
+    );
+    let items = &plan.batches[0].items;
+    let written = items
+        .iter()
+        .find(|i| i.name == "MulAut.instInhabited")
+        .unwrap();
+    assert_eq!(written.kind, "instance");
+    let twin = items
+        .iter()
+        .find(|i| i.name == "AddAut.instInhabited")
+        .unwrap();
+    assert_eq!(twin.kind, "generated");
+    assert_eq!(
+        twin.note.as_deref(),
+        Some("generated by an attribute of MulAut.instInhabited")
     );
 }
 
@@ -291,4 +453,55 @@ fn references_carry_the_scope_and_the_parent_statement() {
     let first = found.iter().find(|r| r.name == "Foo.a").unwrap();
     assert!(first.scope.contains(&"variable (x : G)".to_string()));
     assert_eq!(first.statement, "theorem a : x * 1 = x");
+}
+
+#[test]
+fn oversized_units_use_fallback_without_losing_names_or_scope() {
+    let source = format!(
+        "namespace A\n/-- {} -/\ntheorem huge : True := trivial\nend A\nnamespace B\ntheorem small : True := trivial\nend B\n",
+        "long ".repeat(200)
+    );
+    let targets = vec![target("A.huge", 3, &[]), target("B.small", 6, &[])];
+    let knowledge = knowledge(&targets);
+    let references: Vec<&Target> = targets.iter().collect();
+    let budget = Budget {
+        batch_tokens: 40,
+        ..Budget::default()
+    };
+    let plan = plan_file(
+        "Mathlib/Test.lean",
+        "Mathlib.Test",
+        source.as_bytes(),
+        &references,
+        &knowledge,
+        &budget,
+    );
+    assert_eq!(plan.unmatched.len(), 1);
+    assert_eq!(plan.unmatched[0].name, "A.huge");
+    assert_eq!(plan.batches.len(), 1);
+    assert_eq!(plan.batches[0].items[0].name, "B.small");
+    assert!(plan.batches[0].excerpt.starts_with("namespace B\n"));
+    assert!(!plan.batches[0].excerpt.contains("namespace A"));
+}
+
+#[test]
+fn generated_group_larger_than_item_budget_uses_fallback() {
+    let source = "@[to_additive] theorem mul_t : True := trivial\n";
+    let targets = vec![target("mul_t", 1, &[]), target("add_t", 1, &[])];
+    let knowledge = knowledge(&targets);
+    let references: Vec<&Target> = targets.iter().collect();
+    let budget = Budget {
+        batch_items: 1,
+        ..Budget::default()
+    };
+    let plan = plan_file(
+        "Mathlib/Test.lean",
+        "Mathlib.Test",
+        source.as_bytes(),
+        &references,
+        &knowledge,
+        &budget,
+    );
+    assert!(plan.batches.is_empty());
+    assert_eq!(plan.unmatched.len(), 2);
 }

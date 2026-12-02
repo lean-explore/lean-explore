@@ -37,6 +37,7 @@ from benchmarks.informalizer.client import (
     add_model_arguments,
     model_settings,
     run_requests,
+    usable,
 )
 from benchmarks.informalizer.dry_run import add_dry_run_arguments, write_estimate
 from benchmarks.informalizer.inputs import (
@@ -51,6 +52,11 @@ logger = logging.getLogger(__name__)
 
 BATCH_PROMPT_PATH = Path(__file__).parent / "prompts" / "batch.txt"
 """Template with {items}, {excerpt} and {context}."""
+
+BATCH_MAX_TOKENS = 16_384
+"""Output limit of a batch request. Judged by the published descriptions, 19
+of the 315 planned batches need more than 4,096 tokens, which a provider's
+default could cut off, and the longest about 6,000."""
 
 
 def render_items(items: list[dict]) -> str:
@@ -132,6 +138,7 @@ def batch_requests(plan_directory: Path) -> list[Request]:
             kind="batch",
             module=batch["module"],
             prompt=render_batch(batch, template),
+            max_tokens=BATCH_MAX_TOKENS,
         )
         for batch in read_jsonl(plan_directory / "batches.jsonl")
     ]
@@ -154,7 +161,8 @@ def expected_answers(plan_directory: Path, inputs: Path) -> dict[str, str]:
     expected = {f"fallback:{name}": text for name, text in published.items()}
     for batch in read_jsonl(plan_directory / "batches.jsonl"):
         expected[f"batch:{batch['id']}"] = "\n\n".join(
-            f"### {item['name']}\n{published[item['name']]}" for item in batch["items"]
+            f"### {item['name']}\n{published[item['name']]}\n<!-- END DESCRIPTION -->"
+            for item in batch["items"]
         )
     return expected
 
@@ -166,7 +174,7 @@ def write_answers(records: dict[str, dict], out: Path) -> None:
         (
             {"batch": key.removeprefix("batch:"), "content": record["content"]}
             for key, record in records.items()
-            if key.startswith("batch:") and record.get("content") is not None
+            if key.startswith("batch:") and usable(record)
         ),
     )
     write_jsonl(
@@ -246,6 +254,8 @@ def main() -> None:
     (out / "summary.json").write_text(json.dumps(summary, indent=1) + "\n")
     shutil.copyfile(out / "assembly" / "descriptions.jsonl", out / "descriptions.jsonl")
     logger.info("Assembled: %s", summary["final_assembly"])
+    if any(read_jsonl(out / "assembly" / "missing.jsonl")):
+        raise SystemExit("Generation incomplete; rerun the same command to retry.")
 
 
 if __name__ == "__main__":

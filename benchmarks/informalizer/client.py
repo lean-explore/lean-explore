@@ -12,8 +12,10 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from openai import NOT_GIVEN
@@ -81,6 +83,10 @@ class Request:
     module: str
     prompt: str
     json_output: bool = False
+    max_tokens: int | None = None
+    """Output limit to send; None leaves the provider's default."""
+    accept: Callable[[str], bool] | None = None
+    """Whether an answer can be used; one it rejects is sent again."""
 
 
 def prompt_digest(prompt: str) -> str:
@@ -88,11 +94,22 @@ def prompt_digest(prompt: str) -> str:
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
 
 
+def usable(record: dict) -> bool:
+    """True if a record holds a complete, non-blank answer."""
+    content = record.get("content")
+    return (
+        isinstance(content, str)
+        and bool(content.strip())
+        and record.get("finish_reason") != "length"
+    )
+
+
 class Journal:
     """Append-only record of answered requests.
 
-    A key whose last record has content counts as answered and is not sent
-    again; a key whose last record is an error is retried.
+    A key whose last record holds a usable answer to the same prompt is not
+    sent again. An error, a blank or cut-off answer, or one the request's
+    ``accept`` rejects is sent again.
     """
 
     def __init__(self, path: Path):
@@ -111,11 +128,31 @@ class Journal:
         record = self.records.get(request.key)
         if (
             record is not None
-            and record.get("content") is not None
+            and usable(record)
             and record.get("prompt_sha256") == prompt_digest(request.prompt)
+            and record.get("max_tokens") == request.max_tokens
+            and record.get("json_output", False) == request.json_output
+            and (request.accept is None or request.accept(record["content"]))
         ):
             return record
         return None
+
+    def bind(self, settings: ModelSettings) -> None:
+        """Keep one model configuration per journal, including resumed runs."""
+        path = self.path.with_suffix(".settings.json")
+        expected = asdict(settings)
+        if path.exists():
+            if json.loads(path.read_text(encoding="utf-8")) != expected:
+                raise ValueError(
+                    f"Model settings changed; use a new run directory: {path}"
+                )
+        elif self.records:
+            raise ValueError(
+                "Journal has no saved model settings; "
+                f"use a new run directory: {self.path}"
+            )
+        else:
+            path.write_text(json.dumps(expected, indent=2) + "\n", encoding="utf-8")
 
     def append(self, record: dict) -> None:
         """Add a record and write it through to disk."""
@@ -146,6 +183,8 @@ def request_options(settings: ModelSettings, request: Request) -> dict:
     options: dict = {"extra_body": extra_body}
     if request.json_output:
         options["response_format"] = {"type": "json_object"}
+    if request.max_tokens is not None:
+        options["max_tokens"] = request.max_tokens
     return options
 
 
@@ -158,6 +197,8 @@ async def send(
         "kind": request.kind,
         "module": request.module,
         "model": settings.model,
+        "max_tokens": request.max_tokens,
+        "json_output": request.json_output,
         "prompt_sha256": prompt_digest(request.prompt),
         "started": time.time(),
     }
@@ -183,6 +224,18 @@ async def send(
     return record
 
 
+def configure_api_key() -> None:
+    """Read an optional key file without putting its contents in run artifacts."""
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return
+    filename = os.environ.get("OPENROUTER_API_KEY_FILE")
+    if filename:
+        key = Path(filename).read_text(encoding="utf-8-sig").strip()
+        if not key or any(character.isspace() for character in key):
+            raise ValueError("OPENROUTER_API_KEY_FILE must contain one non-empty key")
+        os.environ["OPENROUTER_API_KEY"] = key
+
+
 async def run_requests(
     requests: list[Request],
     settings: ModelSettings,
@@ -190,6 +243,9 @@ async def run_requests(
     concurrency: int,
 ) -> dict[str, dict]:
     """Send every request that the journal has not answered.
+
+    Requests whose answer is unusable are sent once more before returning; any
+    still unusable are left for the next run.
 
     Args:
         requests: Prompts to send.
@@ -200,6 +256,12 @@ async def run_requests(
     Returns:
         The journal record of every request, by key.
     """
+    if concurrency < 1:
+        raise ValueError("concurrency must be at least 1")
+    journal.bind(settings)
+    if all(journal.answered(request) is not None for request in requests):
+        return {request.key: journal.records[request.key] for request in requests}
+    configure_api_key()
     client = OpenRouterClient()
     semaphore = asyncio.Semaphore(concurrency)
     done = 0
@@ -217,5 +279,16 @@ async def run_requests(
             logger.info("%d requests answered", done)
         return record
 
-    records = await asyncio.gather(*(one(request) for request in requests))
-    return {record["key"]: record for record in records}
+    records: dict[str, dict] = {}
+    pending = requests
+    for attempt in range(2):
+        answers = await asyncio.gather(*(one(request) for request in pending))
+        records.update({record["key"]: record for record in answers})
+        pending = [r for r in pending if journal.answered(r) is None]
+        if not pending:
+            break
+        if attempt == 0:
+            logger.info("Sending %d unusable answers again", len(pending))
+    if pending:
+        logger.warning("%d requests have no usable answer; run again", len(pending))
+    return records

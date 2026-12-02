@@ -85,7 +85,7 @@ fn answers_routes_and_fallbacks_are_combined() {
         ("A.x".to_string(), "ignored".to_string()),
     ]);
     let known = HashMap::from([("Outside.thing".to_string(), "**T.** Known.".to_string())]);
-    let assembly = assemble(&batches, &routes, &responses, &fallback, &known);
+    let assembly = assemble(&batches, &routes, &responses, &fallback, &[], &known);
     let by_name: HashMap<&str, (&str, &str)> = assembly
         .descriptions
         .iter()
@@ -100,4 +100,54 @@ fn answers_routes_and_fallbacks_are_combined() {
     assert_eq!(assembly.missing, ["A.lost", "A.w"]);
     assert_eq!(assembly.invented, 1);
     assert_eq!(assembly.malformed, ["f#1"]);
+}
+
+#[test]
+fn a_route_from_a_target_never_takes_its_old_description() {
+    let batches = vec![batch("f#0", &["A.c"])];
+    let routes = vec![
+        route("A.a", "alias", "A.b"),
+        route("A.b", "alias", "A.c"),
+        route("A.d_assoc", "reassoc", "A.d"),
+    ];
+    let responses = vec![response("f#0", "### A.c\n**C.** New.")];
+    // The context also holds old descriptions of targets.
+    let known = HashMap::from([
+        ("A.b".to_string(), "**B.** Old.".to_string()),
+        ("A.d".to_string(), "**D.** Old.".to_string()),
+    ]);
+    let unmatched = ["A.d".to_string(), "A.u".to_string()];
+    let assembly = assemble(
+        &batches,
+        &routes,
+        &responses,
+        &HashMap::new(),
+        &unmatched,
+        &known,
+    );
+    let by_name: HashMap<&str, &str> = assembly
+        .descriptions
+        .iter()
+        .map(|d| (d.name.as_str(), d.description.as_str()))
+        .collect();
+    assert_eq!(by_name["A.a"], "**C.** New.");
+    assert_eq!(by_name["A.b"], "**C.** New.");
+    assert!(!by_name.contains_key("A.d_assoc"));
+    assert_eq!(assembly.missing, ["A.d", "A.d_assoc", "A.u"]);
+}
+
+#[test]
+fn a_heading_of_another_level_starts_its_own_section() {
+    let answers = extract_answers("### A.x\n**X.** One.\n## A.y\n**Y.** Two.").unwrap();
+    assert_eq!(answers["A.x"], "**X.** One.");
+    assert_eq!(answers["A.y"], "**Y.** Two.");
+}
+
+#[test]
+fn description_end_drops_trailing_commentary() {
+    let answers = extract_answers("### A.x\n**X.** First.\n<!-- END DESCRIPTION -->\nA comment.\n### A.y\n**Y.** Last.\n<!-- END DESCRIPTION -->\nLet me know if you need more.").unwrap();
+    assert_eq!(answers["A.x"], "**X.** First.");
+    assert_eq!(answers["A.y"], "**Y.** Last.");
+    let fenced = extract_answers("```markdown\n### A.x\n**X.** First.\n```\nA comment.").unwrap();
+    assert_eq!(fenced["A.x"], "**X.** First.");
 }

@@ -108,10 +108,16 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
 
 fn knowledge(options: &HashMap<String, String>, targets: Vec<Target>) -> Result<Knowledge, String> {
     let context: Vec<ContextEntry> = read_jsonl(&path_option(options, "context")?)?;
+    let mut by_name = HashMap::new();
+    for target in targets {
+        if let Some(repeated) = by_name.insert(target.name.clone(), target) {
+            return Err(format!("--targets lists {} twice", repeated.name));
+        }
+    }
     Ok(Knowledge {
         context: context.into_iter().map(|e| (e.name.clone(), e)).collect(),
         common: read_names(&path_option(options, "common")?)?,
-        targets: targets.into_iter().map(|t| (t.name.clone(), t)).collect(),
+        targets: by_name,
     })
 }
 
@@ -233,6 +239,12 @@ struct FallbackLine {
     description: String,
 }
 
+/// A line of unmatched.jsonl; only the name is needed.
+#[derive(Deserialize)]
+struct NameLine {
+    name: String,
+}
+
 /// Counts written to assembly.json.
 #[derive(Serialize)]
 struct AssemblySummary {
@@ -256,12 +268,16 @@ fn assemble_answers(options: &HashMap<String, String>) -> Result<(), String> {
             .collect(),
         None => HashMap::new(),
     };
+    let unmatched: Vec<String> = read_jsonl::<NameLine>(&plan_directory.join("unmatched.jsonl"))?
+        .into_iter()
+        .map(|line| line.name)
+        .collect();
     let context: Vec<ContextEntry> = read_jsonl(&path_option(options, "context")?)?;
     let known: HashMap<String, String> = context
         .into_iter()
         .filter_map(|entry| entry.description.map(|text| (entry.name, text)))
         .collect();
-    let assembly = assemble(&batches, &routes, &responses, &fallback, &known);
+    let assembly = assemble(&batches, &routes, &responses, &fallback, &unmatched, &known);
     let mut by_route = BTreeMap::new();
     for description in &assembly.descriptions {
         *by_route.entry(description.route.clone()).or_default() += 1;

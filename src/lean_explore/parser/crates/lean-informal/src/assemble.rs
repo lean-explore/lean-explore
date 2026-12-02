@@ -6,7 +6,7 @@
 //! that no request listed is counted as invented and ignored. Routed names are filled in
 //! afterwards: an alias copies its target's description, and a `reassoc` or `elementwise`
 //! lemma copies its parent's with one sentence added. A route whose source has no description
-//! is reported as missing too.
+//! is reported as missing too, and so is an unmatched target the fallback did not describe.
 
 use crate::plan::{Batch, Route};
 use serde::{Deserialize, Serialize};
@@ -80,7 +80,17 @@ pub fn derive(rule: &str, parent: &str) -> String {
     format!("{parent} {sentence}")
 }
 
-/// The `### Name` sections of an answer, by name. Code fence lines are dropped.
+/// The text of a Markdown heading line of any level, as in `### Name` or `## Name`.
+fn heading(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let level = line.len() - line.trim_start_matches('#').len();
+    let rest = &line[level..];
+    ((1..=6).contains(&level) && rest.starts_with(' ')).then(|| rest.trim())
+}
+
+/// The `### Name` sections of an answer, by name. A heading of another level also starts a
+/// section, so that a name the model set at the wrong level does not end up in the text
+/// above it. Code fence lines are dropped.
 fn sections(content: &str) -> HashMap<String, String> {
     let mut found = HashMap::new();
     let mut current: Option<(String, Vec<&str>)> = None;
@@ -90,9 +100,11 @@ fn sections(content: &str) -> HashMap<String, String> {
         }
     };
     for line in content.lines() {
-        if let Some(header) = line.trim_start().strip_prefix("### ") {
+        if line.trim() == "<!-- END DESCRIPTION -->" || line.trim() == "```" {
             close(current.take());
-            current = Some((header.trim().trim_matches('`').to_string(), Vec::new()));
+        } else if let Some(header) = heading(line) {
+            close(current.take());
+            current = Some((header.trim_matches('`').to_string(), Vec::new()));
         } else if let Some((_, body)) = current.as_mut()
             && !line.trim_start().starts_with("```")
         {
@@ -155,11 +167,13 @@ fn record_model_answers(
 }
 
 /// Resolves routes until no more can be resolved, so that chains such as an alias of a
-/// `reassoc` lemma are followed.
+/// `reassoc` lemma are followed. A route from a target waits for that target's new
+/// description; only a route from outside the targets uses an existing one.
 fn resolve_routes(
     routes: &[Route],
     found: &mut BTreeMap<String, (String, String)>,
     known: &HashMap<String, String>,
+    targets: &HashSet<&str>,
 ) {
     loop {
         let mut progressed = false;
@@ -170,7 +184,11 @@ fn resolve_routes(
             let source = found
                 .get(&route.from)
                 .map(|(text, _)| text.clone())
-                .or_else(|| known.get(&route.from).cloned());
+                .or_else(|| {
+                    (!targets.contains(route.from.as_str()))
+                        .then(|| known.get(&route.from).cloned())
+                        .flatten()
+                });
             if let Some(source) = source {
                 let text = match route.rule.as_str() {
                     "alias" => source,
@@ -194,12 +212,14 @@ fn resolve_routes(
 /// * `responses` - the model's answer to each request.
 /// * `fallback` - descriptions written one declaration at a time, for unmatched targets and
 ///   for names a request missed; a model answer takes precedence.
+/// * `unmatched` - targets the plan left to the per-declaration prompt.
 /// * `known` - existing descriptions of names outside the targets, for aliases of them.
 pub fn assemble(
     batches: &[Batch],
     routes: &[Route],
     responses: &[Response],
     fallback: &HashMap<String, String>,
+    unmatched: &[String],
     known: &HashMap<String, String>,
 ) -> Assembly {
     let mut assembly = Assembly::default();
@@ -210,14 +230,16 @@ pub fn assemble(
             .entry(name.clone())
             .or_insert_with(|| (text.clone(), "fallback".to_string()));
     }
-    resolve_routes(routes, &mut found, known);
-    let wanted = batches
+    let wanted: HashSet<&str> = batches
         .iter()
-        .flat_map(|batch| batch.items.iter().map(|item| &item.name))
-        .chain(routes.iter().map(|route| &route.name));
+        .flat_map(|batch| batch.items.iter().map(|item| item.name.as_str()))
+        .chain(routes.iter().map(|route| route.name.as_str()))
+        .chain(unmatched.iter().map(String::as_str))
+        .collect();
+    resolve_routes(routes, &mut found, known, &wanted);
     for name in wanted {
         if !found.contains_key(name) {
-            assembly.missing.push(name.clone());
+            assembly.missing.push(name.to_string());
         }
     }
     assembly.missing.sort();

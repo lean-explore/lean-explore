@@ -20,13 +20,14 @@ import logging
 from pathlib import Path
 
 from benchmarks.informalizer.inputs import read_jsonl
+from benchmarks.informalizer.review_sheet import key_path
 
 logger = logging.getLogger(__name__)
 
 
 def human_grades(review: Path) -> dict[tuple[str, str], int]:
     """Faithfulness grades by (arm, name), read through the review key."""
-    key = json.loads((review / "key.json").read_text(encoding="utf-8"))
+    key = json.loads(key_path(review).read_text(encoding="utf-8"))
     grades = {}
     with (review / "grades.csv").open(encoding="utf-8") as stream:
         for row in csv.DictReader(stream):

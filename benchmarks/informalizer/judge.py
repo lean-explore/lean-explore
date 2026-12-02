@@ -49,8 +49,12 @@ from benchmarks.informalizer.sample import load_order, reference_text
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_JUDGE = "anthropic/claude-sonnet-5.5"
+DEFAULT_JUDGE = "anthropic/claude-haiku-5.5"
 """A family that wrote none of the compared descriptions."""
+
+EVALUATION_EFFORT = "low"
+"""Reasoning effort of the judge and the translator. Both Anthropic models reason
+at a higher effort unless told otherwise, and Sonnet cannot turn reasoning off."""
 
 PROMPTS = Path(__file__).parent / "prompts"
 SEVERITY = {"match": 0, "none": 0, "minor": 1, "major": 2}
@@ -90,16 +94,22 @@ def decompose_request(reference: dict) -> Request:
         kind="decompose",
         module=reference["module"],
         prompt=prompt,
+        accept=lambda content: parts_of(content) is not None,
     )
 
 
 def parts_of(content: str | None) -> list[dict] | None:
-    """The parts listed in a decomposition answer."""
+    """The parts listed in a decomposition answer, or None if it lists none."""
     value = extract_object(content)
     parts = value.get("parts") if value else None
-    if not isinstance(parts, list) or not parts:
+    if not isinstance(parts, list):
         return None
-    return [part for part in parts if isinstance(part, dict) and "id" in part]
+    found = [
+        part
+        for part in parts
+        if isinstance(part, dict) and isinstance(part.get("id"), str | int)
+    ]
+    return found or None
 
 
 def rate_request(
@@ -123,24 +133,49 @@ def rate_request(
         kind="rate",
         module=reference["module"],
         prompt=prompt,
+        accept=lambda content: ratings_of(content, parts) is not None,
     )
 
 
+PART_LEVELS = ("match", "minor", "major")
+UNSUPPORTED_LEVELS = ("none", "minor", "major")
+
+
+def level(value: object, allowed: tuple[str, ...]) -> str | None:
+    """A rating written as one of the allowed words, or None."""
+    if not isinstance(value, str):
+        return None
+    word = value.strip().lower()
+    return word if word in allowed else None
+
+
 def ratings_of(content: str | None, parts: list[dict]) -> dict | None:
-    """Ratings by part identifier plus ``unsupported``, or None if unusable."""
+    """Ratings by part identifier plus ``unsupported``, or None if unusable.
+
+    An absent or empty ``unsupported`` means no unsupported claim; any other
+    value outside its levels makes the answer unusable, so it is asked again.
+    """
     value = extract_object(content)
     if value is None or not isinstance(value.get("ratings"), list):
         return None
     given = {
-        entry.get("id"): entry.get("rating")
+        entry["id"]: level(entry.get("rating"), PART_LEVELS)
         for entry in value["ratings"]
-        if isinstance(entry, dict)
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str | int)
     }
     ratings = {part["id"]: given.get(part["id"]) for part in parts}
-    if any(rating not in SEVERITY for rating in ratings.values()):
+    if any(rating is None for rating in ratings.values()):
         return None
-    unsupported = value.get("unsupported", "none")
-    ratings["unsupported"] = unsupported if unsupported in SEVERITY else "major"
+    unsupported = value.get("unsupported")
+    if unsupported is None or (
+        isinstance(unsupported, str) and not unsupported.strip()
+    ):
+        ratings["unsupported"] = "none"
+        return ratings
+    found = level(unsupported, UNSUPPORTED_LEVELS)
+    if found is None:
+        return None
+    ratings["unsupported"] = found
     return ratings
 
 
@@ -211,25 +246,45 @@ def verdicts(
     arms: dict[str, dict[str, str]],
     votes: int,
 ) -> list[dict]:
-    """One verdict per arm and declaration that has usable votes."""
+    """One verdict per arm and decomposed declaration.
+
+    A declaration an arm left without a description scores 0 and is not
+    faithful, so that failed requests count against the arm instead of
+    dropping out of its mean. One the judge could not rate is left out.
+    """
     results = []
     for reference in sample:
         name = reference["name"]
-        for arm in arms:
+        if name not in parts:
+            continue
+        for arm, descriptions in arms.items():
+            base = {"arm": arm, "name": name, "kind": reference["kind"]}
+            if not descriptions.get(name):
+                results.append(base | UNDESCRIBED)
+                continue
             usable = [
                 ratings_of(
                     records.get(f"rate:{arm}:{name}:{vote}", {}).get("content"),
-                    parts.get(name, []),
+                    parts[name],
                 )
                 for vote in range(votes)
             ]
             usable = [vote for vote in usable if vote is not None]
             if usable:
-                verdict = aggregate(usable)
-                results.append(
-                    {"arm": arm, "name": name, "kind": reference["kind"]} | verdict
-                )
+                results.append(base | {"described": True} | aggregate(usable))
     return results
+
+
+UNDESCRIBED = {
+    "described": False,
+    "ratings": {},
+    "majors": 0,
+    "minors": 0,
+    "faithful": False,
+    "score": 0.0,
+    "votes": 0,
+}
+"""The verdict on a declaration an arm did not describe."""
 
 
 def summarize(results: list[dict], pairs: list[str]) -> dict:
@@ -242,9 +297,12 @@ def summarize(results: list[dict], pairs: list[str]) -> dict:
         values = list(entries.values())
         summary["arms"][arm] = {
             "judged": len(values),
+            "described": sum(v["described"] for v in values),
             "score": float(np.mean([v["score"] for v in values])),
             "faithful": float(np.mean([v["faithful"] for v in values])),
-            "major": float(np.mean([v["majors"] > 0 for v in values])),
+            "major": float(
+                np.mean([v["majors"] > 0 or not v["described"] for v in values])
+            ),
         }
     for pair in pairs:
         first, second = pair.split(":")
@@ -265,13 +323,14 @@ def summarize(results: list[dict], pairs: list[str]) -> dict:
 def markdown(summary: dict) -> str:
     """Render the summary as Markdown."""
     lines = [
-        "| Arm | Judged | Score | Faithful | Any major problem |",
-        "| --- | ---: | ---: | ---: | ---: |",
+        "| Arm | Judged | Described | Score | Faithful | Major or undescribed |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for arm, values in summary["arms"].items():
         lines.append(
-            f"| {arm} | {values['judged']} | {values['score']:.3f} | "
-            f"{values['faithful']:.3f} | {values['major']:.3f} |"
+            f"| {arm} | {values['judged']} | {values['described']} | "
+            f"{values['score']:.3f} | {values['faithful']:.3f} | "
+            f"{values['major']:.3f} |"
         )
     lines += ["", "| Comparison | Declarations | Score difference | 95% interval |"]
     lines.append("| --- | ---: | ---: | --- |")
@@ -298,6 +357,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--judge-model", default=DEFAULT_JUDGE)
     parser.add_argument("--judge-temperature", type=parse_temperature, default=None)
+    parser.add_argument("--judge-reasoning-effort", default=EVALUATION_EFFORT)
     parser.add_argument("--concurrency", type=int, default=20)
     add_dry_run_arguments(parser)
     return parser.parse_args()
@@ -330,7 +390,8 @@ def dry_run(arguments: argparse.Namespace, sample: list[dict], arms: dict) -> No
         )
         for request in requests
     }
-    write_estimate(arguments, requests, expected, arguments.out / "estimate.json")
+    path = arguments.out / "estimate.json"
+    write_estimate(arguments, requests, expected, path, model=arguments.judge_model)
 
 
 def decompose_all(
@@ -365,7 +426,9 @@ def main() -> None:
         dry_run(arguments, sample, arms)
         return
     settings = ModelSettings(
-        model=arguments.judge_model, temperature=arguments.judge_temperature
+        model=arguments.judge_model,
+        temperature=arguments.judge_temperature,
+        reasoning_effort=arguments.judge_reasoning_effort,
     )
     journal = Journal(arguments.out / "journal.jsonl")
     parts = decompose_all(sample, settings, journal, arguments.concurrency)

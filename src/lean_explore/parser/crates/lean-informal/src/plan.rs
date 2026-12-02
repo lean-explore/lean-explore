@@ -18,6 +18,7 @@ use crate::context::{self, ContextLine};
 use crate::estimate_tokens;
 use crate::input::{Knowledge, Target};
 use crate::scope::{self, Unit, text};
+use lean_source::keywords::Modifier;
 use lean_source::pos::LineIndex;
 use lean_source::{Decl, DeclKind, Parsed, Span};
 use serde::{Deserialize, Serialize};
@@ -116,15 +117,64 @@ struct FileView<'a> {
     parsed: &'a Parsed,
     /// Target name placed at each declaration.
     names: HashMap<usize, &'a str>,
+    /// Namespaces `open` commands make available at each top-level declaration.
+    opens: HashMap<usize, Vec<String>>,
 }
 
-impl FileView<'_> {
+impl<'a> FileView<'a> {
+    fn new(
+        src: &'a [u8],
+        parsed: &'a Parsed,
+        placements: &[Placement],
+        targets: &[&'a Target],
+    ) -> Self {
+        FileView {
+            src,
+            parsed,
+            names: placements
+                .iter()
+                .filter_map(|p| p.decl.map(|decl| (decl, targets[p.target].name.as_str())))
+                .collect(),
+            opens: scope::units(src, parsed, |_| true)
+                .into_iter()
+                .map(|unit| {
+                    let lines: Vec<String> = unit.scope.into_iter().chain(unit.prefix).collect();
+                    (unit.decl, opened(&lines))
+                })
+                .collect(),
+        }
+    }
+
     fn name_of(&self, index: usize) -> String {
         self.names
             .get(&index)
             .map(|name| name.to_string())
             .or_else(|| self.parsed.decls[index].name.clone())
             .unwrap_or_else(|| "the declaration it is attached to".to_string())
+    }
+
+    /// The namespace in effect at the command that starts at or before `offset`.
+    fn namespace_at(&self, offset: u32) -> &str {
+        let commands = &self.parsed.commands;
+        let after = commands.partition_point(|command| command.range.start <= offset);
+        after
+            .checked_sub(1)
+            .and_then(|index| {
+                self.parsed
+                    .namespaces
+                    .get(commands[index].namespace as usize)
+            })
+            .map_or("", String::as_str)
+    }
+
+    /// Names declared `protected` in this file, which a short name does not reach.
+    fn protected(&self) -> HashSet<String> {
+        self.parsed
+            .decls
+            .iter()
+            .filter(|decl| decl.modifiers & Modifier::Protected.bit() != 0)
+            .filter_map(|decl| decl.name.clone())
+            .collect()
     }
 }
 
@@ -147,14 +197,7 @@ pub fn plan_file(
 ) -> FilePlan {
     let parsed = lean_source::parse(src);
     let (placements, mut unmatched) = place(&parsed, src, targets, path);
-    let view = FileView {
-        src,
-        parsed: &parsed,
-        names: placements
-            .iter()
-            .filter_map(|p| p.decl.map(|decl| (decl, targets[p.target].name.as_str())))
-            .collect(),
-    };
+    let view = FileView::new(src, &parsed, &placements, targets);
     let mut unit_items: HashMap<usize, Vec<Item>> = HashMap::new();
     let mut routes = Vec::new();
     for placement in &placements {
@@ -175,6 +218,29 @@ pub fn plan_file(
             }));
         }
     }
+    for unit in &units {
+        let mut opening = unit.scope.clone();
+        opening.extend(unit.prefix.iter().cloned());
+        opening.push(statement(src, &parsed.decls[unit.decl]).to_string());
+        if estimate_tokens(&opening.join("\n")) > budget.batch_tokens
+            || unit_items
+                .get(&unit.decl)
+                .is_some_and(|items| items.len() > budget.batch_items)
+        {
+            unmatched.extend(
+                unit_items
+                    .remove(&unit.decl)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|item| Unmatched {
+                        name: item.name,
+                        path: Some(path.to_string()),
+                        reason: "declaration exceeds the batch budget",
+                    }),
+            );
+        }
+    }
+    let units = scope::units(src, &parsed, |index| unit_items.contains_key(&index));
     let packed = pack(&units, &mut unit_items, &parsed, src, budget);
     let batches = packed
         .into_iter()
@@ -209,14 +275,7 @@ pub struct Reference {
 pub fn references(path: &str, module: &str, src: &[u8], targets: &[&Target]) -> Vec<Reference> {
     let parsed = lean_source::parse(src);
     let (placements, _) = place(&parsed, src, targets, path);
-    let view = FileView {
-        src,
-        parsed: &parsed,
-        names: placements
-            .iter()
-            .filter_map(|p| p.decl.map(|decl| (decl, targets[p.target].name.as_str())))
-            .collect(),
-    };
+    let view = FileView::new(src, &parsed, &placements, targets);
     let tops: HashSet<usize> = placements.iter().map(|p| p.top).collect();
     let units: HashMap<usize, Unit> = scope::units(src, &parsed, |index| tops.contains(&index))
         .into_iter()
@@ -255,11 +314,31 @@ pub fn references(path: &str, module: &str, src: &[u8], targets: &[&Target]) -> 
     out
 }
 
+/// The top-level declaration that holds a declaration. Names one command declares together,
+/// as `alias ⟨a, b⟩ := h` does, share the first of them, which the scope walk reports.
 fn top_of(parsed: &Parsed, mut index: usize) -> usize {
     while let Some(parent) = parsed.decls[index].parent {
         index = parent as usize;
     }
-    index
+    let start = parsed.decls[index].range.start;
+    parsed
+        .decls
+        .iter()
+        .position(|decl| decl.parent.is_none() && decl.range.start == start)
+        .unwrap_or(index)
+}
+
+/// How many `Add`/`add` a name has: of the two names an anonymous `to_additive` instance
+/// leaves at one line, the written one has fewer.
+fn additive_marks(name: &str) -> usize {
+    name.matches("Add").count() + name.matches("add").count()
+}
+
+fn has_attribute(parsed: &Parsed, src: &[u8], decl: &Decl, attribute: &str) -> bool {
+    let (first, end) = decl.attrs;
+    parsed.attrs[first as usize..end as usize]
+        .iter()
+        .any(|attr| text(src, attr.name) == attribute)
 }
 
 /// Finds every target in the file, by name first and then by starting line.
@@ -276,49 +355,57 @@ fn place(
         }
     }
     let lines = line_ranges(parsed, src);
-    let mut claimed = HashSet::new();
     let mut placed: Vec<Option<Placement>> = vec![None; targets.len()];
     for (target, entry) in targets.iter().enumerate() {
         if let Some(&decl) = by_name.get(entry.name.as_str()) {
-            claimed.insert(decl);
-            let top = top_of(parsed, decl);
             placed[target] = Some(Placement {
                 target,
-                top,
+                top: top_of(parsed, decl),
                 decl: Some(decl),
             });
         }
     }
     let mut unmatched = Vec::new();
+    // Targets that start on the first line of an anonymous declaration, by declaration.
+    let mut anonymous: HashMap<usize, Vec<usize>> = HashMap::new();
     for (target, entry) in targets.iter().enumerate() {
         if placed[target].is_some() {
             continue;
         }
-        let at_line = entry.start_line.and_then(|line| containing(&lines, line));
-        placed[target] = match at_line {
-            Some((top, starts_here))
-                if starts_here && parsed.decls[top].name.is_none() && claimed.insert(top) =>
-            {
-                Some(Placement {
+        match entry.start_line.and_then(|line| containing(&lines, line)) {
+            Some((top, true)) if parsed.decls[top].name.is_none() => {
+                anonymous.entry(top).or_default().push(target);
+            }
+            Some((top, _)) => {
+                placed[target] = Some(Placement {
                     target,
-                    top,
-                    decl: Some(top),
+                    top: top_of(parsed, top),
+                    decl: None,
                 })
             }
-            Some((top, _)) => Some(Placement {
-                target,
-                top,
-                decl: None,
+            None => unmatched.push(Unmatched {
+                name: entry.name.clone(),
+                path: Some(path.to_string()),
+                reason: "not found in the source",
             }),
-            None => {
-                unmatched.push(Unmatched {
-                    name: entry.name.clone(),
-                    path: Some(path.to_string()),
-                    reason: "not found in the source",
-                });
-                None
-            }
-        };
+        }
+    }
+    for (top, candidates) in anonymous {
+        let additive = has_attribute(parsed, src, &parsed.decls[top], "to_additive");
+        let written = *candidates
+            .iter()
+            .min_by_key(|&&target| {
+                let marks = additive.then(|| additive_marks(&targets[target].name));
+                (marks, target)
+            })
+            .expect("a group is never empty");
+        for target in candidates {
+            placed[target] = Some(Placement {
+                target,
+                top: top_of(parsed, top),
+                decl: (target == written).then_some(top),
+            });
+        }
     }
     let mut placements: Vec<Placement> = placed.into_iter().flatten().collect();
     placements.sort_by_key(|p| (p.top, p.decl.unwrap_or(usize::MAX), p.target));
@@ -372,7 +459,14 @@ fn classify(view: &FileView, placement: &Placement, name: &str, knowledge: &Know
     }
     if decl.parent.is_none()
         && decl.kind == DeclKind::Alias
-        && let Some(from) = alias_source(text(view.src, decl.range), name, knowledge)
+        && let Some(from) = alias_source(
+            text(view.src, decl.range),
+            view.namespace_at(decl.range.start),
+            view.opens.get(&placement.top).map_or(&[], Vec::as_slice),
+            name,
+            knowledge,
+            &view.protected(),
+        )
     {
         return Role::Route(Route {
             name: name.to_string(),
@@ -412,34 +506,75 @@ fn note(view: &FileView, decl: &Decl) -> Option<String> {
     })
 }
 
+/// The namespaces `open` lines make available, as in `open Function` or `open scoped Real in`.
+fn opened(lines: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in lines.iter().flat_map(|line| line.lines()) {
+        let Some(rest) = line.trim().strip_prefix("open ") else {
+            continue;
+        };
+        for word in rest.split_whitespace() {
+            if word.starts_with('(') || matches!(word, "hiding" | "renaming" | "in") {
+                break;
+            }
+            if word != "scoped" {
+                out.push(word.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// The declaration a plain `alias X := Y` points to, if it has a description.
 ///
-/// `Y` is resolved the way Lean would from inside the alias's namespace: `A.B.Y`, then `A.Y`,
-/// then `Y`. Aliases of the `alias ⟨mp, mpr⟩ := h` form name one direction of an `iff`, which
-/// states something else, and are not copied. The target follows the last `:=`, since an
-/// attribute such as `@[deprecated (since := "...")]` may hold one too.
-pub fn alias_source(source: &str, name: &str, knowledge: &Knowledge) -> Option<String> {
+/// `Y` is resolved the way Lean would from the namespace the alias is written in, `A.B`:
+/// `A.B.Y`, then `A.Y`, then `Y`, then `N.Y` for every namespace `N` in `opens`. A
+/// one-component `Y` does not reach a name in `protected`. Aliases of the
+/// `alias ⟨mp, mpr⟩ := h` form name one direction of an `iff`, which states something else,
+/// and are not copied. The target follows the last `:=`, since an attribute such as
+/// `@[deprecated (since := "...")]` may hold one too.
+pub fn alias_source(
+    source: &str,
+    namespace: &str,
+    opens: &[String],
+    name: &str,
+    knowledge: &Knowledge,
+    protected: &HashSet<String>,
+) -> Option<String> {
     let (written, value) = source.rsplit_once(":=")?;
     let value = value.trim();
     if value.is_empty() || value.contains(char::is_whitespace) || written.contains('⟨') {
         return None;
     }
-    let identifier = value.trim_start_matches("_root_.");
-    let mut namespace = name.rsplit_once('.').map_or("", |(prefix, _)| prefix);
+    if let Some(root) = value.strip_prefix("_root_.") {
+        return (root != name && knowledge.is_described(root)).then(|| root.to_string());
+    }
+    let identifier = value;
+    let short = !identifier.contains('.');
+    let mut namespace = namespace;
     loop {
         let candidate = if namespace.is_empty() {
             identifier.to_string()
         } else {
             format!("{namespace}.{identifier}")
         };
-        if candidate != name && knowledge.is_described(&candidate) {
+        let hidden = short && !namespace.is_empty() && protected.contains(&candidate);
+        if candidate != name && !hidden && knowledge.is_described(&candidate) {
             return Some(candidate);
         }
         if namespace.is_empty() {
-            return None;
+            break;
         }
         namespace = namespace.rsplit_once('.').map_or("", |(prefix, _)| prefix);
     }
+    opens
+        .iter()
+        .map(|open| format!("{open}.{identifier}"))
+        .find(|candidate| {
+            candidate != name
+                && !(short && protected.contains(candidate))
+                && knowledge.is_described(candidate)
+        })
 }
 
 /// The statement of a declaration: the signature of a theorem, everything of the rest.
@@ -475,7 +610,8 @@ fn pack(
         continued.extend(unit.between.iter().cloned());
         continued.push(statement.to_string());
         let addition = continued.join("\n");
-        let tokens = estimate_tokens(&addition);
+        // Parts are joined by a blank line, which counts toward the budget too.
+        let tokens = estimate_tokens(&format!("\n\n{addition}"));
         match current.as_mut() {
             Some(open)
                 if open.tokens + tokens <= budget.batch_tokens
