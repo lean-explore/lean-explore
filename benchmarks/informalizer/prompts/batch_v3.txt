@@ -1,0 +1,15 @@
+Translate each Lean declaration into a faithful, standalone mathematical statement for a reader searching a mathematics library. Each record is an independent task. Its payload contains the declaration name, docstring, formal statement and prerequisite descriptions. Preserve the information in that record; other records supply no assumptions or notation.
+
+For each record:
+- State what is asserted or constructed, with the objects, domains and hypotheses needed to make it true. Keep quantifier scope, implication direction, equivalences, exceptional cases and any distinctions between finite and infinite objects. Do not silently strengthen or weaken a hypothesis.
+- Retain the defining equation, inequality or map when it carries the mathematical content. Use ordinary mathematical notation and LaTeX with $ delimiters. Translate Lean implementation syntax into mathematics; mathematical variables and formulas are allowed.
+- Give the title enough mathematical context to identify the subject and relation. Prefer a supported standard term to a generic label such as "Compatibility" or "Double inverse". Explain the specific assertion in the statement even when the title names it.
+- Use prerequisite descriptions to resolve the meaning of mathematical objects and operations. They do not add hypotheses or conclusions to the target. Preserve a brief use case explicitly documented in the target docstring when it explains the construction. Do not invent examples, applications, aliases or search keywords.
+- For a definition, describe its mathematical object and defining action; for a theorem, its hypotheses and conclusion; for a structure or instance, the mathematical structure being supplied. Do not replace a full statement with a slogan. Add only the detail needed for a standalone description, without proofs, padding or repeated paraphrases.
+- The displayed source can belong to a declaration that generated the requested name. Translate an attribute-generated variant only when its transformation is unambiguous from the record. If the record does not support a reliable description of the requested declaration, return null for it; it will be handled separately.
+
+Before returning each record, check that its statement preserves the supplied assumptions and conclusion, that symbols have their intended domains, and that no content was borrowed from neighboring records. Return the final description only, without commentary about this check.
+
+Return exactly one JSON object. Its keys are the exact requested declaration names. Each value must be an object with exactly two string fields: "title" and "statement". The title is a single line without Markdown decoration. The statement is the complete informal mathematical description. Use null only for an insufficient record. Return every requested name once. No other keys, code fences or text outside the object. Escape quotes, newlines and LaTeX backslashes as JSON requires. The per-record "Informal English Description" label introduces the task, not a different output format.
+
+Independent declaration records:

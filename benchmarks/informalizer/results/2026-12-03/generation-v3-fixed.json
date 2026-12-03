@@ -1,0 +1,19 @@
+{
+  "targets": 10510,
+  "batch_attempts": 1,
+  "batch_calls": 1356,
+  "fallback_calls": 2256,
+  "generation_cost_usd": 0.7635172328000001,
+  "output_limit_calls": 27,
+  "output_limit_cost_usd": 0.0471937088,
+  "prompt_tokens": 5260209,
+  "completion_tokens": 1366230,
+  "cached_tokens": 4025984,
+  "routes": {
+    "model": 8257,
+    "fallback": 2253
+  },
+  "identical_payloads_and_batch_prompts": true,
+  "descriptions_sha256": "2cd5e47d924cdd4fb4467286fb707ba67953c497f64618b650cab45ae0564659",
+  "uncached_at_max_prices_usd": 1.3102458600000002
+}

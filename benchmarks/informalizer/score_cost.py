@@ -1,7 +1,8 @@
 """Compare what each run cost, from its journal.
 
-Every journal line is one API call, retries and failures included, with the
-token counts and the dollar cost that OpenRouter reported for it. Costs are
+Every journal line is one recorded request, with the token counts and the
+dollar cost that OpenRouter reported for it. Internal client retries may not
+be visible in the journal. Costs are
 summed per run, divided by the number of target declarations, and weighted
 back to the whole of Mathlib by stratum: each stratum holds a fifth of
 Mathlib's declarations, and its cost per declaration is measured on the
@@ -76,11 +77,13 @@ def coverage(directory: Path, names: set[str]) -> dict:
     """Count the targets a run described, by route."""
     path = directory / "descriptions.jsonl"
     records = list(read_jsonl(path)) if path.exists() else []
-    described = [r for r in records if r["name"] in names and r["description"]]
+    described = {
+        r["name"]: r for r in records if r["name"] in names and r["description"]
+    }
     return {
         "described": len(described),
         "targets": len(names),
-        "by_route": dict(Counter(record["route"] for record in described)),
+        "by_route": dict(Counter(record["route"] for record in described.values())),
     }
 
 
@@ -96,6 +99,18 @@ def score_run(directory: Path, inputs: Path, selection: dict) -> dict:
         totals["cost_by_stratum"], targets_by_stratum, selection["strata"]
     )
     totals["coverage"] = coverage(directory, {t["name"] for t in targets})
+    reused = totals["coverage"]["by_route"].get("reused-current", 0)
+    totals["cost_scope"] = "incremental" if reused else "standalone"
+    totals["interrupted_records"] = len(
+        list(directory.glob("journal.jsonl.interrupted-*.part"))
+    )
+    totals["cost_complete"] = (
+        totals["calls_without_cost"] == 0 and totals["interrupted_records"] == 0
+    )
+    totals["generation_complete"] = totals["coverage"]["described"] == len(targets)
+    if reused or not totals["cost_complete"] or not totals["generation_complete"]:
+        # Reused answers, missing charges and unfinished work are not free.
+        totals["mathlib_estimate"] = None
     return totals
 
 
@@ -103,19 +118,48 @@ def markdown(results: dict[str, dict]) -> str:
     """Render the runs as one Markdown table."""
     lines = [
         "| Run | Calls | Failed | Input | Cached | Output | Reasoning | Cost | "
-        "$ per 1k declarations | All of Mathlib | Described |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "$ per 1k declarations | All of Mathlib | Described | Cost scope |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | "
+        "---: | ---: | ---: | ---: | --- |",
     ]
     for label, run in results.items():
         cover = run["coverage"]
+        extrapolated = run["mathlib_estimate"]
+        mathlib = (
+            f"${extrapolated:.0f}" if extrapolated is not None else "not estimated"
+        )
+        subtotal = " (subtotal)" if not run.get("cost_complete", True) else ""
         lines.append(
             f"| {label} | {run['calls']:,} | {run['failed']:,} | "
             f"{run['prompt_tokens']:,} | {run['cached_tokens']:,} | "
             f"{run['completion_tokens']:,} | {run['reasoning_tokens']:,} | "
-            f"${run['cost']:.2f} | ${run['cost_per_1000_declarations']:.3f} | "
-            f"${run['mathlib_estimate']:.0f} | "
-            f"{cover['described']:,} / {cover['targets']:,} |"
+            f"${run['cost']:.2f}{subtotal} | "
+            f"${run['cost_per_1000_declarations']:.3f}{subtotal} | "
+            f"{mathlib} | "
+            f"{cover['described']:,} / {cover['targets']:,} | "
+            f"{run.get('cost_scope', 'standalone')} |"
         )
+    if any(run.get("cost_scope") == "incremental" for run in results.values()):
+        lines += [
+            "",
+            "Incremental costs exclude reused baseline answers. "
+            "They are not standalone generation costs; "
+            "Mathlib extrapolation is omitted.",
+        ]
+    if any(not run.get("cost_complete", True) for run in results.values()):
+        lines += [
+            "",
+            "Costs marked subtotal include only reported charges. "
+            "Some request costs are missing or an interrupted journal record "
+            "was recovered; "
+            "Mathlib extrapolation is omitted for those runs.",
+        ]
+    if any(not run.get("generation_complete", True) for run in results.values()):
+        lines += [
+            "",
+            "Runs with incomplete description coverage show spend so far. "
+            "Mathlib extrapolation requires full coverage and is omitted.",
+        ]
     return "\n".join(lines) + "\n"
 
 

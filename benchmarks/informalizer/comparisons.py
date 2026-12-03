@@ -14,8 +14,8 @@ def default_pairs(labels: list[str]) -> list[str]:
     present = set(labels)
     pairs = [f"{label}:published" for label in labels if label != "published"]
     for label in labels:
-        if label.endswith("/per-file"):
-            current = label.removesuffix("/per-file") + "/current"
+        if label.rsplit("/", 1)[-1] in {"per-file", "batched"}:
+            current = label.rsplit("/", 1)[0] + "/current"
             if current in present:
                 pairs.append(f"{label}:{current}")
     for label in labels:
@@ -27,9 +27,32 @@ def default_pairs(labels: list[str]) -> list[str]:
     return pairs
 
 
-def bootstrap_interval(differences: np.ndarray, seed: int = 0) -> tuple[float, float]:
-    """Paired bootstrap 95% interval of a mean difference."""
+def bootstrap_interval(
+    differences: np.ndarray, seed: int = 0, groups: list[str] | None = None
+) -> tuple[float, float]:
+    """Paired 95% interval, resampling whole groups when supplied.
+
+    Cluster draws retain every query variant in the selected group. Replicate
+    means stay weighted by query count, matching the reported point difference.
+    """
+    differences = np.asarray(differences, dtype=float)
+    if (
+        differences.ndim != 1
+        or not len(differences)
+        or not np.isfinite(differences).all()
+    ):
+        raise ValueError("differences must be a non-empty finite vector")
+    if groups is not None and len(groups) != len(differences):
+        raise ValueError("groups must align with differences")
     generator = np.random.default_rng(seed)
-    samples = generator.integers(0, len(differences), (10_000, len(differences)))
-    means = differences[samples].mean(axis=1)
+    if groups is None:
+        samples = generator.integers(0, len(differences), (10_000, len(differences)))
+        means = differences[samples].mean(axis=1)
+    else:
+        indices = {group: index for index, group in enumerate(dict.fromkeys(groups))}
+        membership = np.array([indices[group] for group in groups])
+        totals = np.bincount(membership, weights=differences)
+        sizes = np.bincount(membership)
+        samples = generator.integers(0, len(indices), (10_000, len(indices)))
+        means = totals[samples].sum(axis=1) / sizes[samples].sum(axis=1)
     return float(np.quantile(means, 0.025)), float(np.quantile(means, 0.975))

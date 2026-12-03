@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 from collections.abc import Callable
@@ -20,6 +21,7 @@ from pathlib import Path
 
 from openai import NOT_GIVEN
 
+from benchmarks.informalizer.inputs import atomic_write_text
 from lean_explore.util import OpenRouterClient
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,9 @@ DEFAULT_MODEL = "google/gemini-3-flash-preview"
 
 DEFAULT_TEMPERATURE = 0.3
 """The informalization temperature of the extraction pipeline."""
+
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+"""Reasoning settings supported by this benchmark."""
 
 
 @dataclass(frozen=True)
@@ -40,6 +45,34 @@ class ModelSettings:
     """None sends no temperature, for models that do not accept one."""
     reasoning_effort: str | None = None
     """None sends no reasoning setting, as production does."""
+    provider: str | None = None
+    """Provider to pin, with provider fallbacks disabled."""
+    output_cap: int | None = None
+    """Common output limit overriding individual request defaults."""
+
+    def __post_init__(self) -> None:
+        """Reject invalid configurations before any paid request."""
+        if not self.model.strip():
+            raise ValueError("model must not be empty")
+        if self.temperature is not None and (
+            not math.isfinite(self.temperature) or not 0 <= self.temperature <= 2
+        ):
+            raise ValueError("temperature must be finite and between 0 and 2")
+        if (
+            self.reasoning_effort is not None
+            and self.reasoning_effort not in REASONING_EFFORTS
+        ):
+            raise ValueError(f"Unsupported reasoning effort: {self.reasoning_effort}")
+        if self.provider is not None and (
+            not self.provider.strip() or self.provider != self.provider.strip()
+        ):
+            raise ValueError(
+                "provider must be a non-empty name without outer whitespace"
+            )
+        if self.output_cap is not None and (
+            type(self.output_cap) is not int or self.output_cap < 1
+        ):
+            raise ValueError("output_cap must be a positive integer")
 
 
 def parse_temperature(value: str) -> float | None:
@@ -59,7 +92,15 @@ def add_model_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--reasoning-effort",
         default=None,
+        choices=REASONING_EFFORTS,
         help="OpenRouter reasoning effort; default: the provider's own",
+    )
+    parser.add_argument("--provider", default=None, help="pin one OpenRouter provider")
+    parser.add_argument(
+        "--output-cap",
+        type=int,
+        default=None,
+        help="common output token limit for batches and individual requests",
     )
 
 
@@ -69,6 +110,8 @@ def model_settings(arguments: argparse.Namespace) -> ModelSettings:
         model=arguments.model,
         temperature=arguments.temperature,
         reasoning_effort=arguments.reasoning_effort,
+        provider=getattr(arguments, "provider", None),
+        output_cap=getattr(arguments, "output_cap", None),
     )
 
 
@@ -88,6 +131,22 @@ class Request:
     accept: Callable[[str], bool] | None = None
     """Whether an answer can be used; one it rejects is sent again."""
 
+    def __post_init__(self) -> None:
+        """Output limits must be positive when supplied."""
+        if self.max_tokens is not None and (
+            type(self.max_tokens) is not int or self.max_tokens < 1
+        ):
+            raise ValueError("max_tokens must be a positive integer")
+
+
+def effective_max_tokens(
+    settings: ModelSettings | None, request: Request
+) -> int | None:
+    """Return the limit used for both sending and journal reuse."""
+    if settings is not None and settings.output_cap is not None:
+        return settings.output_cap
+    return request.max_tokens
+
 
 def prompt_digest(prompt: str) -> str:
     """Return the SHA-256 of a prompt."""
@@ -97,6 +156,11 @@ def prompt_digest(prompt: str) -> str:
 def usable(record: dict) -> bool:
     """True if a record holds a complete, non-blank answer."""
     content = record.get("content")
+    if isinstance(content, str):
+        try:
+            content.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
     return (
         isinstance(content, str)
         and bool(content.strip())
@@ -116,12 +180,38 @@ class Journal:
         """Open the journal at ``path``, reading any earlier records."""
         self.path = path
         self.records: dict[str, dict] = {}
+        self.settings: ModelSettings | None = None
+        self._partial_tail: tuple[int, bytes] | None = None
+        self._needs_newline = False
         if path.exists():
-            with path.open(encoding="utf-8") as lines:
-                for line in lines:
+            data = path.read_bytes()
+            lines = data.splitlines(keepends=True)
+            offset = 0
+            for index, line in enumerate(lines):
+                try:
                     if line.strip():
-                        record = json.loads(line)
+                        record = json.loads(line.decode("utf-8"))
                         self.records[record["key"]] = record
+                except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                    incomplete = (
+                        error.reason == "unexpected end of data"
+                        if isinstance(error, UnicodeDecodeError)
+                        else error.pos >= len(error.doc.rstrip())
+                        or error.msg.startswith("Unterminated string")
+                    )
+                    if (
+                        index != len(lines) - 1
+                        or line.endswith(b"\n")
+                        or not line.lstrip().startswith(b"{")
+                        or not incomplete
+                    ):
+                        raise
+                    self._partial_tail = (offset, line)
+                    logger.warning(
+                        "Ignoring interrupted final journal record: %s", path
+                    )
+                offset += len(line)
+            self._needs_newline = bool(data) and not data.endswith(b"\n")
 
     def answered(self, request: Request) -> dict | None:
         """Return the earlier answer to the same prompt, if any."""
@@ -130,35 +220,68 @@ class Journal:
             record is not None
             and usable(record)
             and record.get("prompt_sha256") == prompt_digest(request.prompt)
-            and record.get("max_tokens") == request.max_tokens
+            and record.get("max_tokens") == effective_max_tokens(self.settings, request)
             and record.get("json_output", False) == request.json_output
             and (request.accept is None or request.accept(record["content"]))
         ):
             return record
         return None
 
-    def bind(self, settings: ModelSettings) -> None:
-        """Keep one model configuration per journal, including resumed runs."""
+    def validate_settings(self, settings: ModelSettings) -> None:
+        """Check saved settings without writing or upgrading legacy provenance."""
         path = self.path.with_suffix(".settings.json")
         expected = asdict(settings)
         if path.exists():
-            if json.loads(path.read_text(encoding="utf-8")) != expected:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            # Missing legacy controls mean unknown/uncontrolled, never a pin or cap.
+            for control in ("provider", "output_cap"):
+                saved.setdefault(control, None)
+            if saved != expected:
                 raise ValueError(
                     f"Model settings changed; use a new run directory: {path}"
                 )
-        elif self.records:
+        elif self.records or self._partial_tail is not None:
             raise ValueError(
                 "Journal has no saved model settings; "
                 f"use a new run directory: {self.path}"
             )
-        else:
-            path.write_text(json.dumps(expected, indent=2) + "\n", encoding="utf-8")
+        self.settings = settings
+
+    def bind(self, settings: ModelSettings) -> None:
+        """Keep one model configuration per journal, including resumed runs."""
+        self.validate_settings(settings)
+        path = self.path.with_suffix(".settings.json")
+        if not path.exists():
+            atomic_write_text(path, json.dumps(asdict(settings), indent=2) + "\n")
+        self._repair_tail()
+
+    def _repair_tail(self) -> None:
+        """Archive an interrupted record before an actual run or append."""
+        if self._partial_tail is not None:
+            offset, tail = self._partial_tail
+            with self.path.open("r+b") as stream:
+                stream.seek(offset)
+                if stream.read() != tail:
+                    raise ValueError(
+                        "Journal changed since loading; reopen before writing"
+                    )
+                backup = self.path.with_name(
+                    f"{self.path.name}.interrupted-{time.time_ns()}.part"
+                )
+                backup.write_bytes(tail)
+                stream.truncate(offset)
+            self._partial_tail = None
+            self._needs_newline = False
 
     def append(self, record: dict) -> None:
         """Add a record and write it through to disk."""
-        self.records[record["key"]] = record
+        self._repair_tail()
         with self.path.open("a", encoding="utf-8", newline="\n") as stream:
-            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            if self._needs_newline:
+                stream.write("\n")
+            stream.write(json.dumps(record, ensure_ascii=True) + "\n")
+        self._needs_newline = False
+        self.records[record["key"]] = record
 
 
 def usage_fields(usage: object | None) -> dict:
@@ -180,11 +303,18 @@ def request_options(settings: ModelSettings, request: Request) -> dict:
     extra_body: dict = {"usage": {"include": True}}
     if settings.reasoning_effort is not None:
         extra_body["reasoning"] = {"effort": settings.reasoning_effort}
+    if settings.provider is not None:
+        extra_body["provider"] = {
+            "only": [settings.provider],
+            "allow_fallbacks": False,
+            "require_parameters": True,
+        }
     options: dict = {"extra_body": extra_body}
     if request.json_output:
         options["response_format"] = {"type": "json_object"}
-    if request.max_tokens is not None:
-        options["max_tokens"] = request.max_tokens
+    limit = effective_max_tokens(settings, request)
+    if limit is not None:
+        options["max_tokens"] = limit
     return options
 
 
@@ -197,7 +327,8 @@ async def send(
         "kind": request.kind,
         "module": request.module,
         "model": settings.model,
-        "max_tokens": request.max_tokens,
+        "max_tokens": effective_max_tokens(settings, request),
+        "requested_provider": settings.provider,
         "json_output": request.json_output,
         "prompt_sha256": prompt_digest(request.prompt),
         "started": time.time(),
@@ -216,6 +347,7 @@ async def send(
         record["content"] = choice.message.content if choice else None
         record["finish_reason"] = choice.finish_reason if choice else None
         record["served_model"] = response.model
+        record["served_provider"] = getattr(response, "provider", None)
         record.update(usage_fields(response.usage))
     except Exception as error:  # Recorded and retried on the next run.
         record["content"] = None
@@ -241,23 +373,28 @@ async def run_requests(
     settings: ModelSettings,
     journal: Journal,
     concurrency: int,
+    *,
+    max_attempts: int = 2,
 ) -> dict[str, dict]:
     """Send every request that the journal has not answered.
 
-    Requests whose answer is unusable are sent once more before returning; any
-    still unusable are left for the next run.
+    Unusable answers are retried up to max_attempts total attempts. A single
+    attempt lets a batched caller move directly to individual fallback.
 
     Args:
         requests: Prompts to send.
         settings: Model and sampling settings.
         journal: Journal to resume from and append to.
         concurrency: Most requests in flight at once.
+        max_attempts: Total attempts per request, including the first call.
 
     Returns:
         The journal record of every request, by key.
     """
     if concurrency < 1:
         raise ValueError("concurrency must be at least 1")
+    if type(max_attempts) is not int or max_attempts < 1:
+        raise ValueError("max_attempts must be a positive integer")
     journal.bind(settings)
     if all(journal.answered(request) is not None for request in requests):
         return {request.key: journal.records[request.key] for request in requests}
@@ -281,13 +418,13 @@ async def run_requests(
 
     records: dict[str, dict] = {}
     pending = requests
-    for attempt in range(2):
+    for attempt in range(max_attempts):
         answers = await asyncio.gather(*(one(request) for request in pending))
         records.update({record["key"]: record for record in answers})
         pending = [r for r in pending if journal.answered(r) is None]
         if not pending:
             break
-        if attempt == 0:
+        if attempt + 1 < max_attempts:
             logger.info("Sending %d unusable answers again", len(pending))
     if pending:
         logger.warning("%d requests have no usable answer; run again", len(pending))

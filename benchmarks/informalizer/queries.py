@@ -36,6 +36,13 @@ class BenchmarkQuery:
     bucket: str
     split: str
     answers: dict[str, int] = field(default_factory=dict)
+    group_id: str = ""
+    """Variants of one underlying question share this identifier."""
+
+    @property
+    def bootstrap_group(self) -> str:
+        """Keep explicit groups separate from ungrouped query identifiers."""
+        return f"group:{self.group_id}" if self.group_id else f"query:{self.identifier}"
 
     def hits(self) -> set[str]:
         """Return the answers that count as hits."""
@@ -60,6 +67,7 @@ def _from_record(record: dict) -> BenchmarkQuery:
         bucket=bucket,
         split=record.get("split", ""),
         answers=answers,
+        group_id=str(record.get("group_id") or ""),
     )
 
 
@@ -81,13 +89,22 @@ def load_queries(paths: Iterable[Path]) -> list[BenchmarkQuery]:
         paths: JSON Lines files, or directories such as ``bench/queries``.
 
     Returns:
-        The queries in file order, without duplicates by identifier.
+        The queries in file order, without identical duplicate records.
+
+    Raises:
+        ValueError: An identifier has conflicting text, labels or judgments.
     """
     queries: dict[str, BenchmarkQuery] = {}
     for path in query_files(paths):
         with path.open(encoding="utf-8") as lines:
-            for line in lines:
+            for line_number, line in enumerate(lines, start=1):
                 if line.strip():
                     query = _from_record(json.loads(line))
+                    previous = queries.get(query.identifier)
+                    if previous is not None and previous != query:
+                        raise ValueError(
+                            f"Conflicting query ID {query.identifier!r} "
+                            f"at {path}:{line_number}"
+                        )
                     queries.setdefault(query.identifier, query)
     return list(queries.values())

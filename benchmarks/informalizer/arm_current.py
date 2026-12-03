@@ -107,6 +107,7 @@ def _arguments() -> argparse.Namespace:
     add_model_arguments(parser)
     parser.add_argument("--concurrency", type=int, default=50)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--validate-only", action="store_true")
     add_dry_run_arguments(parser)
     return parser.parse_args()
 
@@ -114,9 +115,16 @@ def _arguments() -> argparse.Namespace:
 def main() -> None:
     """Build every prompt, then estimate or send them."""
     arguments = _arguments()
+    settings = model_settings(arguments)
+    if arguments.concurrency < 1:
+        raise ValueError("concurrency must be at least 1")
     require_parser()
-    arguments.out.mkdir(parents=True, exist_ok=True)
     requests = current_requests(arguments.inputs, arguments.limit)
+    journal = Journal(arguments.out / "journal.jsonl")
+    journal.validate_settings(settings)
+    if arguments.validate_only:
+        return
+    arguments.out.mkdir(parents=True, exist_ok=True)
     write_jsonl(
         arguments.out / "prompts.jsonl",
         ({"key": r.key, "prompt": r.prompt} for r in requests),
@@ -128,8 +136,6 @@ def main() -> None:
         }
         write_estimate(arguments, requests, expected, arguments.out / "estimate.json")
         return
-    settings = model_settings(arguments)
-    journal = Journal(arguments.out / "journal.jsonl")
     records = asyncio.run(
         run_requests(requests, settings, journal, arguments.concurrency)
     )

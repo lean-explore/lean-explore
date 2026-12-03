@@ -2,9 +2,9 @@
 
 BEq+ ("Reliable Evaluation and Benchmarks for Statement Autoformalization",
 EMNLP 2025) decides whether two theorem statements are equivalent by proving
-each from the other in Lean. On ProofNetVerif its precision against human
-labels is 98.0 and its recall 48.3: an equivalence it finds is almost always
-real, and it misses about half, so it ranks systems but understates accuracy.
+each from the other in Lean. Failed proof search does not show that the
+statements differ. Published benchmark performance does not calibrate the
+checker on this sample or guarantee equal false-negative rates across arms.
 
 The benchmark does not copy BEq+. It downloads ``examples/beq_plus.py`` of
 LeanInteract at ``REFERENCE_COMMIT``, checks the file's SHA-256 and imports it

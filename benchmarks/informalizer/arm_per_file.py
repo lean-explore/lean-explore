@@ -222,6 +222,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--batch-tokens", type=int, default=3000)
     parser.add_argument("--batch-items", type=int, default=40)
     parser.add_argument("--context-tokens", type=int, default=1500)
+    parser.add_argument("--validate-only", action="store_true")
     add_dry_run_arguments(parser)
     return parser.parse_args()
 
@@ -229,8 +230,26 @@ def _arguments() -> argparse.Namespace:
 def main() -> None:
     """Plan, then estimate or send, and write the descriptions."""
     arguments = _arguments()
+    settings = model_settings(arguments)
+    if arguments.concurrency < 1:
+        raise ValueError("concurrency must be at least 1")
+    if (
+        min(arguments.batch_tokens, arguments.batch_items) < 1
+        or arguments.context_tokens < 0
+    ):
+        raise ValueError(
+            "batch limits must be positive and context tokens non-negative"
+        )
     require_parser()
     out = arguments.out
+    Journal(out / "journal.jsonl").validate_settings(settings)
+    if arguments.validate_only:
+        if not arguments.planner.is_file():
+            raise ValueError(f"Planner not found: {arguments.planner}")
+        # Planning was already checked by the dry run; this pass validates the
+        # actual resume directory before another arm can spend money.
+        load_targets(arguments.inputs)
+        return
     out.mkdir(parents=True, exist_ok=True)
     plan = run_planner(arguments, out / "plan")
     unmatched = [

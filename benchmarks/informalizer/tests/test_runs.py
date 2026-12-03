@@ -1,5 +1,6 @@
 """Tests of the journal, the per-file prompt and the cost scoring."""
 
+import json
 import os
 from collections import Counter
 from dataclasses import replace
@@ -195,3 +196,35 @@ def test_key_file_accepts_windows_text_without_logging_it(tmp_path, monkeypatch)
     monkeypatch.delenv("OPENROUTER_API_KEY")
     with pytest.raises(ValueError, match="one non-empty key"):
         configure_api_key()
+
+
+def test_reused_answers_do_not_imply_free_standalone_generation(tmp_path):
+    """Baseline reuse reports incremental spend without a Mathlib extrapolation."""
+    from benchmarks.informalizer.score_cost import markdown, score_run
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    (inputs / "targets.jsonl").write_text(
+        json.dumps({"name": "a", "module": "M"}) + "\n"
+    )
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "journal.jsonl").write_text("")
+    (run / "descriptions.jsonl").write_text(
+        json.dumps(
+            {"name": "a", "description": "A description", "route": "reused-current"}
+        )
+        + "\n"
+    )
+    result = score_run(
+        run,
+        inputs,
+        {
+            "files": [{"module": "M", "stratum": 0}],
+            "strata": [{"index": 0, "declarations": 100}],
+        },
+    )
+    assert result["cost"] == 0
+    assert result["cost_scope"] == "incremental"
+    assert result["mathlib_estimate"] is None
+    assert "not estimated" in markdown({"m/batched": result})

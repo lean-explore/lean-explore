@@ -1,0 +1,73 @@
+{
+  "date": "2026-12-03",
+  "dataset_version": "20260714_172516",
+  "mathlib_commit": "aae61ae084c21995ee248964a81e3750ad0db2db",
+  "lean_toolchain": "leanprover/lean4:v4.32.0",
+  "lean_interact": "0.11.6",
+  "beq_reference_commit": "768e18ebcb5c7ec34d308768a785389eeac37798",
+  "beq_reference_sha256": "3981daf6b342b9959c183a55df53818f57cf83dba8c67376105ec2d76d9a80c6",
+  "generation": {
+    "model": "deepseek/deepseek-v4.1-flash",
+    "provider": "deepinfra",
+    "temperature": 0.3,
+    "reasoning_effort": "none",
+    "dependency_context": "frozen published descriptions",
+    "files": 100,
+    "declarations": 10510,
+    "v3_fixed": {
+      "batch_items": 8,
+      "max_prompt_tokens": 6000,
+      "output_cap": 4096,
+      "batch_attempts": 1,
+      "individual_attempts": 2,
+      "reuse_current": false
+    }
+  },
+  "judge": {
+    "model": "anthropic/claude-haiku-5.5",
+    "provider": "anthropic",
+    "temperature": null,
+    "reasoning_effort": "low",
+    "output_cap": 8192,
+    "sample": 500,
+    "votes": 3,
+    "shared_parts": true,
+    "prompt_sha256": {
+      "judge_decompose.txt": "9fb261ab8197bd8900e7483887569d558f294484f2bd22f5d02732627a7ee89b",
+      "judge_rate.txt": "d9c889768dc94adaedafe8a6dd1a532f11957e4f1b3712a074abce4666c2d2b4"
+    },
+    "seed": 0,
+    "human_calibrated": false,
+    "rubric_changed_after_initial_audit": true
+  },
+  "round_trip": {
+    "model": "anthropic/claude-sonnet-5.5",
+    "provider": "anthropic",
+    "temperature": null,
+    "reasoning_effort": "low",
+    "output_cap": 4096,
+    "sample": 100,
+    "selection": "First 100 of the previously frozen seeded 300 written-theorem order, identical across all six arms",
+    "reused_paid_responses": 75,
+    "new_saved_responses": 525,
+    "command_timeout_seconds": 60,
+    "header_timeout_seconds": 900,
+    "lean_python": "3.12.13",
+    "api_resume_python": "3.13.14",
+    "openai_sdk": "3.59.0"
+  },
+  "uncertainty": {
+    "semantic": "paired stratified module bootstrap, equal stratum weight",
+    "lean": "paired theorem bootstrap",
+    "replicates": 10000,
+    "seed": 0,
+    "noninferiority_margin": null
+  },
+  "api_budget": {
+    "authorized_total_usd": 15,
+    "internal_total_usd": 14.95,
+    "concurrent_paid_processes": 1,
+    "sdk_retries": 0,
+    "guard": "Reserve before each request; keep unresolved reservations; reconcile total API usage; check complete paired groups before starting."
+  }
+}

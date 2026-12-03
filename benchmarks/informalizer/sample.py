@@ -8,8 +8,10 @@ gives each fifth of Mathlib's declarations an equal share, as the cost
 weighting does.
 """
 
+import json
 import random
 from collections import defaultdict
+from pathlib import Path
 
 from benchmarks.informalizer.inputs import read_jsonl
 
@@ -57,3 +59,24 @@ def reference_text(reference: dict) -> str:
     """The Lean source a description is judged against, as one block."""
     lines = list(reference["scope"]) + [reference["statement"]]
     return "\n".join(lines)
+
+
+def named_references(statements_path: Path, names_path: Path) -> list[dict]:
+    """Load a frozen ordered sample and reject missing or duplicate names."""
+    names = json.loads(names_path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(names, list)
+        or not names
+        or not all(isinstance(n, str) and n for n in names)
+    ):
+        raise ValueError("Sample names must be a nonempty list of strings")
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate sample names")
+    references = list(read_jsonl(statements_path))
+    by_name = {r["name"]: r for r in references}
+    if len(by_name) != len(references):
+        raise ValueError("Duplicate reference names")
+    missing = set(names) - by_name.keys()
+    if missing:
+        raise ValueError(f"Sample names have no reference: {sorted(missing)}")
+    return [by_name[name] for name in names]

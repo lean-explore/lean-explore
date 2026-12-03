@@ -91,12 +91,12 @@ fn heading(line: &str) -> Option<&str> {
 /// The `### Name` sections of an answer, by name. A heading of another level also starts a
 /// section, so that a name the model set at the wrong level does not end up in the text
 /// above it. Code fence lines are dropped.
-fn sections(content: &str) -> HashMap<String, String> {
-    let mut found = HashMap::new();
+fn sections(content: &str) -> Vec<(String, Option<String>)> {
+    let mut found = Vec::new();
     let mut current: Option<(String, Vec<&str>)> = None;
     let mut close = |section: Option<(String, Vec<&str>)>| {
         if let Some((name, body)) = section {
-            found.insert(name, body.join("\n").trim().to_string());
+            found.push((name, Some(body.join("\n").trim().to_string())));
         }
     };
     for line in content.lines() {
@@ -115,23 +115,99 @@ fn sections(content: &str) -> HashMap<String, String> {
     found
 }
 
-/// The descriptions in a model answer, by name: its `### Name` sections, or else the string
-/// values of its JSON object. None if the answer has neither.
-pub fn extract_answers(content: &str) -> Option<HashMap<String, String>> {
+/// Keeps duplicate JSON keys until their descriptions can be checked for conflicts.
+struct AnswerEntries(Vec<(String, Option<String>)>);
+
+impl<'de> Deserialize<'de> for AnswerEntries {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EntriesVisitor;
+        impl<'de> serde::de::Visitor<'de> for EntriesVisitor {
+            type Value = AnswerEntries;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an object mapping declaration names to descriptions")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut entries = Vec::new();
+                while let Some((name, value)) = map.next_entry::<String, serde_json::Value>()? {
+                    entries.push((
+                        name.trim_matches('`').to_string(),
+                        value.as_str().map(str::to_string),
+                    ));
+                }
+                Ok(AnswerEntries(entries))
+            }
+        }
+        deserializer.deserialize_map(EntriesVisitor)
+    }
+}
+
+fn extract_entries(content: &str) -> Option<Vec<(String, Option<String>)>> {
     let found = sections(content);
     if !found.is_empty() {
         return Some(found);
     }
-    let object = extract_object(content)?;
-    Some(
-        object
-            .into_iter()
-            .filter_map(|(name, value)| {
-                let text = value.as_str()?.to_string();
-                Some((name.trim_matches('`').to_string(), text))
-            })
-            .collect(),
-    )
+    let start = content.find('{')?;
+    let end = content.rfind('}')?;
+    if end < start {
+        return None;
+    }
+    serde_json::from_str::<AnswerEntries>(&content[start..=end])
+        .ok()
+        .map(|entries| entries.0)
+}
+
+/// A conflicting duplicate, including a non-string value, invalidates that name.
+fn unambiguous_answers(
+    entries: impl IntoIterator<Item = (String, Option<String>)>,
+) -> HashMap<String, String> {
+    let mut found: HashMap<String, Option<String>> = HashMap::new();
+    for (name, text) in entries {
+        use std::collections::hash_map::Entry;
+        match found.entry(name) {
+            Entry::Vacant(entry) => {
+                entry.insert(text);
+            }
+            Entry::Occupied(mut entry) => {
+                if entry.get().as_deref().map(str::trim) != text.as_deref().map(str::trim) {
+                    entry.insert(None);
+                }
+            }
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(name, text)| text.map(|text| (name, text)))
+        .collect()
+}
+
+/// The descriptions in a model answer, by name. Conflicting duplicates are omitted.
+/// None if the answer has neither Markdown sections nor a JSON object.
+pub fn extract_answers(content: &str) -> Option<HashMap<String, String>> {
+    extract_entries(content).map(unambiguous_answers)
+}
+
+/// Accepts exact names and the exact annotated spelling used in the request's list.
+/// The aliases belong only to this batch; arbitrary suffixes are never removed.
+fn allowed_headers(batch: &Batch) -> HashMap<String, String> {
+    unambiguous_answers(batch.items.iter().flat_map(|item| {
+        let note = item.note.as_deref().filter(|note| !note.is_empty());
+        let detail = match note {
+            Some(note) => format!("{}; {note}", item.kind),
+            None => item.kind.clone(),
+        };
+        [
+            (item.name.clone(), Some(item.name.clone())),
+            (format!("{} ({detail})", item.name), Some(item.name.clone())),
+        ]
+    }))
 }
 
 fn record_model_answers(
@@ -140,29 +216,37 @@ fn record_model_answers(
     found: &mut BTreeMap<String, (String, String)>,
     assembly: &mut Assembly,
 ) {
-    let by_batch: HashMap<&str, &str> = responses
-        .iter()
-        .map(|response| (response.batch.as_str(), response.content.as_str()))
-        .collect();
+    let by_batch = unambiguous_answers(
+        responses
+            .iter()
+            .map(|response| (response.batch.clone(), Some(response.content.clone()))),
+    );
     for batch in batches {
-        let Some(answers) = by_batch
-            .get(batch.id.as_str())
-            .and_then(|content| extract_answers(content))
+        let Some(entries) = by_batch
+            .get(&batch.id)
+            .and_then(|content| extract_entries(content))
         else {
             assembly.malformed.push(batch.id.clone());
             continue;
         };
+        let allowed = allowed_headers(batch);
+        let unknown: HashSet<&str> = entries
+            .iter()
+            .filter(|(name, _)| !allowed.contains_key(name))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assembly.invented += unknown.len();
+        let answers = unambiguous_answers(entries.into_iter().filter_map(|(name, text)| {
+            allowed
+                .get(&name)
+                .map(|canonical| (canonical.clone(), text))
+        }));
         for item in &batch.items {
             let text = answers.get(&item.name).map(|text| text.trim());
             if let Some(text) = text.filter(|text| !text.is_empty()) {
                 found.insert(item.name.clone(), (text.to_string(), "model".to_string()));
             }
         }
-        let asked: HashSet<&str> = batch.items.iter().map(|i| i.name.as_str()).collect();
-        assembly.invented += answers
-            .keys()
-            .filter(|name| !asked.contains(name.as_str()))
-            .count();
     }
 }
 
@@ -225,17 +309,19 @@ pub fn assemble(
     let mut assembly = Assembly::default();
     let mut found: BTreeMap<String, (String, String)> = BTreeMap::new();
     record_model_answers(batches, responses, &mut found, &mut assembly);
-    for (name, text) in fallback {
-        found
-            .entry(name.clone())
-            .or_insert_with(|| (text.clone(), "fallback".to_string()));
-    }
     let wanted: HashSet<&str> = batches
         .iter()
         .flat_map(|batch| batch.items.iter().map(|item| item.name.as_str()))
         .chain(routes.iter().map(|route| route.name.as_str()))
         .chain(unmatched.iter().map(String::as_str))
         .collect();
+    for (name, text) in fallback {
+        if wanted.contains(name.as_str()) && !text.trim().is_empty() {
+            found
+                .entry(name.clone())
+                .or_insert_with(|| (text.trim().to_string(), "fallback".to_string()));
+        }
+    }
     resolve_routes(routes, &mut found, known, &wanted);
     for name in wanted {
         if !found.contains_key(name) {

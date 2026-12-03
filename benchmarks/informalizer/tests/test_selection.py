@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from benchmarks.informalizer.queries import load_queries
 from benchmarks.informalizer.sample import evaluation_order
 from benchmarks.informalizer.select_files import coverage, select, stratify
@@ -11,6 +13,7 @@ def test_queries_load_in_both_formats(tmp_path):
     """Queries load in both formats."""
     version_one = {
         "id": "a",
+        "group_id": "same-question",
         "query": "sum of squares",
         "bucket": "Natural language",
         "split": "test",
@@ -31,6 +34,8 @@ def test_queries_load_in_both_formats(tmp_path):
     queries = load_queries([tmp_path])
     assert [q.identifier for q in queries] == ["a", "b"]
     assert queries[0].hits() == {"X.y"}
+    assert queries[0].bootstrap_group == "group:same-question"
+    assert queries[1].bootstrap_group == "query:b"
     assert queries[1].bucket == "Real questions"
     assert queries[1].hits() == {"X.w"}
 
@@ -65,3 +70,30 @@ def test_evaluation_order_interleaves_strata():
     order = evaluation_order(references, selection, seed=3)
     assert [r["module"] for r in order] == ["M0", "M1"] * 3
     assert order == evaluation_order(list(reversed(references)), selection, seed=3)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"query": "different"},
+        {"group_id": "another"},
+        {"split": "development"},
+        {"bucket": "Formal"},
+        {"answers": [{"name": "A", "grade": 1}]},
+    ],
+)
+def test_conflicting_query_ids_fail_instead_of_changing_scores(tmp_path, changed):
+    """Duplicate identity cannot silently select different labels or judgments."""
+    record = {
+        "id": "q",
+        "query": "question",
+        "group_id": "g",
+        "split": "test",
+        "bucket": "Natural language",
+        "answers": [{"name": "A", "grade": 3}],
+    }
+    first, second = tmp_path / "first.jsonl", tmp_path / "second.jsonl"
+    first.write_text(json.dumps(record) + "\n")
+    second.write_text("\n" + json.dumps(record | changed) + "\n")
+    with pytest.raises(ValueError, match=r"Conflicting query ID 'q'.*second.jsonl:2"):
+        load_queries([first, second])

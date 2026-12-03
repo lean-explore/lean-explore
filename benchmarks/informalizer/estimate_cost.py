@@ -30,6 +30,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+from benchmarks.informalizer.arm_batched import shared_instructions
 from benchmarks.informalizer.arm_per_file import BATCH_PROMPT_PATH
 from benchmarks.informalizer.dry_run import token_counter
 from lean_explore.extract.informalize.pipeline import PROMPT_PATH
@@ -63,12 +64,18 @@ STAGE_REASONING = (250, 1000)
 """Reasoning tokens per evaluation request: a low and a high guess."""
 
 
-def shared_prefix_tokens(tokenizer: str | None) -> dict[str, int]:
+def shared_prefix_tokens(
+    tokenizer: str | None, prompt_version: str = "v2"
+) -> dict[str, int]:
     """Tokens of the instructions every request of an arm starts with."""
     count = token_counter(tokenizer)
     current = PROMPT_PATH.read_text(encoding="utf-8").split("{name}")[0]
     batch = BATCH_PROMPT_PATH.read_text(encoding="utf-8").split("{items}")[0]
-    return {"current": count(current), "per-file": count(batch)}
+    return {
+        "current": count(current),
+        "per-file": count(batch),
+        "batched": count(shared_instructions(prompt_version)),
+    }
 
 
 def generation_cost(
@@ -148,7 +155,9 @@ def report(arguments: argparse.Namespace) -> str:
         label: json.loads(Path(path).read_text(encoding="utf-8"))
         for label, path in (spec.split("=", 1) for spec in arguments.generation)
     }
-    prefixes = shared_prefix_tokens(arguments.tokenizer)
+    prefixes = shared_prefix_tokens(
+        arguments.tokenizer, getattr(arguments, "batch_prompt_version", "v2")
+    )
     rows, totals = generation_rows(generations, arguments.models, prefixes)
     lines = [
         "Prices: OpenRouter snapshot of 27 November 2026. Token counts are estimates; "
@@ -227,6 +236,9 @@ def _arguments() -> argparse.Namespace:
         help="model of a stage whose dry run records none",
     )
     parser.add_argument("--tokenizer", default=None)
+    parser.add_argument(
+        "--batch-prompt-version", choices=("v2", "v3-text", "v3"), default="v2"
+    )
     parser.add_argument("--out", type=Path, required=True)
     return parser.parse_args()
 

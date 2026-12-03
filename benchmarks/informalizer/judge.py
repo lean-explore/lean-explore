@@ -1,18 +1,15 @@
 """Grade how faithfully each run's descriptions state their declarations.
 
-The method follows LeanScorer (Mathesis, arXiv 2506.07047), which reached an
-F1 of 0.92 against human labels where a single holistic LLM judgment reached
-0.85: the formal statement is the reference, broken into the parts a faithful
-text must state, and each part is rated "match", "minor" or "major" instead of
-the whole text receiving one verdict. Here the parts are written once per
-declaration and shared by every run, so all runs are graded against the same
-checklist. Claims the declaration does not make are rated as one more part.
+Use a shared checklist of mathematical claims, following the decomposition
+approach in LeanScorer (Mathesis, arXiv 2506.07047). Write the checklist once
+per declaration and rate each part as "match", "minor" or "major" for every
+arm. Rate unsupported claims as one more part.
 
-Each rating is repeated ``--votes`` times and the majority kept, ties going to
-the more severe rating; majority voting lifted judge accuracy on exact matches
-from 73% to 93% in "Formal-Informal Mathematical Alignment through and beyond
-Human Annotations" (CIKM 2026, arXiv 2610.31011).
-The judge comes from a model family that wrote none of the descriptions.
+Repeat each rating ``--votes`` times and keep the majority, with ties going
+to the more severe rating. "Formal-Informal Mathematical Alignment through
+and beyond Human Annotations" (arXiv 2610.31011) motivates voting. This
+implementation and rubric have not been calibrated against human grades;
+published judge accuracy does not establish accuracy on these descriptions.
 
 Scores use LeanScorer's levels: a declaration scores 0 with any major problem,
 otherwise 1 halved once per minor one. "Faithful" means every part matches
@@ -44,8 +41,13 @@ from benchmarks.informalizer.client import (
 )
 from benchmarks.informalizer.comparisons import bootstrap_interval, default_pairs
 from benchmarks.informalizer.dry_run import add_dry_run_arguments, write_estimate
-from benchmarks.informalizer.inputs import load_descriptions, load_targets, write_jsonl
-from benchmarks.informalizer.sample import load_order, reference_text
+from benchmarks.informalizer.inputs import (
+    load_descriptions,
+    load_targets,
+    read_jsonl,
+    write_jsonl,
+)
+from benchmarks.informalizer.sample import load_order, named_references, reference_text
 
 logger = logging.getLogger(__name__)
 
@@ -104,12 +106,21 @@ def parts_of(content: str | None) -> list[dict] | None:
     parts = value.get("parts") if value else None
     if not isinstance(parts, list):
         return None
-    found = [
-        part
-        for part in parts
-        if isinstance(part, dict) and isinstance(part.get("id"), str | int)
-    ]
-    return found or None
+    identifiers = []
+    for part in parts:
+        if (
+            not isinstance(part, dict)
+            or not isinstance(part.get("id"), str)
+            or not part["id"].strip()
+            or part["id"] == "unsupported"
+            or part.get("role")
+            not in {"hypothesis", "conclusion", "defined", "parameter", "value"}
+            or not isinstance(part.get("text"), str)
+            or not part["text"].strip()
+        ):
+            return None
+        identifiers.append(part["id"])
+    return parts if parts and len(set(identifiers)) == len(identifiers) else None
 
 
 def rate_request(
@@ -152,26 +163,26 @@ def level(value: object, allowed: tuple[str, ...]) -> str | None:
 def ratings_of(content: str | None, parts: list[dict]) -> dict | None:
     """Ratings by part identifier plus ``unsupported``, or None if unusable.
 
-    An absent or empty ``unsupported`` means no unsupported claim; any other
-    value outside its levels makes the answer unusable, so it is asked again.
+    Require each checklist identifier exactly once and an explicit unsupported
+    rating. Reject incomplete or duplicate answers so they can be retried.
     """
     value = extract_object(content)
     if value is None or not isinstance(value.get("ratings"), list):
         return None
-    given = {
-        entry["id"]: level(entry.get("rating"), PART_LEVELS)
-        for entry in value["ratings"]
-        if isinstance(entry, dict) and isinstance(entry.get("id"), str | int)
-    }
-    ratings = {part["id"]: given.get(part["id"]) for part in parts}
+    listed = value["ratings"]
+    if not all(
+        isinstance(entry, dict) and isinstance(entry.get("id"), str) for entry in listed
+    ):
+        return None
+    identifiers = [entry["id"] for entry in listed]
+    if len(set(identifiers)) != len(identifiers) or set(identifiers) != {
+        part["id"] for part in parts
+    }:
+        return None
+    ratings = {entry["id"]: level(entry.get("rating"), PART_LEVELS) for entry in listed}
     if any(rating is None for rating in ratings.values()):
         return None
     unsupported = value.get("unsupported")
-    if unsupported is None or (
-        isinstance(unsupported, str) and not unsupported.strip()
-    ):
-        ratings["unsupported"] = "none"
-        return ratings
     found = level(unsupported, UNSUPPORTED_LEVELS)
     if found is None:
         return None
@@ -349,6 +360,16 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--files", type=Path, required=True)
     parser.add_argument("--statements", type=Path, required=True)
+    parser.add_argument(
+        "--sample-names",
+        type=Path,
+        help="frozen ordered JSON list; overrides size and seed",
+    )
+    parser.add_argument(
+        "--parts", type=Path, help="reuse a validated shared checklist JSONL"
+    )
+    parser.add_argument("--provider", default="anthropic")
+    parser.add_argument("--output-cap", type=int, default=8192)
     parser.add_argument("--run", action="append", default=[], help="label=directory")
     parser.add_argument("--compare", action="append", default=[], help="label:label")
     parser.add_argument("--out", type=Path, required=True)
@@ -379,8 +400,16 @@ EXPECTED_RATING = json.dumps(
 
 def dry_run(arguments: argparse.Namespace, sample: list[dict], arms: dict) -> None:
     """Estimate both stages, with each statement standing in for its parts."""
-    stand_in = {r["name"]: [{"id": "P1", "text": r["statement"]}] for r in sample}
-    requests = [decompose_request(reference) for reference in sample]
+    stand_in = (
+        load_saved_parts(arguments.parts, sample)
+        if arguments.parts
+        else {r["name"]: [{"id": "P1", "text": r["statement"]}] for r in sample}
+    )
+    requests = (
+        []
+        if arguments.parts
+        else [decompose_request(reference) for reference in sample]
+    )
     requests += rating_requests(sample, stand_in, arms, arguments.votes)
     expected = {
         request.key: (
@@ -414,13 +443,35 @@ def decompose_all(
     return parts
 
 
+def load_saved_parts(path: Path, sample: list[dict]) -> dict[str, list[dict]]:
+    """Read one valid checklist for each sampled declaration, without new calls."""
+    found = {}
+    for row in read_jsonl(path):
+        name = row["name"]
+        parts = parts_of(json.dumps({"parts": row.get("parts")}))
+        if name in found or parts is None:
+            raise ValueError(f"Duplicate or invalid checklist: {name}")
+        found[name] = parts
+    names = {reference["name"] for reference in sample}
+    if not names <= found.keys():
+        raise ValueError("Saved checklist does not cover the sample")
+    return {name: found[name] for name in names}
+
+
 def main() -> None:
     """Decompose, rate, aggregate and summarize."""
     arguments = _arguments()
     arguments.out.mkdir(parents=True, exist_ok=True)
     selection = json.loads(arguments.files.read_text(encoding="utf-8"))
-    sample = load_order(arguments.statements, selection, arguments.seed)
-    sample = sample[: arguments.size]
+    sample = (
+        named_references(arguments.statements, arguments.sample_names)
+        if arguments.sample_names
+        else load_order(arguments.statements, selection, arguments.seed)[
+            : arguments.size
+        ]
+    )
+    if arguments.votes < 1 or not sample:
+        raise ValueError("Require a nonempty sample and positive votes")
     arms = load_arms(arguments)
     if arguments.dry_run:
         dry_run(arguments, sample, arms)
@@ -429,15 +480,31 @@ def main() -> None:
         model=arguments.judge_model,
         temperature=arguments.judge_temperature,
         reasoning_effort=arguments.judge_reasoning_effort,
+        provider=arguments.provider,
+        output_cap=arguments.output_cap,
     )
     journal = Journal(arguments.out / "journal.jsonl")
-    parts = decompose_all(sample, settings, journal, arguments.concurrency)
+    parts = (
+        load_saved_parts(arguments.parts, sample)
+        if arguments.parts
+        else decompose_all(sample, settings, journal, arguments.concurrency)
+    )
+    if len(parts) != len(sample):
+        raise SystemExit("Decomposition incomplete; resume unchanged")
+    write_jsonl(
+        arguments.out / "parts.jsonl",
+        ({"name": name, "parts": value} for name, value in parts.items()),
+    )
     requests = rating_requests(sample, parts, arms, arguments.votes)
     records = asyncio.run(
         run_requests(requests, settings, journal, arguments.concurrency)
     )
     results = verdicts(records, sample, parts, arms, arguments.votes)
     write_jsonl(arguments.out / "results.jsonl", results)
+    if len(results) != len(sample) * len(arms) or any(
+        r["described"] and r["votes"] != arguments.votes for r in results
+    ):
+        raise SystemExit("Judging incomplete; resume unchanged")
     summary = summarize(results, arguments.compare or default_pairs(list(arms)))
     summary.update(decomposed=len(parts), sample=len(sample))
     (arguments.out / "judge.json").write_text(json.dumps(summary, indent=1) + "\n")

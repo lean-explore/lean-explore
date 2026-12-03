@@ -1,0 +1,39 @@
+{
+  "historical_cost_usd": 9.43682828,
+  "pilot_cost_usd": 0.0063425712,
+  "baseline_after_pilot_usd": 9.4431708512,
+  "new_settled_ledger_usd": 3.4322651328,
+  "unsettled_reserved_usd": 0.232452,
+  "interrupted_requests": 5,
+  "account_total_usd": 12.881084891,
+  "additional_account_charge_not_in_settled_ledger_usd": 0.005648907000000758,
+  "conservative_total_usd": 13.107887984,
+  "authorized_cap_usd": 15,
+  "stages": {
+    "full": {
+      "calls": 3612,
+      "reused_calls": 0,
+      "new_calls": 3612,
+      "new_cost_usd": 0.7635172328000001,
+      "cutoffs": 27,
+      "missing_cost_records": 0
+    },
+    "judge": {
+      "calls": 1500,
+      "reused_calls": 0,
+      "new_calls": 1500,
+      "new_cost_usd": 0.6093459,
+      "cutoffs": 0,
+      "missing_cost_records": 0
+    },
+    "roundtrip": {
+      "calls": 600,
+      "reused_calls": 75,
+      "new_calls": 525,
+      "new_cost_usd": 2.059402,
+      "cutoffs": 0,
+      "missing_cost_records": 0
+    }
+  },
+  "remaining_cap_usd": 2.1189151089999996
+}

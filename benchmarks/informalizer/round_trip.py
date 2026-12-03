@@ -12,9 +12,9 @@ hypotheses its ``variable`` lines supply are part of the reference.
 
 The sample is the written theorems and lemmas of the evaluation order. The
 translator comes from a family that wrote none of the descriptions and is the
-same for every run, so differences between runs come from the descriptions.
-BEq+ misses about half of true equivalences, which lowers every run alike;
-compare runs, do not read the rates as absolute accuracy.
+same for every run. Results depend on the descriptions, translator, and proof
+search. BEq+ can miss true equivalences, and its false-negative rate need not
+be the same for every arm. Do not read the rates as absolute accuracy.
 
 Usage:
     python -m benchmarks.informalizer.round_trip --inputs inputs \
@@ -46,7 +46,7 @@ from benchmarks.informalizer.dry_run import add_dry_run_arguments, write_estimat
 from benchmarks.informalizer.inputs import read_jsonl, write_jsonl
 from benchmarks.informalizer.judge import EVALUATION_EFFORT, load_arms
 from benchmarks.informalizer.lean_check import LeanWorker, reference_path
-from benchmarks.informalizer.sample import PROVED_KINDS, load_order
+from benchmarks.informalizer.sample import PROVED_KINDS, load_order, named_references
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +91,7 @@ def candidate_theorem(content: str | None) -> str | None:
 
 def reference_theorem(name: str) -> str:
     """The Mathlib declaration's own statement, read from the constant."""
-    return f"theorem reference_statement : type_of% @{name} := by sorry"
+    return f"theorem reference_statement : type_of% @_root_.{name} := by sorry"
 
 
 _worker: LeanWorker | None = None
@@ -112,6 +112,7 @@ def _check(task: dict) -> dict:
     assert _worker is not None
     result = dict(task)
     reference = reference_theorem(task["name"])
+    result["reference_expression"] = reference
     try:
         result["reference_typechecks"] = _worker.typechecks(reference)
         candidate = task["candidate"]
@@ -144,7 +145,12 @@ def check_all(tasks: list[dict], arguments: argparse.Namespace) -> list[dict]:
     """
     path = arguments.out / "lean.jsonl"
     earlier = read_jsonl(path) if path.exists() else []
-    done = {_task_key(r): r for r in earlier if "error" not in r}
+    done = {
+        _task_key(r): r
+        for r in earlier
+        if "error" not in r
+        and r.get("reference_expression") == reference_theorem(r["name"])
+    }
     pending = [t for t in tasks if _task_key(t) not in done]
     reference = reference_path(arguments.out / "reference")
     context = multiprocessing.get_context("spawn")
@@ -236,6 +242,13 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--inputs", type=Path, required=True)
     parser.add_argument("--files", type=Path, required=True)
     parser.add_argument("--statements", type=Path, required=True)
+    parser.add_argument(
+        "--sample-names",
+        type=Path,
+        help="frozen ordered JSON list; overrides size and seed",
+    )
+    parser.add_argument("--provider", default="anthropic")
+    parser.add_argument("--output-cap", type=int, default=4096)
     parser.add_argument("--run", action="append", default=[], help="label=directory")
     parser.add_argument("--compare", action="append", default=[], help="label:label")
     parser.add_argument("--out", type=Path, required=True)
@@ -270,8 +283,12 @@ def main() -> None:
     arguments = _arguments()
     arguments.out.mkdir(parents=True, exist_ok=True)
     selection = json.loads(arguments.files.read_text(encoding="utf-8"))
-    sample = round_trip_sample(
-        arguments.statements, selection, arguments.size, arguments.seed
+    sample = (
+        named_references(arguments.statements, arguments.sample_names)
+        if arguments.sample_names
+        else round_trip_sample(
+            arguments.statements, selection, arguments.size, arguments.seed
+        )
     )
     arms = load_arms(arguments)
     requests = formalize_requests(sample, arms)
@@ -288,6 +305,8 @@ def main() -> None:
         model=arguments.formalizer_model,
         temperature=arguments.formalizer_temperature,
         reasoning_effort=arguments.formalizer_reasoning_effort,
+        provider=arguments.provider,
+        output_cap=arguments.output_cap,
     )
     journal = Journal(arguments.out / "journal.jsonl")
     records = asyncio.run(

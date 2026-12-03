@@ -176,6 +176,20 @@ def summarize(scores: list[dict[str, float]], queries: list[BenchmarkQuery]) -> 
     return {
         "queries": len(scores),
         "overall": means(scores),
+        "split_query_counts": {
+            split: sum((query.split or "unspecified") == split for query in queries)
+            for split in sorted({query.split or "unspecified" for query in queries})
+        },
+        "splits": {
+            split: means(
+                [
+                    s
+                    for s, q in zip(scores, queries)
+                    if (q.split or "unspecified") == split
+                ]
+            )
+            for split in sorted({query.split or "unspecified" for query in queries})
+        },
         "buckets": {
             bucket: means([s for s, q in zip(scores, queries) if q.bucket == bucket])
             for bucket in buckets
@@ -183,12 +197,16 @@ def summarize(scores: list[dict[str, float]], queries: list[BenchmarkQuery]) -> 
     }
 
 
-def compare(first: list[dict], second: list[dict]) -> dict:
+def compare(
+    first: list[dict], second: list[dict], groups: list[str] | None = None
+) -> dict:
     """Mean paired difference of every metric, first minus second."""
+    if not first or len(first) != len(second):
+        raise ValueError("paired scores must have the same nonzero length")
     result = {}
     for metric in first[0]:
         differences = np.array([a[metric] - b[metric] for a, b in zip(first, second)])
-        low, high = bootstrap_interval(differences)
+        low, high = bootstrap_interval(differences, groups=groups)
         result[metric] = {
             "difference": float(differences.mean()),
             "interval": [low, high],
@@ -211,6 +229,11 @@ def markdown(result: dict) -> str:
             f"{overall['success@10']:.3f} | {overall['ndcg@10']:.3f} | "
             f"{overall['mrr@10']:.3f} |"
         )
+    if "uncertainty" in result:
+        lines += [
+            "",
+            f"Paired bootstrap over {result['uncertainty']['groups']} query groups.",
+        ]
     lines += ["", "| Comparison | Metric | Difference | 95% interval |"]
     lines.append("| --- | --- | ---: | --- |")
     for label, metrics in result["comparisons"].items():
@@ -234,6 +257,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--embedding-model", default=EMBEDDING_MODEL)
     parser.add_argument("--device", default=None)
+    parser.add_argument("--split", default=None, help="evaluate only this query split")
     parser.add_argument("--batch-size", type=int, default=32)
     return parser.parse_args()
 
@@ -256,7 +280,14 @@ def main() -> None:
     arguments.out.mkdir(parents=True, exist_ok=True)
     arms = arm_descriptions(arguments)
     targets = {target["name"] for target in load_targets(arguments.inputs)}
-    queries = [q for q in load_queries(arguments.queries) if q.hits() & targets]
+    queries = [
+        q
+        for q in load_queries(arguments.queries)
+        if q.hits() & targets
+        and (arguments.split is None or q.split == arguments.split)
+    ]
+    if not queries:
+        raise ValueError("No queries match the selected declarations and split")
     logger.info("%d queries have an answer in the benchmark files", len(queries))
     index = load_index(arguments.database, excluded=targets)
     embedder = Embedder(
@@ -265,7 +296,18 @@ def main() -> None:
     query_vectors = embedder.queries([query.text for query in queries])
     outside = top_documents(query_vectors, index.names, index.vectors)
     scores: dict[str, list[dict[str, float]]] = {}
-    result: dict = {"queries": len(queries), "arms": {}, "comparisons": {}}
+    groups = [query.bootstrap_group for query in queries]
+    result: dict = {
+        "queries": len(queries),
+        "arms": {},
+        "comparisons": {},
+        "uncertainty": {
+            "method": "paired cluster bootstrap",
+            "groups": len(set(groups)),
+            "replicates": 10_000,
+            "seed": 0,
+        },
+    }
     with (arguments.out / "rankings.jsonl").open("w", encoding="utf-8") as stream:
         for label, descriptions in arms.items():
             rankings = rank_arm(descriptions, embedder, query_vectors, outside)
@@ -280,7 +322,9 @@ def main() -> None:
     pairs = arguments.compare or default_pairs(list(arms))
     for pair in pairs:
         first, second = pair.split(":")
-        result["comparisons"][pair] = compare(scores[first], scores[second])
+        result["comparisons"][pair] = compare(
+            scores[first], scores[second], groups=groups
+        )
     (arguments.out / "search.json").write_text(json.dumps(result, indent=1) + "\n")
     (arguments.out / "search.md").write_text(markdown(result), encoding="utf-8")
     logger.info("\n%s", markdown(result))

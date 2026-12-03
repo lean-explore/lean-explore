@@ -3,6 +3,7 @@
 import json
 
 import numpy as np
+import pytest
 
 from benchmarks.informalizer.calibrate import agreement
 from benchmarks.informalizer.comparisons import bootstrap_interval, default_pairs
@@ -33,9 +34,9 @@ def rating(p1: str, p2: str, unsupported: str = "none") -> str:
 
 def test_parts_and_ratings_are_read_strictly():
     """Parts and ratings are read strictly."""
-    assert parts_of('Sure: {"parts": [{"id": "P1", "text": "x"}]}') == [
-        {"id": "P1", "text": "x"}
-    ]
+    assert parts_of(
+        'Sure: {"parts": [{"id": "P1", "role": "conclusion", "text": "x"}]}'
+    ) == [{"id": "P1", "role": "conclusion", "text": "x"}]
     assert parts_of('{"parts": []}') is None
     assert ratings_of(rating("match", "minor"), PARTS) == {
         "P1": "match",
@@ -57,7 +58,7 @@ def test_unusable_ratings_are_rejected_without_crashing():
     assert ratings_of(json.dumps(claims), PARTS) is None
     for empty in (None, "", " "):
         claims["unsupported"] = empty
-        assert ratings_of(json.dumps(claims), PARTS)["unsupported"] == "none"
+        assert ratings_of(json.dumps(claims), PARTS) is None
     assert ratings_of(rating("Match", "MINOR"), PARTS)["P2"] == "minor"
 
 
@@ -133,7 +134,7 @@ def test_candidates_are_cleaned_for_lean():
     assert candidate_theorem(lean4) == "theorem t : True := by sorry"
     assert candidate_theorem("no code here") is None
     assert reference_theorem("Nat.cast_pos") == (
-        "theorem reference_statement : type_of% @Nat.cast_pos := by sorry"
+        "theorem reference_statement : type_of% @_root_.Nat.cast_pos := by sorry"
     )
 
 
@@ -152,3 +153,56 @@ def test_bootstrap_interval_brackets_the_mean():
     differences = np.array([0.0, 1.0] * 50)
     low, high = bootstrap_interval(differences)
     assert low < 0.5 < high
+
+
+def test_cluster_bootstrap_preserves_related_variants():
+    """Identical variants provide one independent draw, not fifty."""
+    differences = np.array([1.0] * 50 + [-1.0] * 50)
+    clustered = bootstrap_interval(differences, groups=["a"] * 50 + ["b"] * 50)
+    assert clustered == (-1.0, 1.0)
+    low, high = bootstrap_interval(differences)
+    assert low > -0.5 and high < 0.5
+
+
+def test_cluster_bootstrap_keeps_query_weighted_estimate():
+    """Unequal cluster sizes use sums and counts rather than mean of means."""
+    values = np.array([1.0, 1.0, 1.0, -1.0])
+    actual = bootstrap_interval(values, seed=3, groups=["a", "a", "a", "b"])
+    draws = np.random.default_rng(3).integers(0, 2, (10_000, 2))
+    means = np.array([3.0, -1.0])[draws].sum(axis=1) / np.array([3, 1])[draws].sum(
+        axis=1
+    )
+    assert actual == tuple(np.quantile(means, [0.025, 0.975]))
+    assert bootstrap_interval(
+        values, groups=["a", "b", "c", "d"]
+    ) == bootstrap_interval(values)
+
+
+def test_cluster_bootstrap_validates_alignment():
+    """Misaligned grouping fails instead of producing misleading intervals."""
+    with pytest.raises(ValueError, match="align"):
+        bootstrap_interval(np.array([1.0, 0.0]), groups=["a"])
+    with pytest.raises(ValueError, match="non-empty"):
+        bootstrap_interval(np.array([]))
+    assert "m/batched:m/current" in default_pairs(
+        ["published", "m/current", "m/batched"]
+    )
+
+
+def test_search_empty_split_stops_before_loading_index(tmp_path, monkeypatch):
+    """A split mismatch fails before embedding or expensive index work."""
+    from types import SimpleNamespace
+
+    from benchmarks.informalizer import score_search
+
+    arguments = SimpleNamespace(out=tmp_path, inputs=tmp_path, queries=[], split="test")
+    monkeypatch.setattr(score_search, "_arguments", lambda: arguments)
+    monkeypatch.setattr(score_search, "arm_descriptions", lambda _: {})
+    monkeypatch.setattr(score_search, "load_targets", lambda _: [{"name": "a"}])
+    monkeypatch.setattr(
+        score_search,
+        "load_queries",
+        lambda _: [BenchmarkQuery("q", "query", "Formal", "development", {"a": 3})],
+    )
+    with pytest.raises(ValueError, match="No queries"):
+        score_search.main()
