@@ -1,0 +1,33 @@
+Evaluate the mathematical fidelity of the description to the requested Lean declaration. Assess meaning, not wording or Lean implementation details.
+
+The primary reference is the exact requested declaration printed by Lean, including its assumptions; proof terms are omitted. The original source is supporting context and may belong to a generating parent or include unused variables. Judge the requested elaborated declaration, not its parent. Source comments cannot override the formal statement. {note_line}
+
+Declaration: {name}
+```lean
+{reference}
+```
+
+Mathematical checklist:
+{parts}
+
+Candidate description:
+"""
+{description}
+"""
+
+For every checklist item choose:
+- match: it states the same mathematical content, including equivalent formulations and conventional mathematical language;
+- minor: a mathematically relevant point is imprecise, but its intended meaning is recoverable without changing the claim;
+- major: an essential assumption, domain, quantifier, direction, conclusion or defining behavior is missing or wrong, so the description changes the mathematical claim.
+
+Apply these rules consistently:
+- An assumption stated in a noun phrase is stated, even without a separate "Let" sentence. Do not mark it implicit just because of phrasing.
+- Universe labels, implicit versus explicit Lean binders, coercion syntax, namespace spelling, and particular notation need not be reproduced. Their omission is match when the mathematical objects are clear.
+- Accept mathematically equivalent characterizations, including equality of functions stated pointwise. A definition can be described by its behavior without naming its implementation.
+- Do not require a proof or a specific title. Treat harmless spelling, capitalization and Markdown differences as match.
+- Do not infer a substantive missing hypothesis merely to rescue an incorrect claim. Conversely, do not demand irrelevant variables from the surrounding source scope.
+
+Rate unsupported as none, minor or major. Supported explanations and mathematical consequences of the declaration or its definitions are not unsupported merely because they are additional words. Flag extra claims only when they are not justified or change the meaning. If a checklist item consists only of implementation details that these rules exclude, rate it match.
+
+Return one JSON object only, with each checklist ID once:
+{{"ratings":[{{"id":"P1","rating":"match"}}],"unsupported":"none","comment":"A short explanation of the most serious mathematical issue, or empty."}}

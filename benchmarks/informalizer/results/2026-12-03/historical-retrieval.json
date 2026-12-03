@@ -1,0 +1,389 @@
+{
+  "queries": 353,
+  "arms": {
+    "published": {
+      "described": 10510,
+      "summary": {
+        "queries": 353,
+        "overall": {
+          "success@1": 0.18980169971671387,
+          "success@10": 0.43626062322946174,
+          "ndcg@10": 0.28655599145687466,
+          "mrr@10": 0.257695939565628
+        },
+        "split_query_counts": {
+          "development": 76,
+          "test": 277
+        },
+        "splits": {
+          "development": {
+            "success@1": 0.2236842105263158,
+            "success@10": 0.39473684210526316,
+            "ndcg@10": 0.28419885217778434,
+            "mrr@10": 0.27073934837092734
+          },
+          "test": {
+            "success@1": 0.18050541516245489,
+            "success@10": 0.44765342960288806,
+            "ndcg@10": 0.28720271559120986,
+            "mrr@10": 0.254117242564896
+          }
+        },
+        "buckets": {
+          "Formal": {
+            "success@1": 0.25,
+            "success@10": 0.375,
+            "ndcg@10": 0.28762874945799766,
+            "mrr@10": 0.2638888888888889
+          },
+          "Names and keywords": {
+            "success@1": 0.3877551020408163,
+            "success@10": 0.7346938775510204,
+            "ndcg@10": 0.5469326491161097,
+            "mrr@10": 0.4936750890832523
+          },
+          "Natural language": {
+            "success@1": 0.5517241379310345,
+            "success@10": 0.8275862068965517,
+            "ndcg@10": 0.6639967015191047,
+            "mrr@10": 0.632512315270936
+          },
+          "Real questions": {
+            "success@1": 0.11235955056179775,
+            "success@10": 0.3408239700374532,
+            "ndcg@10": 0.19774393572235707,
+            "mrr@10": 0.17349295523452826
+          }
+        }
+      }
+    },
+    "deepseek-none/current": {
+      "described": 10510,
+      "summary": {
+        "queries": 353,
+        "overall": {
+          "success@1": 0.1813031161473088,
+          "success@10": 0.47875354107648727,
+          "ndcg@10": 0.30499613304901707,
+          "mrr@10": 0.27048316021403845
+        },
+        "split_query_counts": {
+          "development": 76,
+          "test": 277
+        },
+        "splits": {
+          "development": {
+            "success@1": 0.17105263157894737,
+            "success@10": 0.4473684210526316,
+            "ndcg@10": 0.2848286056574658,
+            "mrr@10": 0.2504124895572264
+          },
+          "test": {
+            "success@1": 0.18411552346570398,
+            "success@10": 0.48736462093862815,
+            "ndcg@10": 0.3105294618640274,
+            "mrr@10": 0.2759899146180735
+          }
+        },
+        "buckets": {
+          "Formal": {
+            "success@1": 0.0,
+            "success@10": 0.25,
+            "ndcg@10": 0.08905179677700555,
+            "mrr@10": 0.041666666666666664
+          },
+          "Names and keywords": {
+            "success@1": 0.32653061224489793,
+            "success@10": 0.7346938775510204,
+            "ndcg@10": 0.5292815616837238,
+            "mrr@10": 0.4675736961451247
+          },
+          "Natural language": {
+            "success@1": 0.5517241379310345,
+            "success@10": 0.896551724137931,
+            "ndcg@10": 0.6951973303923356,
+            "mrr@10": 0.6478927203065133
+          },
+          "Real questions": {
+            "success@1": 0.1198501872659176,
+            "success@10": 0.39325842696629215,
+            "ndcg@10": 0.2279239756112613,
+            "mrr@10": 0.20017686225551395
+          }
+        }
+      }
+    },
+    "deepseek-none/per-file": {
+      "described": 10510,
+      "summary": {
+        "queries": 353,
+        "overall": {
+          "success@1": 0.16997167138810199,
+          "success@10": 0.41359773371104813,
+          "ndcg@10": 0.26824601107293494,
+          "mrr@10": 0.24101578308377172
+        },
+        "split_query_counts": {
+          "development": 76,
+          "test": 277
+        },
+        "splits": {
+          "development": {
+            "success@1": 0.19736842105263158,
+            "success@10": 0.39473684210526316,
+            "ndcg@10": 0.2812323035720758,
+            "mrr@10": 0.2638836675020886
+          },
+          "test": {
+            "success@1": 0.1624548736462094,
+            "success@10": 0.4187725631768953,
+            "ndcg@10": 0.26468298497208764,
+            "mrr@10": 0.2347415620881325
+          }
+        },
+        "buckets": {
+          "Formal": {
+            "success@1": 0.0,
+            "success@10": 0.25,
+            "ndcg@10": 0.09288249929282047,
+            "mrr@10": 0.04583333333333334
+          },
+          "Names and keywords": {
+            "success@1": 0.42857142857142855,
+            "success@10": 0.7142857142857143,
+            "ndcg@10": 0.5756361512098297,
+            "mrr@10": 0.5352040816326531
+          },
+          "Natural language": {
+            "success@1": 0.27586206896551724,
+            "success@10": 0.8275862068965517,
+            "ndcg@10": 0.5290837670771616,
+            "mrr@10": 0.44278872468527636
+          },
+          "Real questions": {
+            "success@1": 0.11610486891385768,
+            "success@10": 0.31835205992509363,
+            "ndcg@10": 0.18875723318308663,
+            "mrr@10": 0.17095892039712265
+          }
+        }
+      }
+    },
+    "deepseek-none/batched": {
+      "described": 10510,
+      "summary": {
+        "queries": 353,
+        "overall": {
+          "success@1": 0.1954674220963173,
+          "success@10": 0.43059490084985835,
+          "ndcg@10": 0.2946400911964326,
+          "mrr@10": 0.2694860380412788
+        },
+        "split_query_counts": {
+          "development": 76,
+          "test": 277
+        },
+        "splits": {
+          "development": {
+            "success@1": 0.2236842105263158,
+            "success@10": 0.4342105263157895,
+            "ndcg@10": 0.31069906671991204,
+            "mrr@10": 0.28728070175438597
+          },
+          "test": {
+            "success@1": 0.18772563176895307,
+            "success@10": 0.4296028880866426,
+            "ndcg@10": 0.29023401848962954,
+            "mrr@10": 0.2646037476362386
+          }
+        },
+        "buckets": {
+          "Formal": {
+            "success@1": 0.0,
+            "success@10": 0.25,
+            "ndcg@10": 0.14136621919643216,
+            "mrr@10": 0.10416666666666666
+          },
+          "Names and keywords": {
+            "success@1": 0.3877551020408163,
+            "success@10": 0.6938775510204082,
+            "ndcg@10": 0.5459458111849975,
+            "mrr@10": 0.4972789115646258
+          },
+          "Natural language": {
+            "success@1": 0.5172413793103449,
+            "success@10": 0.8620689655172413,
+            "ndcg@10": 0.6851842289408736,
+            "mrr@10": 0.6365353037766831
+          },
+          "Real questions": {
+            "success@1": 0.13108614232209737,
+            "success@10": 0.3408239700374532,
+            "ndcg@10": 0.21069413876935963,
+            "mrr@10": 0.19276796861066522
+          }
+        }
+      }
+    },
+    "deepseek-none/v3-b8": {
+      "described": 10510,
+      "summary": {
+        "queries": 353,
+        "overall": {
+          "success@1": 0.19263456090651557,
+          "success@10": 0.47875354107648727,
+          "ndcg@10": 0.30800987376382544,
+          "mrr@10": 0.2766637438733756
+        },
+        "split_query_counts": {
+          "development": 76,
+          "test": 277
+        },
+        "splits": {
+          "development": {
+            "success@1": 0.25,
+            "success@10": 0.5,
+            "ndcg@10": 0.3379837912588532,
+            "mrr@10": 0.32265559732664995
+          },
+          "test": {
+            "success@1": 0.17689530685920576,
+            "success@10": 0.4729241877256318,
+            "ndcg@10": 0.29978598304316806,
+            "mrr@10": 0.26404504039883103
+          }
+        },
+        "buckets": {
+          "Formal": {
+            "success@1": 0.0,
+            "success@10": 0.625,
+            "ndcg@10": 0.24684581850999227,
+            "mrr@10": 0.1326388888888889
+          },
+          "Names and keywords": {
+            "success@1": 0.3877551020408163,
+            "success@10": 0.7755102040816326,
+            "ndcg@10": 0.5787750003393428,
+            "mrr@10": 0.5206268221574344
+          },
+          "Natural language": {
+            "success@1": 0.4482758620689655,
+            "success@10": 0.9655172413793104,
+            "ndcg@10": 0.6881200189761337,
+            "mrr@10": 0.6117816091954024
+          },
+          "Real questions": {
+            "success@1": 0.1348314606741573,
+            "success@10": 0.36704119850187267,
+            "ndcg@10": 0.21886615477009277,
+            "mrr@10": 0.19980827537007312
+          }
+        }
+      }
+    }
+  },
+  "comparisons": {
+    "deepseek-none/v3-b8:deepseek-none/current": {
+      "success@1": {
+        "difference": 0.0113314447592068,
+        "interval": [
+          -0.02521185440468322,
+          0.04802599990397076
+        ]
+      },
+      "success@10": {
+        "difference": 0.0,
+        "interval": [
+          -0.03954802259887006,
+          0.03977272727272727
+        ]
+      },
+      "ndcg@10": {
+        "difference": 0.0030137407148084563,
+        "interval": [
+          -0.024784539910722284,
+          0.03156672933801831
+        ]
+      },
+      "mrr@10": {
+        "difference": 0.006180583659337201,
+        "interval": [
+          -0.024207061895639485,
+          0.03693048498310889
+        ]
+      }
+    },
+    "deepseek-none/v3-b8:deepseek-none/batched": {
+      "success@1": {
+        "difference": -0.0028328611898017,
+        "interval": [
+          -0.040229885057471264,
+          0.03342851807472647
+        ]
+      },
+      "success@10": {
+        "difference": 0.04815864022662889,
+        "interval": [
+          0.005633802816901409,
+          0.09248554913294797
+        ]
+      },
+      "ndcg@10": {
+        "difference": 0.013369782567392902,
+        "interval": [
+          -0.016576713062500796,
+          0.04295019608536256
+        ]
+      },
+      "mrr@10": {
+        "difference": 0.007177705832096768,
+        "interval": [
+          -0.024724739852661232,
+          0.03882507464683596
+        ]
+      }
+    },
+    "deepseek-none/v3-b8:deepseek-none/per-file": {
+      "success@1": {
+        "difference": 0.0226628895184136,
+        "interval": [
+          -0.014204545454545454,
+          0.059322033898305086
+        ]
+      },
+      "success@10": {
+        "difference": 0.06515580736543909,
+        "interval": [
+          0.025139664804469275,
+          0.1069364161849711
+        ]
+      },
+      "ndcg@10": {
+        "difference": 0.03976386269089054,
+        "interval": [
+          0.011298826841873836,
+          0.06754298451058648
+        ]
+      },
+      "mrr@10": {
+        "difference": 0.03564796078960385,
+        "interval": [
+          0.004550164184517924,
+          0.06600235483189433
+        ]
+      }
+    }
+  },
+  "uncertainty": {
+    "method": "paired cluster bootstrap",
+    "groups": 307,
+    "replicates": 10000,
+    "seed": 0
+  },
+  "limitations": [
+    "Dense search only; no new judge, round trip or human grading.",
+    "Previously inspected query groups are diagnostic, not an untouched holdout.",
+    "No prespecified equivalence margin; statistical nonsignificance does not establish equivalence.",
+    "Single generation per candidate; intervals cover query sampling, not generation randomness."
+  ]
+}

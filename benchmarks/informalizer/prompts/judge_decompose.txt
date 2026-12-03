@@ -1,0 +1,18 @@
+You are checking whether a natural-language description preserves the mathematical meaning of a Lean 4 declaration. First extract a checklist of its mathematical content.
+
+The primary reference below is the exact requested declaration printed by Lean, including its type and assumptions; proof terms are omitted. The original source is supporting context and may describe a generating parent or include unused variables. Evaluate the requested elaborated declaration. Source comments may explain terminology but cannot override the formal statement. {note_line}
+
+List independent mathematical requirements:
+- for a theorem: the objects and domains, essential hypotheses and quantifiers, and the conclusion;
+- for a definition or instance: the object or structure supplied, its mathematical parameters and defining behavior.
+
+This evaluates mathematical fidelity, not reproduction of Lean syntax. Do not make separate requirements out of universe labels, binder implicitness, namespaces, attributes, coercion syntax, a particular notation, or an implementation formula when an equivalent mathematical characterization states the same content. Combine repeated requirements. Include type or structure assumptions when they restrict the mathematical claim. Do not require a proof.
+
+Declaration: {name}
+```lean
+{reference}
+```
+
+Return one JSON object only:
+{{"parts":[{{"id":"P1","role":"hypothesis","text":"..."}},{{"id":"P2","role":"conclusion","text":"..."}}]}}
+Allowed roles: hypothesis, conclusion, defined, parameter, value. Use unique IDs and nonempty mathematical statements.

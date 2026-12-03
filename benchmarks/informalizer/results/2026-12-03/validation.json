@@ -1,0 +1,21 @@
+{
+  "references": 500,
+  "arms": [
+    "published",
+    "current",
+    "v1",
+    "v2",
+    "v3",
+    "v3_fixed"
+  ],
+  "votes": 9000,
+  "verdicts": 3000,
+  "prompt_hashes_match_paid_journals": true,
+  "repository_verdicts_match_paid_run": true,
+  "shared_parts": 500,
+  "lean_results": 600,
+  "lean_reference_successes": 600,
+  "lean_infrastructure_errors": 0,
+  "parsed_lean_candidates": 599,
+  "benchmark_tests": 144
+}

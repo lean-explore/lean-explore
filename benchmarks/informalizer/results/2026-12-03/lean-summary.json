@@ -1,0 +1,117 @@
+{
+  "sample": 100,
+  "arms": {
+    "published": {
+      "checked": 100,
+      "described": 100,
+      "formalized": 100,
+      "typechecks": 0.9,
+      "equivalent": 0.61
+    },
+    "current": {
+      "checked": 100,
+      "described": 100,
+      "formalized": 100,
+      "typechecks": 0.94,
+      "equivalent": 0.52
+    },
+    "v1": {
+      "checked": 100,
+      "described": 100,
+      "formalized": 100,
+      "typechecks": 0.93,
+      "equivalent": 0.62
+    },
+    "v2": {
+      "checked": 100,
+      "described": 100,
+      "formalized": 99,
+      "typechecks": 0.9,
+      "equivalent": 0.6
+    },
+    "v3": {
+      "checked": 100,
+      "described": 100,
+      "formalized": 100,
+      "typechecks": 0.97,
+      "equivalent": 0.6
+    },
+    "v3_fixed": {
+      "checked": 100,
+      "described": 100,
+      "formalized": 100,
+      "typechecks": 0.95,
+      "equivalent": 0.61
+    }
+  },
+  "comparisons": {
+    "v1:current": {
+      "declarations": 100,
+      "equivalent_difference": 0.1,
+      "interval": [
+        0.01,
+        0.2
+      ]
+    },
+    "v2:current": {
+      "declarations": 100,
+      "equivalent_difference": 0.08,
+      "interval": [
+        -0.01,
+        0.17
+      ]
+    },
+    "v3:current": {
+      "declarations": 100,
+      "equivalent_difference": 0.08,
+      "interval": [
+        -0.01,
+        0.17
+      ]
+    },
+    "v3_fixed:current": {
+      "declarations": 100,
+      "equivalent_difference": 0.09,
+      "interval": [
+        0.01,
+        0.18
+      ]
+    },
+    "v3_fixed:v3": {
+      "declarations": 100,
+      "equivalent_difference": 0.01,
+      "interval": [
+        -0.06,
+        0.08
+      ]
+    },
+    "v3_fixed:v1": {
+      "declarations": 100,
+      "equivalent_difference": -0.01,
+      "interval": [
+        -0.1,
+        0.08
+      ]
+    },
+    "v3_fixed:v2": {
+      "declarations": 100,
+      "equivalent_difference": 0.01,
+      "interval": [
+        -0.08,
+        0.1
+      ]
+    },
+    "v3_fixed:published": {
+      "declarations": 100,
+      "equivalent_difference": 0.0,
+      "interval": [
+        -0.1,
+        0.1
+      ]
+    }
+  },
+  "errors": 0,
+  "planned_maximum": 100,
+  "reason_stopped": "planned sample completed",
+  "output_cap": 4096
+}

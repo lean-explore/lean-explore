@@ -1,0 +1,5 @@
+{
+  "benchmarks/informalizer/arm_batched.py": "857bfad710740173b9816778e7150cc1c5e975a1f4b4d1e457e335115df696d5",
+  "benchmarks/informalizer/client.py": "828dfc5e0c7f054479c7883a151650aa72d03f92b39f07d1aeedb4f93ad42bc5",
+  "benchmarks/informalizer/prompts/batch_v3.txt": "4327e2d20324401d3287ffaee2f48cd1e4c87d31b0a2bca57e5abdf16c8ace70"
+}
