@@ -9,12 +9,14 @@ on:
       - "src/lean_explore/parser/**"
       - "src/lean_explore/extract/**"
       - "tests/extract/**"
+      - "benchmarks/informalizer/**"
       - ".github/workflows/parser.yml"
   pull_request:
     paths:
       - "src/lean_explore/parser/**"
       - "src/lean_explore/extract/**"
       - "tests/extract/**"
+      - "benchmarks/informalizer/**"
       - ".github/workflows/parser.yml"
 
 jobs:
@@ -61,3 +63,7 @@ jobs:
         run: |
           pip install -e . pytest pytest-asyncio
           python -m pytest tests/extract/source tests/extract/docgen tests/extract/informalize -q
+
+      - name: Test informalization benchmark with the bindings
+        working-directory: .
+        run: python -m pytest benchmarks/informalizer/tests -q

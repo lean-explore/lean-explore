@@ -10,6 +10,7 @@ from benchmarks.informalizer import arm_batched
 from benchmarks.informalizer.arm_current import declaration_request
 from benchmarks.informalizer.client import Journal, ModelSettings, prompt_digest
 from benchmarks.informalizer.inputs import write_jsonl
+from lean_explore.extract.informalize import statement
 
 
 def target(name="A", module="M", source=None):
@@ -40,8 +41,11 @@ def append_answer(journal, request, content, finish="stop"):
     )
 
 
-def test_payload_is_exact_production_suffix():
+@pytest.mark.parametrize("with_parser", [False, True])
+def test_payload_is_exact_production_suffix(monkeypatch, with_parser):
     """Statements, docstrings, dependency order and truncation remain unchanged."""
+    parser = pytest.importorskip("lean_source_parser") if with_parser else None
+    monkeypatch.setattr(statement, "_load_parser", lambda: parser)
     entry = target("N.quoted_name")
     descriptions = {"D": "d" * 400, "E": "Last dependency", "Eq": "common"}
     original = declaration_request(entry, 0, descriptions, "declaration")
@@ -59,7 +63,7 @@ def test_payload_is_exact_production_suffix():
     assert records[0]["payload"].index("- D:") < records[0]["payload"].index("- E:")
     assert "d" * 253 + "..." in records[0]["payload"]
     assert "{braces}" in records[0]["payload"]
-    assert "by rfl" not in records[0]["payload"]
+    assert ("by rfl" in records[0]["payload"]) is (not with_parser)
 
 
 def test_shared_instructions_have_no_unexpanded_template_fields():
