@@ -95,6 +95,20 @@ class TestPermanentFailures:
         with pytest.raises(ProviderConfigurationError, match="401"):
             check_permanent_failure("codex", message)
 
+    def test_expired_sign_in_and_a_server_failure_with_details(self):
+        """An expired token is permanent; a 503's explanation is not."""
+        expired = (
+            'API Error: 401 {"type":"error","error":{"type":"authentication_error",'
+            '"message":"OAuth token has expired."}}'
+        )
+        with pytest.raises(ProviderConfigurationError):
+            check_permanent_failure("claude", expired)
+        check_permanent_failure(
+            "codex",
+            "HTTP 503 Service Unavailable\n"
+            "Authentication error: upstream identity service did not respond.",
+        )
+
     def test_claude_model_diagnostic(self):
         """Claude's message about a model it cannot use is permanent."""
         message = (

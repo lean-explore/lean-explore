@@ -30,11 +30,14 @@ _MODEL_REJECTED = re.compile(
 _ACCOUNT_REFUSED = re.compile(
     r"region|country|allowlist|allow list|data policy|privacy"
     r"|provider.{0,40}(?:restrict|ignored|disabled)|key.{0,40}(?:disabled|limit)"
-    r"|(?:key|account|organi[sz]ation)\b.{0,60}not allowed"
-    r"|not allowed to (?:access|use)",
+    r"|(?:key|account|organi[sz]ation)\b.{0,60}not allowed",
     re.IGNORECASE,
 )
 """What a 403 says when it refuses the account, not the prompt."""
+
+_PROMPT_REFUSED = re.compile(
+    r"content.?policy|moderation|guardrail|flagged|\bprompt\b", re.IGNORECASE
+)
 
 
 def is_rejection(error: BaseException) -> bool:
@@ -83,8 +86,13 @@ def rejects_every_request(error: BaseException) -> bool:
     assert isinstance(error, openai.APIStatusError)
     if error.status_code in (401, 402, 404):
         return True
-    pattern = _ACCOUNT_REFUSED if error.status_code == 403 else _MODEL_REJECTED
-    return bool(pattern.search(_details(error)))
+    details = _details(error)
+    if error.status_code == 403:
+        # A refusal that names the prompt or its content is about that prompt.
+        return not _PROMPT_REFUSED.search(details) and bool(
+            _ACCOUNT_REFUSED.search(details)
+        )
+    return bool(_MODEL_REJECTED.search(details))
 
 
 class OpenRouterClient:

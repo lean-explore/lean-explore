@@ -81,8 +81,9 @@ halves the tokens Codex sends on top of the prompt.
 _REQUEST_TIMEOUT_SECONDS = 600
 
 _PERMANENT_FAILURE = re.compile(
-    r"unauthori[sz]ed|authentication (?:failed|error|required)|unauthenticated"
-    r"|not authenticated|not logged in|log ?in required|/login|api key"
+    r"unauthori[sz]ed|\b401\b|authentication_error|authentication failed"
+    r"|token has expired|unauthenticated|not authenticated|not logged in"
+    r"|log ?in required|/login|api key"
     r"|invalid_request_error|unsupported value|permission denied|forbidden"
     r"|model\b.{0,80}\b(?:not found|not supported|does not exist|unknown)"
     r"|(?:unknown|invalid|unsupported) model|issue with the selected model"

@@ -115,9 +115,10 @@ def _own_doc_comment(statement: str) -> str:
         statement: The declaration's source.
 
     Returns:
-        The first doc comment, if only attributes and other comments stand
-        before it; otherwise nothing. ``/-- … -/`` inside a string literal or
-        after the declaration has begun is not its doc comment.
+        The first doc comment, if only attributes, other comments and
+        wrappers such as ``open Nat in`` stand before it; otherwise nothing.
+        ``/-- … -/`` inside a string literal or after the declaration has
+        begun is not its doc comment.
     """
     code = mask_strings(blank_comments(statement))
     for start, end in comment_spans(statement):
@@ -126,7 +127,9 @@ def _own_doc_comment(statement: str) -> str:
         before = code[:start]
         while _INNERMOST_BRACKETS.search(before):
             before = _INNERMOST_BRACKETS.sub("", before)
-        return statement[start + 3 : end - 2] if not before.strip("@ \n\t") else ""
+        before = before.strip("@ \n\t")
+        is_own = not before or before.split()[-1] == "in"
+        return statement[start + 3 : end - 2] if is_own else ""
     return ""
 
 

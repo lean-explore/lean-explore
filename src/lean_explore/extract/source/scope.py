@@ -169,7 +169,8 @@ def normalize(text: str) -> str:
     return "".join(pieces).strip()
 
 
-_ATOM_IN_PARENTHESES = re.compile(r"\(([^\s()]+)\)")
+_ATOM_IN_PARENTHESES = re.compile(r"\(\s*((?:«[^»]*»|[\w.'])+)\s*\)")
+"""A single name in parentheses, which group nothing."""
 
 _BINDER_NOTATION_START = re.compile(r"\s*(?:fun\b|λ|∀|∃)")
 
@@ -180,27 +181,37 @@ def _trailing_group(text: str) -> int | None:
     for index in range(len(text) - 1, -1, -1):
         depth += (text[index] == ")") - (text[index] == "(")
         if depth == 0:
-            return index if index < len(text) - 1 else None
+            return index
     return None
 
 
 def _type_key(text: str) -> str:
     """Reduce a type to what two spellings of it share.
 
-    Parentheses that group nothing are dropped: around a single name, as in
-    ``Inhabited (α)``, and around a final argument that binder notation
-    opens, as in ``DecidablePred (fun x ↦ p x)``, which Lean also reads
-    without them. Other parentheses are part of the type.
+    Parentheses that group nothing are dropped: around the whole type, around
+    a single name, as in ``Inhabited (α)``, and around a final argument that
+    binder notation opens, as in ``DecidablePred (fun x ↦ p x)``, which Lean
+    also reads without them. Other parentheses are part of the type, and so
+    is everything inside a string literal.
     """
-    key = normalize(text)
+    literals: list[str] = []
+
+    def shelve(literal: re.Match[str]) -> str:
+        literals.append(literal[0])
+        return f"\x00{len(literals) - 1}\x00"
+
+    key = _STRING_LITERAL.sub(shelve, normalize(text))
     previous = None
     while key != previous:
         previous = key
-        key = _ATOM_IN_PARENTHESES.sub(r"\1", key)
+        key = _ATOM_IN_PARENTHESES.sub(r"\1", key).strip()
         opening = _trailing_group(key) if key.endswith(")") else None
-        if opening is not None and _BINDER_NOTATION_START.match(key, opening + 1):
+        if opening is not None and (
+            opening == 0 or _BINDER_NOTATION_START.match(key, opening + 1)
+        ):
             key = f"{key[:opening]}{key[opening + 1 : -1]}"
-    return normalize(key)
+    key = re.sub(r"\s+", " ", key).strip()
+    return re.sub(r"\x00(\d+)\x00", lambda mark: literals[int(mark[1])], key)
 
 
 @dataclass

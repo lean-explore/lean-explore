@@ -187,6 +187,14 @@ class TestScopeTracker:
         assert scope._type_key("Tag  x)") == "Tag x)"
         assert scope._type_key("P (fun x ↦ (q) x)") == "P fun x ↦ q x"
 
+    def test_which_parentheses_group_nothing(self):
+        """Around the whole type or one name; not an expression or a string."""
+        key = scope._type_key
+        assert key("(Inhabited α)") == key("Inhabited α")
+        assert key('TokenParser "(ident)"') != key('TokenParser "ident"')
+        assert key("NodeCount (1+(2*3))") != key("NodeCount ((1+2)*3)")
+        assert key("Foo (a) (b.c)") == "Foo a b.c"
+
     def test_omit_by_type_undoes_include_by_name(self):
         """`include i` then `omit [C]` leaves `i` neither included nor kept."""
         tracker = ScopeTracker()

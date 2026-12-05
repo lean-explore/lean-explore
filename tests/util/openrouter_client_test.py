@@ -184,6 +184,12 @@ class TestRejections:
         refused = self._error(403, "This prompt is not allowed by the content policy")
 
         assert not rejects_every_request(refused)
+        blocked = self._error(
+            403,
+            "This prompt was blocked by the content policy: "
+            "you are not allowed to use this content.",
+        )
+        assert not rejects_every_request(blocked)
 
     def test_refused_account_ends_the_run(self):
         """A 403 about the account concerns every request."""

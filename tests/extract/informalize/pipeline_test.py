@@ -309,6 +309,7 @@ class TestInformalizeDeclarations:
             ),
             ('initialize x : IO.Ref String ← IO.mkRef "/-- Stored words. -/"', 2),
             ("def x := 0 /-- Stored words. -/ def y := 1", 2),
+            ("open Nat in /-- Stored words. -/\ndef x : Nat := 0", 1),
         ],
     )
     async def test_which_doc_comment_is_the_declarations(
