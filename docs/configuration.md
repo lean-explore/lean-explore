@@ -37,7 +37,7 @@ credentials. `LEANEXPLORE_API_KEY` is deprecated and ignored when present.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `OPENROUTER_API_KEY` | (none) | Used by the informalization step to call OpenRouter. |
+| `OPENROUTER_API_KEY` | (none) | Used by the informalization step with the `openrouter` provider. The `codex` and `claude` providers use those tools' own sign-in. |
 
 ## On-disk layout
 

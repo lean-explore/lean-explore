@@ -3,7 +3,7 @@
 This package contains database models and type definitions for search results.
 """
 
-from lean_explore.models.search_db import Base, Declaration
+from lean_explore.models.search_db import Base, Declaration, StatementContext
 from lean_explore.models.search_types import (
     SearchResponse,
     SearchResult,
@@ -19,5 +19,6 @@ __all__ = [
     "SearchResponse",
     "SearchResultSummary",
     "SearchSummaryResponse",
+    "StatementContext",
     "extract_bold_description",
 ]

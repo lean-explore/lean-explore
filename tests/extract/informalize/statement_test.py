@@ -3,11 +3,9 @@
 import pytest
 
 from lean_explore.extract.informalize import statement
-from lean_explore.extract.informalize.generation import (
-    DeclarationData,
-    build_prompt,
-)
+from lean_explore.extract.informalize.pipeline import _target
 from lean_explore.extract.informalize.statement import statement_text
+from tests.extract.builders import make_declaration
 
 THEOREM = "/-- Doc. -/\n@[simp]\ntheorem foo (n : Nat) : n + 0 = n := by\n  simp\n"
 STATEMENT = "/-- Doc. -/\n@[simp]\ntheorem foo (n : Nat) : n + 0 = n"
@@ -96,15 +94,11 @@ def test_prompt_and_cache_use_the_statement(monkeypatch):
     end = len(STATEMENT.encode("utf-8"))
     parser = FakeParser([{"kind": "theorem", "signature": signature(end)}])
     use_parser(monkeypatch, parser)
-    first = DeclarationData(1, "foo", THEOREM, None, None, None)
-    edited = DeclarationData(
-        1, "foo", STATEMENT + " := by\n  omega\n", None, None, None
-    )
+    first = make_declaration("foo", source_text=THEOREM)
+    edited = make_declaration("foo", source_text=STATEMENT + " := by\n  omega\n")
 
-    prompt = build_prompt(first, "{name}|{source_text}|{docstring}|{dependencies}", {})
-
-    assert prompt == f"foo|{STATEMENT}|No docstring available|"
-    assert first.statement == edited.statement == STATEMENT
+    assert _target(first, {}).statement == STATEMENT
+    assert _target(first, {}).cache_key == _target(edited, {}).cache_key
 
 
 def test_real_parser_cuts_theorems_only():

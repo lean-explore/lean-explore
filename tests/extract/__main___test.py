@@ -125,9 +125,10 @@ class TestCli:
         _invoke([])
 
         assert captured_pipeline["run_doc_gen4"] is False
-        assert captured_pipeline["informalize_model"] == (
-            "google/gemini-3-flash-preview"
-        )
+        assert captured_pipeline["informalize_provider"] == "openrouter"
+        assert captured_pipeline["informalize_model"] is None
+        assert captured_pipeline["informalize_reasoning_effort"] is None
+        assert captured_pipeline["informalize_group_size"] == 8
         # Known discrepancy: the CLI default is 10 while run_pipeline's is 100.
         assert captured_pipeline["informalize_max_concurrent"] == 10
         assert captured_pipeline["embedding_batch_size"] == 250
@@ -140,7 +141,10 @@ class TestCli:
         _invoke(
             [
                 "--parse-docs",
+                "--informalize-provider=codex",
                 "--informalize-model=m",
+                "--informalize-reasoning-effort=low",
+                "--informalize-group-size=16",
                 "--informalize-limit=5",
                 "--embedding-model=e",
                 "--embedding-limit=7",
@@ -149,7 +153,10 @@ class TestCli:
             ]
         )
 
+        assert captured_pipeline["informalize_provider"] == "codex"
         assert captured_pipeline["informalize_model"] == "m"
+        assert captured_pipeline["informalize_reasoning_effort"] == "low"
+        assert captured_pipeline["informalize_group_size"] == 16
         assert captured_pipeline["informalize_limit"] == 5
         assert captured_pipeline["embedding_model"] == "e"
         assert captured_pipeline["embedding_limit"] == 7
@@ -226,14 +233,19 @@ class TestRunPipeline:
             extraction_path=tmp_path,
             parse_docs=False,
             index=False,
+            informalize_provider="claude",
             informalize_model="m",
+            informalize_reasoning_effort="low",
+            informalize_group_size=4,
             informalize_limit=3,
             embedding_server_url="http://x",
         )
 
         informalize_args = recorded_steps[0][1]
         embeddings_args = recorded_steps[1][1]
-        assert informalize_args[1] == InformalizeSettings("m", 1000, 100, 3)
+        assert informalize_args[1] == InformalizeSettings(
+            "m", 1000, 100, 3, provider="claude", reasoning_effort="low", group_size=4
+        )
         assert embeddings_args[1] == EmbeddingSettings(
             "Qwen/Qwen3-Embedding-0.6B", 250, None, 512, "http://x"
         )
@@ -264,6 +276,20 @@ class TestRunPipeline:
             )
 
         assert not (tmp_path / "lean_explore.db").exists()
+
+    async def test_command_line_provider_needs_no_api_key(
+        self, tmp_path, recorded_steps, monkeypatch
+    ):
+        """Only the OpenRouter provider requires the API key."""
+        monkeypatch.delenv("OPENROUTER_API_KEY")
+
+        await run_pipeline(
+            database_url=database_url_for(tmp_path),
+            extraction_path=tmp_path,
+            informalize_provider="codex",
+        )
+
+        assert "_run_informalize_step" in [name for name, _, _ in recorded_steps]
 
     async def test_engine_disposed_on_error(
         self, tmp_path, recorded_steps, monkeypatch
@@ -321,10 +347,13 @@ class TestSteps:
         monkeypatch.setattr(
             informalize, "informalize_declarations", _recorder(calls, "inf")
         )
-        settings = InformalizeSettings("m", 10, 2, None)
+        settings = InformalizeSettings("m", 10, 2, None, "codex", "none", 16)
         await pipeline._run_informalize_step("engine", settings)
         assert calls[0][2] == {
+            "provider": "codex",
             "model": "m",
+            "reasoning_effort": "none",
+            "group_size": 16,
             "commit_batch_size": 10,
             "max_concurrent": 2,
             "limit": None,

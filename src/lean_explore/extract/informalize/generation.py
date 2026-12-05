@@ -1,46 +1,63 @@
-"""Generate informalizations with an LLM, one dependency layer at a time.
+"""Generate informalizations with a language model, one request per group.
 
-Each declaration's prompt includes the informal descriptions of its already
-informalized dependencies, so layers are processed in dependency order and each
-layer's results are made available to the next.
+Each request asks for the declarations of one group (see ``grouping``) and
+quotes the definitions of the terms they use (see ``terms``). A declaration
+that a grouped answer leaves out is asked for again on its own, so a request
+that goes wrong costs one group, and the run ends with every declaration
+either described or reported.
 """
 
 import asyncio
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import cache
-from pathlib import Path
 
 from rich.progress import Progress, TaskID
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from lean_explore.extract.informalize.dependency_layers import parse_dependencies
-from lean_explore.extract.informalize.statement import statement_text
+from lean_explore.extract.informalize.grouping import parse_group_answer
+from lean_explore.extract.informalize.prompt import PromptDeclaration, render_prompt
+from lean_explore.extract.informalize.terms import TermIndex
 from lean_explore.extract.progress import create_progress
 from lean_explore.models import Declaration
-from lean_explore.util import OpenRouterClient
+from lean_explore.util.text_generation import TextGenerator
 
 logger = logging.getLogger(__name__)
 
-MAX_PROMPT_DEPENDENCIES = 20
-"""At most this many dependencies are described in a prompt."""
-
-MAX_DEPENDENCY_DESCRIPTION_LENGTH = 256
-"""Dependency descriptions longer than this are truncated with an ellipsis."""
-
-COMMON_DEPENDENCIES_PATH = Path(__file__).parent / "common_dependencies.txt"
-"""File listing dependencies that every prompt leaves out."""
-
 InformalizationCache = dict[tuple[str, str], str]
-"""Map of (declaration name, statement text) to an earlier description.
+"""Map of (declaration name, statement key) to an earlier description.
 
-The statement text is the declaration's source without the proof of a
-theorem; see ``statement_text``.
+The statement key is what the model was shown; see ``Target.statement_key``.
 """
 
 
-# --- Data Classes ---
+@dataclass(frozen=True)
+class Target:
+    """A declaration to describe, with what the model is shown for it."""
+
+    id: int
+    name: str
+    module: str
+    statement: str
+    """The statement with its section scope when extraction recorded one,
+    and otherwise the declaration's source up to its proof."""
+
+    note: str | None = None
+    """How the declaration differs from the statement shown, if it does."""
+
+    dependencies: tuple[str, ...] = ()
+    """Names the statement refers to."""
+
+    @property
+    def statement_key(self) -> str:
+        """Everything a description depends on, for matching earlier ones."""
+        return f"{self.note}\n\n{self.statement}" if self.note else self.statement
+
+    @property
+    def cache_key(self) -> tuple[str, str]:
+        """Key of this declaration in an ``InformalizationCache``."""
+        return (self.name, self.statement_key)
 
 
 @dataclass
@@ -53,185 +70,17 @@ class InformalizationResult:
 
 
 @dataclass
-class DeclarationData:
-    """Plain data extracted from Declaration ORM object for async processing."""
-
-    id: int
-    name: str
-    source_text: str
-    docstring: str | None
-    dependencies: str | None
-    informalization: str | None
-
-    @property
-    def statement(self) -> str:
-        """The source that the description depends on, without a proof."""
-        return statement_text(self.source_text)
-
-    @classmethod
-    def from_declaration(cls, declaration: Declaration) -> "DeclarationData":
-        """Copy the fields needed for informalization out of an ORM object.
-
-        Args:
-            declaration: Declaration ORM object.
-
-        Returns:
-            Detached plain-data copy, safe to use from concurrent tasks.
-        """
-        return cls(
-            id=declaration.id,
-            name=declaration.name,
-            source_text=declaration.source_text,
-            docstring=declaration.docstring,
-            dependencies=declaration.dependencies,
-            informalization=declaration.informalization,
-        )
-
-
-# --- Processing Functions ---
-
-
-@cache
-def common_dependencies() -> frozenset[str]:
-    """Return the dependency names that prompts leave out.
-
-    They are names such as ``Eq`` and ``HAdd.hAdd`` that occur in a large share
-    of statements and that a language model already knows.
-
-    Returns:
-        The names listed in ``common_dependencies.txt``.
-    """
-    lines = COMMON_DEPENDENCIES_PATH.read_text(encoding="utf-8").splitlines()
-    names = (line.strip() for line in lines)
-    return frozenset(name for name in names if name and not name.startswith("#"))
-
-
-def format_dependencies(
-    dependencies: str | list[str] | None, informalizations_by_name: dict[str, str]
-) -> str:
-    """Format known dependency descriptions as prompt context.
-
-    Common dependencies and dependencies without a description are skipped;
-    the first MAX_PROMPT_DEPENDENCIES of the rest are listed.
-
-    Args:
-        dependencies: Dependency names as JSON string, list, or None.
-        informalizations_by_name: Map of declaration names to informalizations.
-
-    Returns:
-        "Dependencies:" followed by one line per listed dependency, or "" when
-        there is none.
-    """
-    skipped = common_dependencies()
-    described = [
-        name
-        for name in parse_dependencies(dependencies)
-        if name not in skipped and name in informalizations_by_name
-    ]
-    lines = []
-    for name in described[:MAX_PROMPT_DEPENDENCIES]:
-        description = informalizations_by_name[name]
-        if len(description) > MAX_DEPENDENCY_DESCRIPTION_LENGTH:
-            description = description[: MAX_DEPENDENCY_DESCRIPTION_LENGTH - 3] + "..."
-        lines.append(f"- {name}: {description}")
-    return "Dependencies:\n" + "\n".join(lines) if lines else ""
-
-
-def build_prompt(
-    declaration_data: DeclarationData,
-    prompt_template: str,
-    informalizations_by_name: dict[str, str],
-) -> str:
-    """Fill the prompt template for one declaration.
-
-    Args:
-        declaration_data: Declaration to describe.
-        prompt_template: Template with name/source_text/docstring/dependencies.
-        informalizations_by_name: Map of declaration names to informalizations.
-
-    Returns:
-        The formatted prompt.
-    """
-    return prompt_template.format(
-        name=declaration_data.name,
-        source_text=declaration_data.statement,
-        docstring=declaration_data.docstring or "No docstring available",
-        dependencies=format_dependencies(
-            declaration_data.dependencies, informalizations_by_name
-        ),
-    )
-
-
-async def process_one_declaration(
-    *,
-    declaration_data: DeclarationData,
-    client: OpenRouterClient,
-    model: str,
-    prompt_template: str,
-    informalizations_by_name: dict[str, str],
-    cache: InformalizationCache,
-    semaphore: asyncio.Semaphore,
-) -> InformalizationResult:
-    """Process a single declaration and generate its informalization.
-
-    Args:
-        declaration_data: Plain data extracted from Declaration ORM object
-        client: OpenRouter client
-        model: Model name to use
-        prompt_template: Prompt template string
-        informalizations_by_name: Map of declaration names to informalizations
-        cache: Map of (name, statement text) to cached informalizations
-        semaphore: Concurrency control semaphore
-
-    Returns:
-        InformalizationResult with declaration info and generated informalization
-        (None if the declaration was already informalized or the LLM returned
-        an empty response).
-    """
-
-    def result(informalization: str | None) -> InformalizationResult:
-        return InformalizationResult(
-            declaration_id=declaration_data.id,
-            declaration_name=declaration_data.name,
-            informalization=informalization,
-        )
-
-    if declaration_data.informalization is not None:
-        return result(None)
-
-    cache_key = (declaration_data.name, declaration_data.statement)
-    if cache_key in cache:
-        return result(cache[cache_key])
-
-    async with semaphore:
-        prompt = build_prompt(
-            declaration_data, prompt_template, informalizations_by_name
-        )
-        response = await client.generate(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-        )
-
-    if response.choices and response.choices[0].message.content:
-        return result(response.choices[0].message.content.strip())
-
-    logger.warning("Empty response for declaration %s", declaration_data.name)
-    return result(None)
-
-
-@dataclass
-class LayerProgress:
-    """Total and per-commit-batch progress bars for layer processing."""
+class RunProgress:
+    """Total and per-commit-batch progress bars."""
 
     progress: Progress
     total_task: TaskID
     batch_task: TaskID
 
-    def advance(self) -> None:
-        """Record one processed declaration."""
-        self.progress.update(self.total_task, advance=1)
-        self.progress.update(self.batch_task, advance=1)
+    def advance(self, count: int = 1) -> None:
+        """Record processed declarations."""
+        self.progress.update(self.total_task, advance=count)
+        self.progress.update(self.batch_task, advance=count)
 
     def reset_batch(self) -> None:
         """Restart the batch bar after a commit."""
@@ -240,28 +89,65 @@ class LayerProgress:
 
 @dataclass
 class InformalizationRun:
-    """Shared state for generating informalizations with an LLM."""
+    """Shared state for generating informalizations."""
 
     session: AsyncSession
-    client: OpenRouterClient
-    model: str
-    prompt_template: str
-    informalizations_by_name: dict[str, str]
-    cache: InformalizationCache
+    generator: TextGenerator
+    terms: TermIndex
     semaphore: asyncio.Semaphore
     commit_batch_size: int
 
-    async def informalize(self, data: DeclarationData) -> InformalizationResult:
-        """Generate the informalization of one declaration."""
-        return await process_one_declaration(
-            declaration_data=data,
-            client=self.client,
-            model=self.model,
-            prompt_template=self.prompt_template,
-            informalizations_by_name=self.informalizations_by_name,
-            cache=self.cache,
-            semaphore=self.semaphore,
+    async def describe(self, group: Sequence[Target]) -> dict[str, str]:
+        """Send one request and read the descriptions it returns.
+
+        Args:
+            group: The declarations to ask for, at least one.
+
+        Returns:
+            The description of each declaration the answer covers, by name.
+            A request that fails is logged and returns nothing.
+        """
+        prompt = render_prompt(
+            [PromptDeclaration(t.name, t.statement, t.note) for t in group],
+            self.terms.terms_for(target.dependencies for target in group),
         )
+        try:
+            async with self.semaphore:
+                answer = await self.generator.generate(prompt)
+        except Exception as error:  # One bad request must not end the run.
+            logger.warning("Request for %s failed: %s", group[0].name, error)
+            return {}
+        if len(group) > 1:
+            return parse_group_answer(answer, [target.name for target in group])
+        return {group[0].name: answer.strip()} if answer and answer.strip() else {}
+
+    async def informalize(self, group: Sequence[Target]) -> list[InformalizationResult]:
+        """Describe a group, asking again alone for what the answer left out.
+
+        Args:
+            group: The declarations of one request.
+
+        Returns:
+            One result per declaration, with no informalization for a
+            declaration that could not be described.
+        """
+        described = await self.describe(group)
+        missing = [target for target in group if target.name not in described]
+        if missing and len(group) > 1:
+            logger.info(
+                "%d of %d declarations missing from a grouped answer; retrying",
+                len(missing),
+                len(group),
+            )
+            for retried in await asyncio.gather(*(self.describe([t]) for t in missing)):
+                described.update(retried)
+        for target in group:
+            if target.name not in described:
+                logger.warning("No description for declaration %s", target.name)
+        return [
+            InformalizationResult(target.id, target.name, described.get(target.name))
+            for target in group
+        ]
 
     async def commit(self, pending_updates: list[dict]) -> None:
         """Write a batch of informalization updates and commit."""
@@ -270,71 +156,54 @@ class InformalizationRun:
         logger.info("Committed batch of %d updates", len(pending_updates))
 
 
-async def process_layer(
-    run: InformalizationRun,
-    layer: list[Declaration],
-    layer_progress: LayerProgress,
+async def _process_groups(
+    run: InformalizationRun, groups: Sequence[Sequence[Target]], progress: RunProgress
 ) -> int:
-    """Process a single dependency layer concurrently.
-
-    Args:
-        run: Shared informalization state.
-        layer: List of declarations in this layer
-        layer_progress: Progress bars to advance.
-
-    Returns:
-        Number of declarations informalized in this layer
-    """
+    """Run every group concurrently and commit the results in batches."""
     processed = 0
     pending_updates: list[dict] = []
-
-    # Copy ORM data before starting tasks to avoid concurrent session access
-    tasks = [
-        asyncio.create_task(run.informalize(DeclarationData.from_declaration(d)))
-        for d in layer
-    ]
-
+    tasks = [asyncio.create_task(run.informalize(group)) for group in groups]
     for completed in asyncio.as_completed(tasks):
-        result = await completed
-        if result.informalization:
-            pending_updates.append(
-                {"id": result.declaration_id, "informalization": result.informalization}
-            )
-            run.informalizations_by_name[result.declaration_name] = (
-                result.informalization
-            )
-            processed += 1
-
-        layer_progress.advance()
+        results = await completed
+        for result in results:
+            if result.informalization:
+                pending_updates.append(
+                    {
+                        "id": result.declaration_id,
+                        "informalization": result.informalization,
+                    }
+                )
+                processed += 1
+        progress.advance(len(results))
         if len(pending_updates) >= run.commit_batch_size:
             await run.commit(pending_updates)
             pending_updates.clear()
-            layer_progress.reset_batch()
-
+            progress.reset_batch()
     if pending_updates:
         await run.commit(pending_updates)
-        layer_progress.reset_batch()
-
+        progress.reset_batch()
     return processed
 
 
-async def process_layers(
-    run: InformalizationRun, layers: list[list[Declaration]]
+async def process_groups(
+    run: InformalizationRun, groups: Sequence[Sequence[Target]]
 ) -> int:
-    """Process declarations layer by layer with progress tracking.
+    """Describe every group with progress tracking.
 
     Args:
         run: Shared informalization state.
-        layers: List of dependency layers to process
+        groups: The requests to send, from ``plan_groups``.
 
     Returns:
-        Number of declarations processed
-    """
-    total = sum(len(layer) for layer in layers)
-    processed = 0
+        Number of declarations informalized.
 
+    Raises:
+        RuntimeError: If there were declarations to describe and the model
+            described none of them, which means the provider is not working.
+    """
+    total = sum(len(group) for group in groups)
     with create_progress() as progress:
-        layer_progress = LayerProgress(
+        run_progress = RunProgress(
             progress=progress,
             total_task=progress.add_task(f"[cyan]Total ({total:,})", total=total),
             batch_task=progress.add_task(
@@ -342,20 +211,10 @@ async def process_layers(
                 total=run.commit_batch_size,
             ),
         )
-        for layer_num, layer in enumerate(layers, 1):
-            logger.info(
-                "Processing layer %d/%d (%d declarations)",
-                layer_num,
-                len(layers),
-                len(layer),
-            )
-            layer_processed = await process_layer(run, layer, layer_progress)
-            processed += layer_processed
-            logger.info(
-                "Completed layer %d: %d/%d declarations informalized",
-                layer_num,
-                layer_processed,
-                len(layer),
-            )
-
+        processed = await _process_groups(run, groups, run_progress)
+    if total and not processed:
+        raise RuntimeError(
+            "The model described none of the declarations; check the provider, "
+            "the model name and the credentials"
+        )
     return processed

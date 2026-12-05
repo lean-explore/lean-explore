@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from lean_explore.extract.docgen.common import new_progress
 from lean_explore.extract.types import Declaration
 from lean_explore.models import Declaration as DBDeclaration
+from lean_explore.models import StatementContext
 
 
 def _insert_statement(declaration: Declaration) -> Insert:
@@ -26,6 +27,19 @@ def _insert_statement(declaration: Declaration) -> Insert:
             source_text=declaration.source_text,
             source_link=declaration.source_link,
             dependencies=dependencies_json,
+        )
+        .on_conflict_do_nothing(index_elements=["name"])
+    )
+
+
+def _context_statement(declaration: Declaration) -> Insert:
+    """Build an insert for a declaration's statement context."""
+    return (
+        insert(StatementContext)
+        .values(
+            name=declaration.name,
+            context=declaration.statement_context,
+            note=declaration.statement_note,
         )
         .on_conflict_do_nothing(index_elements=["name"])
     )
@@ -60,6 +74,8 @@ async def insert_declarations_batch(
                 for declaration in declarations[i : i + batch_size]:
                     result = await session.execute(_insert_statement(declaration))
                     inserted_count += cast(CursorResult, result).rowcount
+                    if declaration.statement_context:
+                        await session.execute(_context_statement(declaration))
                     progress.update(task, advance=1)
 
     return inserted_count

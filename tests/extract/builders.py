@@ -6,6 +6,7 @@ embedding model.
 """
 
 import asyncio
+import json
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import Session
 
-from lean_explore.models import Base, Declaration
+from lean_explore.models import Base, Declaration, StatementContext
 
 
 def make_declaration(
@@ -25,13 +26,14 @@ def make_declaration(
     embedding: list[float] | None = None,
     source_text: str | None = None,
     docstring: str | None = None,
+    module: str = "Test",
 ) -> Declaration:
     """Create a Declaration with sensible defaults for the required columns."""
     if isinstance(dependencies, list):
         dependencies = "[" + ", ".join(f'"{d}"' for d in dependencies) + "]"
     return Declaration(
         name=name,
-        module="Test",
+        module=module,
         docstring=docstring,
         source_text=source_text or f"def {name} := 0",
         source_link=f"https://example.com/{name}",
@@ -39,6 +41,11 @@ def make_declaration(
         informalization=informalization,
         informalization_embedding=embedding,
     )
+
+
+def make_context(name: str, context: str, note: str | None = None) -> StatementContext:
+    """Create the statement context row of a declaration."""
+    return StatementContext(name=name, context=context, note=note)
 
 
 def sqlite_url(path: Path, *, async_driver: bool = True) -> str:
@@ -80,46 +87,63 @@ def llm_response(content: str | None) -> SimpleNamespace:
     return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
 
-class FakeLLMClient:
-    """Fake OpenRouter client describing each declaration by its name.
+class FakeTextGenerator:
+    """Fake model describing each requested declaration by its name.
 
-    The declaration name is read from the "Name:" line of the prompt, which is
-    present both in the real prompt template and in the small test templates.
+    The requested names are read from the "Declaration name:" lines of the
+    prompt. One name gets a plain paragraph; several get a JSON object from
+    name to paragraph, as the grouped output format asks.
     """
 
-    NAME_PATTERN = re.compile(r"Name:\**\s*(\S+)")
+    NAME_PATTERN = re.compile(r"^(?:### )?Declaration name: (\S+)$", re.MULTILINE)
 
-    def __init__(self, *, empty_for: set[str] = frozenset(), delay: float = 0.0):
+    def __init__(
+        self,
+        *,
+        empty_for: set[str] = frozenset(),
+        omit_from_groups: set[str] = frozenset(),
+        delay: float = 0.0,
+    ):
         """Initialize the fake.
 
         Args:
-            empty_for: Declaration names that get an empty response.
+            empty_for: Declaration names that never get a description.
+            omit_from_groups: Names left out of grouped answers only.
             delay: Seconds to sleep per call, to observe concurrency.
         """
         self.empty_for = empty_for
+        self.omit_from_groups = omit_from_groups
         self.delay = delay
         self.prompts: dict[str, str] = {}
-        self.order: list[str] = []
+        self.requests: list[tuple[str, ...]] = []
         self.active = 0
         self.max_active = 0
 
-    async def generate(self, *, model, messages, temperature):
-        """Return "  Description of <name>.  " (untrimmed) for the prompt."""
-        prompt = messages[0]["content"]
-        name = self.NAME_PATTERN.search(prompt).group(1)
+    @property
+    def order(self) -> list[str]:
+        """Every requested name, in request order."""
+        return [name for request in self.requests for name in request]
+
+    async def generate(self, prompt: str) -> str | None:
+        """Describe the declarations a prompt asks for."""
+        names = tuple(self.NAME_PATTERN.findall(prompt))
         self.active += 1
         self.max_active = max(self.max_active, self.active)
         await asyncio.sleep(self.delay)
         self.active -= 1
-        self.prompts[name] = prompt
-        self.order.append(name)
-        return llm_response(
-            None if name in self.empty_for else describe(name, pad=True)
+        self.requests.append(names)
+        for name in names:
+            self.prompts[name] = prompt
+        if len(names) == 1:
+            return None if names[0] in self.empty_for else describe(names[0], pad=True)
+        skipped = self.empty_for | self.omit_from_groups
+        return json.dumps(
+            {name: describe(name, pad=True) for name in names if name not in skipped}
         )
 
 
 def describe(name: str, *, pad: bool = False) -> str:
-    """Return the description FakeLLMClient generates for a name."""
+    """Return the description FakeTextGenerator generates for a name."""
     text = f"Description of {name}."
     return f"  {text}  " if pad else text
 

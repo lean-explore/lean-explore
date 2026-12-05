@@ -12,80 +12,21 @@ Layers: CLI resolution (``resolve_*``), orchestration (``run_pipeline``), steps.
 import asyncio
 import logging
 import os
-from dataclasses import dataclass
 from pathlib import Path
 
 import click
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from lean_explore.config import Config
+from lean_explore.extract.settings import (
+    EmbeddingSettings,
+    InformalizeSettings,
+    PipelineSteps,
+)
 from lean_explore.models import Base
 from lean_explore.util.logging import setup_logging
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class PipelineSteps:
-    """Which enrichment steps of the pipeline to run.
-
-    Attributes:
-        parse_docs: Parse doc-gen4 output into the database.
-        informalize: Generate informal natural language descriptions.
-        embeddings: Generate vector embeddings.
-        index: Build FAISS and BM25 search indices.
-    """
-
-    parse_docs: bool
-    informalize: bool
-    embeddings: bool
-    index: bool
-
-    def enabled_names(self) -> list[str]:
-        """Return the CLI names of the enabled steps, in execution order."""
-        flags = {
-            "parse-docs": self.parse_docs,
-            "informalize": self.informalize,
-            "embeddings": self.embeddings,
-            "index": self.index,
-        }
-        return [name for name, enabled in flags.items() if enabled]
-
-
-@dataclass(frozen=True)
-class InformalizeSettings:
-    """Settings for the informalization step.
-
-    Attributes:
-        model: LLM model used to generate informalizations.
-        batch_size: Number of results committed per database batch.
-        max_concurrent: Maximum concurrent LLM requests.
-        limit: Maximum number of declarations to process, or None for all.
-    """
-
-    model: str
-    batch_size: int
-    max_concurrent: int
-    limit: int | None
-
-
-@dataclass(frozen=True)
-class EmbeddingSettings:
-    """Settings for the embeddings step.
-
-    Attributes:
-        model_name: Sentence transformer model name.
-        batch_size: Batch size for embedding generation.
-        limit: Maximum number of declarations to process, or None for all.
-        max_seq_length: Maximum token sequence length.
-        server_url: Running backend to delegate embedding generation to, if any.
-    """
-
-    model_name: str
-    batch_size: int
-    limit: int | None
-    max_seq_length: int
-    server_url: str | None
 
 
 def resolve_steps(
@@ -214,7 +155,10 @@ async def _run_informalize_step(
     logger.info("Step 2: Generating informal descriptions...")
     await informalize_declarations(
         engine,
+        provider=settings.provider,
         model=settings.model,
+        reasoning_effort=settings.reasoning_effort,
+        group_size=settings.group_size,
         commit_batch_size=settings.batch_size,
         max_concurrent=settings.max_concurrent,
         limit=settings.limit,
@@ -295,7 +239,10 @@ async def run_pipeline(
     informalize: bool = True,
     embeddings: bool = True,
     index: bool = True,
-    informalize_model: str = "google/gemini-3-flash-preview",
+    informalize_provider: str = "openrouter",
+    informalize_model: str | None = None,
+    informalize_reasoning_effort: str | None = None,
+    informalize_group_size: int = 8,
     informalize_batch_size: int = 1000,
     informalize_max_concurrent: int = 100,
     informalize_limit: int | None = None,
@@ -317,7 +264,13 @@ async def run_pipeline(
         informalize: Run informalization step
         embeddings: Run embeddings generation step
         index: Run FAISS index building step
-        informalize_model: LLM model for generating informalizations
+        informalize_provider: Model provider for informalization
+            (``openrouter``, ``codex`` or ``claude``)
+        informalize_model: Model for generating informalizations, or None for
+            the provider's default
+        informalize_reasoning_effort: Reasoning effort to request, or None for
+            the provider's default
+        informalize_group_size: Declarations asked for in one request
         informalize_batch_size: Commit batch size for informalization
         informalize_max_concurrent: Maximum concurrent informalization requests
         informalize_limit: Limit number of declarations to informalize
@@ -330,11 +283,11 @@ async def run_pipeline(
         verbose: Enable verbose logging
 
     Raises:
-        RuntimeError: If informalization is enabled but ``OPENROUTER_API_KEY``
-            is not set.
+        RuntimeError: If informalization runs through OpenRouter but
+            ``OPENROUTER_API_KEY`` is not set.
     """
     setup_logging(verbose)
-    if informalize:
+    if informalize and informalize_provider == "openrouter":
         _require_openrouter_key()
 
     steps = PipelineSteps(parse_docs, informalize, embeddings, index)
@@ -356,6 +309,9 @@ async def run_pipeline(
                 batch_size=informalize_batch_size,
                 max_concurrent=informalize_max_concurrent,
                 limit=informalize_limit,
+                provider=informalize_provider,
+                reasoning_effort=informalize_reasoning_effort,
+                group_size=informalize_group_size,
             ),
             EmbeddingSettings(
                 model_name=embedding_model,
@@ -402,9 +358,26 @@ async def run_pipeline(
     help="Run FAISS index building step (uses latest extraction)",
 )
 @click.option(
+    "--informalize-provider",
+    type=click.Choice(["openrouter", "codex", "claude"]),
+    default="openrouter",
+    help="Model provider: the OpenRouter API, or the Codex or Claude CLI",
+)
+@click.option(
     "--informalize-model",
-    default="google/gemini-3-flash-preview",
-    help="LLM model for generating informalizations",
+    default=None,
+    help="Model for generating informalizations (default: the provider's)",
+)
+@click.option(
+    "--informalize-reasoning-effort",
+    default=None,
+    help="Reasoning effort to request (default: the provider's)",
+)
+@click.option(
+    "--informalize-group-size",
+    type=click.IntRange(min=1),
+    default=8,
+    help="Declarations asked for in one request",
 )
 @click.option(
     "--informalize-max-concurrent",
@@ -454,7 +427,10 @@ def main(
     informalize: bool | None,
     embeddings: bool | None,
     index: bool | None,
-    informalize_model: str,
+    informalize_provider: str,
+    informalize_model: str | None,
+    informalize_reasoning_effort: str | None,
+    informalize_group_size: int,
     informalize_max_concurrent: int,
     informalize_limit: int | None,
     embedding_model: str,
@@ -481,7 +457,10 @@ def main(
             informalize=steps.informalize,
             embeddings=steps.embeddings,
             index=steps.index,
+            informalize_provider=informalize_provider,
             informalize_model=informalize_model,
+            informalize_reasoning_effort=informalize_reasoning_effort,
+            informalize_group_size=informalize_group_size,
             informalize_max_concurrent=informalize_max_concurrent,
             informalize_limit=informalize_limit,
             embedding_model=embedding_model,

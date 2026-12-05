@@ -28,6 +28,7 @@ from lean_explore.extract.docgen.lean_source import select_source_lines
 from lean_explore.extract.packages.config import PackageConfig
 from lean_explore.extract.source.context import context_source_files
 from lean_explore.extract.source.fetch import read_commit, source_directory
+from lean_explore.extract.source.statement_context import statement_contexts
 from lean_explore.extract.types import Declaration
 
 logger = logging.getLogger(__name__)
@@ -221,10 +222,12 @@ def _read_rows(
 ) -> dict[str, tuple[Declaration, list[str]]]:
     """Parse the files and build the stored rows by name, in file order.
 
-    Each row comes with the names the parser resolved in its signature. The
-    parser's output is released on return, before the rows are worked on.
+    Each row comes with the names the parser resolved in its signature and
+    carries its statement context. The parser's output is released on return,
+    before the rows are worked on.
     """
-    parsed = load_parser().parse_files(
+    parser = load_parser()
+    parsed = parser.parse_files(
         [str(path) for path in paths],
         root=str(source_root),
         text=True,
@@ -240,6 +243,12 @@ def _read_rows(
         ):
             # A name declared twice keeps its first declaration.
             rows.setdefault(row[0].name, row)
+    contexts = statement_contexts(parser, paths, parsed)
+    for name, (declaration, _) in rows.items():
+        context = contexts.get(name)
+        if context is not None:
+            declaration.statement_context = context.statement
+            declaration.statement_note = context.note
     return rows
 
 

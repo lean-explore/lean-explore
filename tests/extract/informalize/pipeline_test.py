@@ -1,46 +1,47 @@
 """End-to-end tests for informalize_declarations.
 
-Each test runs the real pipeline against SQLite database files with a fake LLM
-client, and checks what ends up stored in the database.
+Each test runs the real pipeline against SQLite database files with a fake
+model, and checks what ends up stored in the database.
 """
 
 import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from lean_explore.extract.informalize import pipeline
 from lean_explore.extract.informalize.pipeline import informalize_declarations
 from tests.extract.builders import (
-    FakeLLMClient,
+    FakeTextGenerator,
     create_database,
     describe,
     load_by_name,
+    make_context,
     make_declaration,
+    sqlite_url,
     write_database,
 )
 
 
 @pytest.fixture
-def llm(monkeypatch) -> FakeLLMClient:
-    """Install a fake LLM client in place of OpenRouterClient."""
-    client = FakeLLMClient()
-    monkeypatch.setattr(pipeline, "OpenRouterClient", lambda: client)
-    return client
+def model() -> FakeTextGenerator:
+    """A fake model that describes whatever it is asked for."""
+    return FakeTextGenerator()
 
 
 @pytest.fixture
-def no_llm(monkeypatch):
-    """Fail the test if an LLM client is created."""
+def no_model(monkeypatch):
+    """Fail the test if a model is created."""
 
-    def fail():
-        raise AssertionError("OpenRouterClient should not be created")
+    def fail(*arguments):
+        raise AssertionError("no model should be created")
 
-    monkeypatch.setattr(pipeline, "OpenRouterClient", fail)
+    monkeypatch.setattr(pipeline, "create_text_generator", fail)
 
 
-async def _informalize(tmp_path, declarations, **kwargs) -> dict:
+async def _informalize(tmp_path, rows, generator=None, **kwargs) -> dict:
     """Run informalize_declarations on a fresh database; return stored rows."""
-    engine = await create_database(tmp_path / "run" / "lean_explore.db", declarations)
-    kwargs.setdefault("model", "test-model")
-    await informalize_declarations(engine, **kwargs)
+    engine = await create_database(tmp_path / "run" / "lean_explore.db", rows)
+    await informalize_declarations(engine, generator=generator, **kwargs)
     stored = await load_by_name(engine)
     await engine.dispose()
     return stored
@@ -48,46 +49,71 @@ async def _informalize(tmp_path, declarations, **kwargs) -> dict:
 
 def _chain() -> list:
     return [
-        make_declaration("Top", dependencies=["Mid", "Base"]),
-        make_declaration("Mid", dependencies=["Base"]),
         make_declaration("Base"),
+        make_declaration("Mid", dependencies=["Base"]),
+        make_declaration("Top", dependencies=["Mid", "Base"]),
     ]
 
 
 class TestInformalizeDeclarations:
     """Tests for the informalization pipeline."""
 
-    async def test_informalizes_in_dependency_order(self, tmp_path, previous_runs, llm):
-        """Dependencies are described first and passed as prompt context."""
-        stored = await _informalize(tmp_path, _chain())
+    async def test_groups_a_module_into_one_request(
+        self, tmp_path, previous_runs, model
+    ):
+        """Declarations of a module are asked for together, in file order."""
+        stored = await _informalize(tmp_path, _chain(), model)
 
-        assert llm.order == ["Base", "Mid", "Top"]
-        assert f"- Mid: {describe('Mid')}" in llm.prompts["Top"]
-        assert f"- Base: {describe('Base')}" in llm.prompts["Top"]
-        assert "**Declaration Name:** Top" in llm.prompts["Top"]
+        assert model.requests == [("Base", "Mid", "Top")]
         assert {n: d.informalization for n, d in stored.items()} == {
             n: describe(n) for n in ["Top", "Mid", "Base"]
         }
 
-    async def test_existing_informalizations_are_kept_and_used(
-        self, tmp_path, previous_runs, llm
+    async def test_group_size_and_modules_split_requests(
+        self, tmp_path, previous_runs, model
     ):
-        """Already described declarations are not resent but give context."""
-        declarations = [
+        """A request holds at most group_size declarations of one module."""
+        rows = [make_declaration(f"A{i}", module="A") for i in range(3)]
+        rows.append(make_declaration("B0", module="B"))
+
+        await _informalize(tmp_path, rows, model, group_size=2)
+
+        assert sorted(model.requests) == [("A0", "A1"), ("A2",), ("B0",)]
+
+    async def test_terms_are_defined_from_stored_source(
+        self, tmp_path, previous_runs, model
+    ):
+        """A dependency's Lean source is quoted, not its description."""
+        rows = [
             make_declaration("Base", informalization="Existing base."),
             make_declaration("Mid", dependencies=["Base"]),
         ]
 
-        stored = await _informalize(tmp_path, declarations)
+        stored = await _informalize(tmp_path, rows, model)
 
-        assert llm.order == ["Mid"]
-        assert "- Base: Existing base." in llm.prompts["Mid"]
+        assert model.order == ["Mid"]
+        assert "-- Base\ndef Base := 0" in model.prompts["Mid"]
+        assert "Existing base." not in model.prompts["Mid"]
         assert stored["Base"].informalization == "Existing base."
 
-    async def test_reuses_matching_informalizations_from_previous_runs(
-        self, tmp_path, previous_runs, llm
+    async def test_statement_context_replaces_the_source(
+        self, tmp_path, previous_runs, model
     ):
-        """Previous results are reused only when name and source text match."""
+        """A recorded context and note are what the model is shown."""
+        rows = [
+            make_declaration("Foo", source_text="theorem Foo : a = a := rfl"),
+            make_context("Foo", "variable (a : Nat)\ntheorem Foo : a = a", "Note."),
+        ]
+
+        await _informalize(tmp_path, rows, model)
+
+        assert "variable (a : Nat)\ntheorem Foo : a = a\n```" in model.prompts["Foo"]
+        assert "Requested declaration: Note." in model.prompts["Foo"]
+
+    async def test_reuses_matching_informalizations_from_previous_runs(
+        self, tmp_path, previous_runs, model
+    ):
+        """Previous results are reused only when name and statement match."""
         data_directory, cache_directory = previous_runs
         write_database(
             data_directory / "v1" / "lean_explore.db",
@@ -103,26 +129,78 @@ class TestInformalizeDeclarations:
             [make_declaration("Base", informalization="Older cached base.")],
         )
 
-        stored = await _informalize(tmp_path, _chain())
+        stored = await _informalize(tmp_path, _chain(), model)
 
-        assert llm.order == ["Mid", "Top"]
+        assert model.order == ["Mid", "Top"]
         assert stored["Base"].informalization == "Cached base."
-        assert "- Base: Cached base." in llm.prompts["Mid"]
         assert stored["Mid"].informalization == describe("Mid")
 
+    async def test_changed_scope_is_not_served_from_the_cache(
+        self, tmp_path, previous_runs, model
+    ):
+        """The same source under a different variable line is described again."""
+        data_directory, _ = previous_runs
+        source = "theorem Foo : a = a := rfl"
+        write_database(
+            data_directory / "lean_explore.db",
+            [
+                make_declaration("Foo", source_text=source, informalization="Old."),
+                make_context("Foo", "variable (a : Nat)\ntheorem Foo : a = a"),
+                make_declaration("Bar", source_text=source, informalization="Kept."),
+                make_context("Bar", "variable (a : Int)\ntheorem Bar : a = a"),
+            ],
+        )
+        rows = [
+            make_declaration("Foo", source_text=source),
+            make_context("Foo", "variable (a : Int)\ntheorem Foo : a = a"),
+            make_declaration("Bar", source_text=source),
+            make_context("Bar", "variable (a : Int)\ntheorem Bar : a = a"),
+        ]
+
+        stored = await _informalize(tmp_path, rows, model)
+
+        assert model.order == ["Foo"]
+        assert stored["Foo"].informalization == describe("Foo")
+        assert stored["Bar"].informalization == "Kept."
+
+    async def test_database_without_the_context_table(
+        self, tmp_path, previous_runs, model
+    ):
+        """An older database, without statement contexts, is still read."""
+        data_directory, _ = previous_runs
+        for directory in (data_directory, tmp_path / "run"):
+            path = write_database(
+                directory / "lean_explore.db",
+                [make_declaration("Base", informalization="Cached base.")]
+                if directory == data_directory
+                else [make_declaration("Base"), make_declaration("New")],
+            )
+            engine = create_engine(sqlite_url(path, async_driver=False))
+            with engine.begin() as connection:
+                connection.execute(text("DROP TABLE statement_contexts"))
+            engine.dispose()
+        engine = create_async_engine(sqlite_url(tmp_path / "run" / "lean_explore.db"))
+
+        await informalize_declarations(engine, generator=model)
+
+        stored = await load_by_name(engine)
+        await engine.dispose()
+        assert stored["Base"].informalization == "Cached base."
+        assert stored["New"].informalization == describe("New")
+
     async def test_unreadable_previous_database_is_skipped(
-        self, tmp_path, previous_runs, llm
+        self, tmp_path, previous_runs, model
     ):
         """A corrupt cache database does not stop the run."""
         data_directory, _ = previous_runs
         (data_directory / "lean_explore.db").write_text("not a database")
 
-        stored = await _informalize(tmp_path, [make_declaration("Base")])
+        stored = await _informalize(tmp_path, [make_declaration("Base")], model)
 
         assert stored["Base"].informalization == describe("Base")
 
-    async def test_all_cached_makes_no_llm_calls(self, tmp_path, previous_runs, no_llm):
-        """When every declaration is cached no LLM client is created."""
+    async def test_all_cached_creates_no_model(self, tmp_path, previous_runs, no_model):
+        """When every declaration is cached no model is created."""
         data_directory, _ = previous_runs
         write_database(
             data_directory / "lean_explore.db",
@@ -135,7 +213,7 @@ class TestInformalizeDeclarations:
 
         assert stored["Base"].informalization == "Cached base."
 
-    async def test_nothing_to_do(self, tmp_path, previous_runs, no_llm):
+    async def test_nothing_to_do(self, tmp_path, previous_runs, no_model):
         """A fully informalized database is left alone."""
         stored = await _informalize(
             tmp_path, [make_declaration("Base", informalization="Done.")]
@@ -144,44 +222,66 @@ class TestInformalizeDeclarations:
         assert stored["Base"].informalization == "Done."
 
     async def test_limit_caps_declarations_processed(
-        self, tmp_path, previous_runs, llm
+        self, tmp_path, previous_runs, model
     ):
         """Only `limit` declarations are informalized."""
         declarations = [make_declaration(f"D{i}") for i in range(5)]
 
-        stored = await _informalize(tmp_path, declarations, limit=2)
+        stored = await _informalize(tmp_path, declarations, model, limit=2)
 
-        assert len(llm.order) == 2
+        assert len(model.order) == 2
         assert sum(d.informalization is not None for d in stored.values()) == 2
 
     async def test_small_commit_batches_store_everything(
-        self, tmp_path, previous_runs, llm
+        self, tmp_path, previous_runs, model
     ):
         """Results are stored whatever the commit batch size."""
-        stored = await _informalize(tmp_path, _chain(), commit_batch_size=1)
+        stored = await _informalize(tmp_path, _chain(), model, commit_batch_size=1)
 
         assert all(d.informalization == describe(n) for n, d in stored.items())
 
-    async def test_empty_llm_responses_are_left_unset(
-        self, tmp_path, previous_runs, llm
+    async def test_undescribed_declarations_are_left_unset(
+        self, tmp_path, previous_runs, model
     ):
-        """Declarations with an empty LLM answer stay without description."""
-        llm.empty_for = {"Mid"}
+        """A declaration the model never describes stays without description."""
+        model.empty_for = {"Mid"}
 
-        stored = await _informalize(tmp_path, _chain())
+        stored = await _informalize(tmp_path, _chain(), model)
 
         assert stored["Mid"].informalization is None
-        assert "- Mid:" not in llm.prompts["Top"]
         assert stored["Top"].informalization == describe("Top")
 
-    async def test_llm_failure_aborts_run(self, tmp_path, previous_runs, monkeypatch):
-        """One failing LLM call aborts the run (known issue, kept as is)."""
+    async def test_provider_settings_create_the_model(
+        self, tmp_path, previous_runs, model, monkeypatch
+    ):
+        """Without a given model, provider settings select one."""
+        created = []
 
-        class FailingClient:
-            async def generate(self, **kwargs):
+        def create(provider, model_name, reasoning_effort):
+            created.append((provider, model_name, reasoning_effort))
+            return model
+
+        monkeypatch.setattr(pipeline, "create_text_generator", create)
+
+        stored = await _informalize(
+            tmp_path,
+            [make_declaration("Base")],
+            provider="codex",
+            model="gpt-6.1-terra",
+            reasoning_effort="none",
+        )
+
+        assert created == [("codex", "gpt-6.1-terra", "none")]
+        assert stored["Base"].informalization == describe("Base")
+
+    async def test_provider_that_never_answers_fails_the_run(
+        self, tmp_path, previous_runs
+    ):
+        """A run in which every request fails raises instead of finishing."""
+
+        class FailingGenerator:
+            async def generate(self, prompt):
                 raise RuntimeError("rate limited")
 
-        monkeypatch.setattr(pipeline, "OpenRouterClient", FailingClient)
-
-        with pytest.raises(RuntimeError, match="rate limited"):
-            await _informalize(tmp_path, [make_declaration("Base")])
+        with pytest.raises(RuntimeError, match="described none"):
+            await _informalize(tmp_path, [make_declaration("Base")], FailingGenerator())

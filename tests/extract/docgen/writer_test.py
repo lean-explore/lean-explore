@@ -7,6 +7,7 @@ from sqlalchemy import select
 from lean_explore.extract.docgen.writer import insert_declarations_batch
 from lean_explore.extract.types import Declaration
 from lean_explore.models import Declaration as DBDeclaration
+from lean_explore.models import StatementContext
 
 
 def _declaration(index: int, dependencies: list[str] | None = None) -> Declaration:
@@ -47,6 +48,24 @@ class TestInsertDeclarationsBatch:
         assert stored.source_link == "https://example.com/test0.lean#L1-L1"
         assert json.loads(stored.dependencies) == ["Nat", "Bool"]
         assert stored.informalization is None
+
+    async def test_statement_context_is_stored_beside_the_declaration(
+        self, async_db_session
+    ):
+        """A context and its note are written; declarations without one have none."""
+        with_context = _declaration(0).model_copy(
+            update={"statement_context": "variable (a : Nat)", "statement_note": "N."}
+        )
+        duplicate = with_context.model_copy(update={"statement_context": "changed"})
+
+        await insert_declarations_batch(
+            async_db_session, [with_context, duplicate, _declaration(1)]
+        )
+
+        result = await async_db_session.execute(select(StatementContext))
+        assert [(c.name, c.context, c.note) for c in result.scalars()] == [
+            ("Test.Declaration0", "variable (a : Nat)", "N.")
+        ]
 
     async def test_empty_dependencies_stored_as_null(self, async_db_session):
         """Test that None and empty dependency lists are stored as NULL."""

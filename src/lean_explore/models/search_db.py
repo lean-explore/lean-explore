@@ -41,6 +41,29 @@ class Base(DeclarativeBase):
     pass
 
 
+class StatementContext(Base):
+    """What a declaration states, with the section scope it relies on.
+
+    Informalization shows this to the model in place of the declaration's own
+    source, which leaves out section variables and included hypotheses. It is
+    working data of the extraction pipeline: search never reads it, and a
+    database without the table, or without a row for a declaration, is
+    informalized from the declaration's source.
+    """
+
+    __tablename__ = "statement_contexts"
+
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    """Fully qualified Lean name of the declaration."""
+
+    context: Mapped[str] = mapped_column(Text, nullable=False)
+    """Namespace, opened namespaces, used section variables and statement."""
+
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """How the declaration differs from ``context``, when that is the
+    statement of the declaration it is an alias of or is generated from."""
+
+
 class Declaration(Base):
     """Represents a Lean declaration for search."""
 

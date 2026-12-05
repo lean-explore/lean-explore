@@ -1,0 +1,84 @@
+"""Group declarations into requests and read grouped answers.
+
+Asking for several declarations in one request shares the instructions and
+the definitions of their terms, and with a command-line provider the tool's
+own per-request overhead. Declarations of one module are grouped in file
+order, since neighbours use the same terms. A model can leave a name out of a
+grouped answer or return something that is not the requested JSON object, so
+an answer is read strictly and whatever is missing is asked for again alone.
+"""
+
+import json
+from collections.abc import Sequence
+from itertools import groupby
+from typing import Protocol, TypeVar
+
+
+class _InModule(Protocol):
+    """A declaration with the module it belongs to."""
+
+    @property
+    def module(self) -> str: ...
+
+
+ItemT = TypeVar("ItemT", bound=_InModule)
+
+
+def plan_groups(declarations: Sequence[ItemT], group_size: int) -> list[list[ItemT]]:
+    """Split declarations into the requests to send.
+
+    Args:
+        declarations: Declarations in file order within each module.
+        group_size: Largest number of declarations in one request.
+
+    Returns:
+        Groups of consecutive declarations of one module, at most
+        ``group_size`` each.
+
+    Raises:
+        ValueError: If ``group_size`` is not positive.
+    """
+    if group_size < 1:
+        raise ValueError("group_size must be at least 1")
+    groups = []
+    for _, in_module in groupby(declarations, key=lambda item: item.module):
+        members = list(in_module)
+        for start in range(0, len(members), group_size):
+            groups.append(members[start : start + group_size])
+    return groups
+
+
+def _json_object(answer: str) -> dict | None:
+    """Find the JSON object in an answer, with or without text around it."""
+    start, end = answer.find("{"), answer.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        value = json.loads(answer[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def parse_group_answer(answer: str | None, names: Sequence[str]) -> dict[str, str]:
+    """Read the descriptions in the answer to a grouped request.
+
+    Args:
+        answer: The model's answer, or None if it gave none.
+        names: The declaration names the request asked for.
+
+    Returns:
+        The description of each requested name that the answer gives as a
+        non-empty string. Names the request did not ask for are ignored, and
+        an answer that is not a JSON object gives nothing.
+    """
+    if not answer:
+        return {}
+    described = _json_object(answer)
+    if described is None:
+        return {}
+    return {
+        name: described[name].strip()
+        for name in names
+        if isinstance(described.get(name), str) and described[name].strip()
+    }

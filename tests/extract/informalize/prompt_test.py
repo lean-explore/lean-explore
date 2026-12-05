@@ -1,0 +1,58 @@
+"""Tests for assembling informalization prompts."""
+
+from lean_explore.extract.informalize.prompt import (
+    GROUP_FORMAT,
+    SINGLE_FORMAT,
+    PromptDeclaration,
+    instructions,
+    render_prompt,
+)
+from lean_explore.extract.informalize.terms import Term
+
+FOO = PromptDeclaration("Foo", "variable [Group G]\ntheorem Foo : True")
+BAR = PromptDeclaration("Bar", "def Bar := 0", note="`Bar` is generated from `Foo`.")
+TERM = Term("Group", "class Group (G : Type) where")
+
+
+def test_single_declaration_prompt():
+    """One declaration is asked for as a paragraph, with its block last."""
+    prompt = render_prompt([FOO], [TERM])
+
+    assert prompt.startswith(instructions())
+    assert SINGLE_FORMAT in prompt
+    assert GROUP_FORMAT not in prompt
+    assert "```lean\n-- Group\nclass Group (G : Type) where\n```" in prompt
+    assert prompt.endswith(
+        "Declaration name: Foo\nDeclaration:\n"
+        "```lean\nvariable [Group G]\ntheorem Foo : True\n```"
+    )
+
+
+def test_grouped_prompt_asks_for_a_json_object():
+    """Several declarations get the grouped format and a heading each."""
+    prompt = render_prompt([FOO, BAR], [TERM])
+
+    assert GROUP_FORMAT in prompt
+    assert SINGLE_FORMAT not in prompt
+    assert prompt.startswith("Translate each Lean declaration below")
+    assert "### Declaration name: Foo\n" in prompt
+    assert "### Declaration name: Bar\n" in prompt
+    assert prompt.count("-- Group") == 1
+
+
+def test_note_is_written_between_name_and_declaration():
+    """A note tells the model which declaration is asked for."""
+    prompt = render_prompt([BAR], [])
+
+    assert (
+        "Declaration name: Bar\n"
+        "Requested declaration: `Bar` is generated from `Foo`.\n"
+        "Declaration:\n```lean\ndef Bar := 0\n```"
+    ) in prompt
+
+
+def test_no_terms_is_stated():
+    """A request without terms says so instead of leaving a gap."""
+    assert "Terms used (their Lean definitions):\n(none needed)" in render_prompt(
+        [FOO], []
+    )
