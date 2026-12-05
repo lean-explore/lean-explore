@@ -5,10 +5,113 @@ types for easy integration.
 """
 
 import os
+import re
 
+import openai
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import (
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+)
+
+_REJECTED_STATUSES = frozenset({400, 401, 402, 403, 404})
+"""Responses that the same request will get again: a malformed request, a
+bad credential, no credits, a blocked prompt, a model that does not exist."""
+
+_MODEL_REJECTED = re.compile(
+    r"not a valid model|model\b.{0,80}\b(?:not found|does not exist)"
+    r"|no endpoints found|unsupported value|not supported",
+    re.IGNORECASE,
+)
+
+_ACCOUNT_REFUSED = re.compile(
+    r"region|country|allowlist|allow list|data policy|privacy"
+    r"|provider.{0,40}(?:restrict|ignored|disabled)|key.{0,40}(?:disabled|limit)"
+    r"|(?:key|account|organi[sz]ation)\b.{0,60}not allowed",
+    re.IGNORECASE,
+)
+"""What a 403 says when it refuses the account, not the prompt."""
+
+_PROMPT_REFUSED = re.compile(
+    r"content.?policy|moderation|guardrail|flagged|\bprompt\b", re.IGNORECASE
+)
+
+
+def is_rejection(error: BaseException) -> bool:
+    """Whether the API refused a request in a way that will repeat.
+
+    Args:
+        error: What a request raised.
+
+    Returns:
+        True for a response that sending the same request again would get
+        again. Such an error is raised at once instead of being retried.
+    """
+    if not isinstance(error, openai.APIStatusError):
+        return False
+    if error.status_code not in _REJECTED_STATUSES:
+        return False
+    # A 402 for the budget of requests in flight clears as they settle.
+    return not (error.status_code == 402 and _is_passing_limit(error))
+
+
+def _is_passing_limit(error: openai.APIStatusError) -> bool:
+    """Whether a spending-limit response says to try again."""
+    return "retry-after" in error.response.headers or "in_flight" in _limit_source(
+        error
+    )
+
+
+def _limit_source(error: openai.APIStatusError) -> str:
+    """Name the budget that a response says is used up, if it names one.
+
+    OpenRouter reports it in ``error.metadata.limit_source``. Only that field
+    is read: the text of a refusal may quote the prompt, which can say
+    anything.
+    """
+    body = error.body if isinstance(error.body, dict) else {}
+    inner = body.get("error")
+    metadata = (inner if isinstance(inner, dict) else body).get("metadata")
+    source = metadata.get("limit_source") if isinstance(metadata, dict) else None
+    return source if isinstance(source, str) else ""
+
+
+def _details(error: openai.APIStatusError) -> str:
+    """The error's message and body as one text to search."""
+    return f"{error} {error.body}"
+
+
+def rejects_every_request(error: BaseException) -> bool:
+    """Whether a rejection is about the account or the model, not one prompt.
+
+    Args:
+        error: What a request raised.
+
+    Returns:
+        True for a bad credential (401), exhausted credits (402), a model or
+        setting that does not exist (404, or 400 saying so), and an account
+        that may not use the model at all (403 naming a region, a provider
+        restriction or a data policy). A blocked prompt (other 403) or
+        another malformed request (400) concerns that request only.
+    """
+    if not is_rejection(error):
+        return False
+    assert isinstance(error, openai.APIStatusError)
+    if error.status_code in (401, 402, 404):
+        return True
+    details = _details(error)
+    if error.status_code == 403:
+        # An exhausted budget blocks every request until it resets. Otherwise
+        # a refusal that names the prompt or its content is about that prompt.
+        if _limit_source(error):
+            return True
+        return not _PROMPT_REFUSED.search(details) and bool(
+            _ACCOUNT_REFUSED.search(details)
+        )
+    return bool(_MODEL_REJECTED.search(details))
 
 
 class OpenRouterClient:
@@ -31,6 +134,7 @@ class OpenRouterClient:
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
+        retry=retry_if_exception(lambda error: not is_rejection(error)),
     )
     async def generate(
         self,

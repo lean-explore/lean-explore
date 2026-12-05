@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from lean_explore.extract.docgen.common import new_progress
 from lean_explore.extract.types import Declaration
 from lean_explore.models import Declaration as DBDeclaration
+from lean_explore.models import StatementContext, create_table_if_missing
 
 
 def _insert_statement(declaration: Declaration) -> Insert:
@@ -26,6 +27,19 @@ def _insert_statement(declaration: Declaration) -> Insert:
             source_text=declaration.source_text,
             source_link=declaration.source_link,
             dependencies=dependencies_json,
+        )
+        .on_conflict_do_nothing(index_elements=["name"])
+    )
+
+
+def _context_statement(declaration: Declaration) -> Insert:
+    """Build an insert for a declaration's statement context."""
+    return (
+        insert(StatementContext)
+        .values(
+            name=declaration.name,
+            context=declaration.statement_context,
+            note=declaration.statement_note,
         )
         .on_conflict_do_nothing(index_elements=["name"])
     )
@@ -56,10 +70,18 @@ async def insert_declarations_batch(
         )
 
         async with session.begin():
+            if any(declaration.statement_context for declaration in declarations):
+                # A database made by an earlier version has no such table.
+                connection = await session.connection()
+                await connection.run_sync(create_table_if_missing, StatementContext)
             for i in range(0, len(declarations), batch_size):
                 for declaration in declarations[i : i + batch_size]:
                     result = await session.execute(_insert_statement(declaration))
-                    inserted_count += cast(CursorResult, result).rowcount
+                    inserted = cast(CursorResult, result).rowcount
+                    inserted_count += inserted
+                    # A skipped duplicate keeps the context of the stored row.
+                    if inserted and declaration.statement_context:
+                        await session.execute(_context_statement(declaration))
                     progress.update(task, advance=1)
 
     return inserted_count

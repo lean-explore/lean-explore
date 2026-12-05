@@ -6,8 +6,9 @@ Uses SQLAlchemy 2.0 syntax with SQLite for storage and FAISS for vector search.
 
 import struct
 
-from sqlalchemy import Integer, LargeBinary, Text
+from sqlalchemy import Connection, Integer, LargeBinary, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlalchemy.types import TypeDecorator
 
 
@@ -39,6 +40,76 @@ class Base(DeclarativeBase):
     """Base class for SQLAlchemy declarative models."""
 
     pass
+
+
+def create_table_if_missing(connection: Connection, model: type[Base]) -> None:
+    """Create a model's table in a database made before the table existed.
+
+    The statement is a single ``CREATE TABLE IF NOT EXISTS``, so two
+    processes preparing one database cannot fail on each other.
+
+    Args:
+        connection: Connection to the database.
+        model: The ORM model whose table is needed.
+    """
+    table = Base.metadata.tables[model.__tablename__]
+    connection.execute(CreateTable(table, if_not_exists=True))
+
+
+def create_schema(connection: Connection) -> None:
+    """Create every table and index that the database does not have yet.
+
+    Each statement is ``CREATE … IF NOT EXISTS``, so two processes preparing
+    one database cannot fail on each other.
+
+    Args:
+        connection: Connection to the database.
+    """
+    for table in Base.metadata.sorted_tables:
+        connection.execute(CreateTable(table, if_not_exists=True))
+        for index in sorted(table.indexes, key=lambda index: index.name or ""):
+            connection.execute(CreateIndex(index, if_not_exists=True))
+
+
+class StatementContext(Base):
+    """What a declaration states, with the section scope it relies on.
+
+    Informalization shows this to the model in place of the declaration's own
+    source, which leaves out section variables and included hypotheses. It is
+    working data of the extraction pipeline: search never reads it, and a
+    database without the table, or without a row for a declaration, is
+    informalized from the declaration's source.
+    """
+
+    __tablename__ = "statement_contexts"
+
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    """Fully qualified Lean name of the declaration."""
+
+    context: Mapped[str] = mapped_column(Text, nullable=False)
+    """Namespace, opened namespaces, used section variables and statement."""
+
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """How the declaration differs from ``context``, when that is the
+    statement of the declaration it is an alias of or is generated from."""
+
+
+class InformalizationInput(Base):
+    """A fingerprint of what the model was shown when it described a declaration.
+
+    An informalization is reused in a later extraction only when the
+    fingerprint of what the model would be shown now is the same. A
+    description without a row here was made before fingerprints were recorded
+    and is not reused.
+    """
+
+    __tablename__ = "informalization_inputs"
+
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    """Fully qualified Lean name of the declaration."""
+
+    fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
+    """Hash of the prompt version, the statement shown and its term definitions."""
 
 
 class Declaration(Base):

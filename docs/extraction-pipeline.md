@@ -25,11 +25,10 @@ Four stages, run in order:
    build-free parser (or its doc-gen4 output) and writes one row per
    declaration into a fresh SQLite database under a new `YYYYMMDD_HHMMSS`
    directory in `LEAN_EXPLORE_DATA_DIR`.
-3. **Informalize** (`--informalize`): calls an LLM (through OpenRouter) to
-   generate a natural-language description for each declaration. The prompt
-   includes the descriptions of up to 20 of its dependencies, leaving out the
-   names listed in `extract/informalize/common_dependencies.txt` (`Eq`,
-   `HAdd.hAdd`, `Nat` and the like), which a model already knows.
+3. **Informalize** (`--informalize`): asks a language model for a
+   natural-language description of each declaration. See
+   [Informalization](#informalization) below for what the model is shown and
+   which providers can be used.
 4. **Embed** (`--embeddings`): runs each informalization through the
    sentence-transformer to produce vector embeddings.
 5. **Index** (`--index`): builds the FAISS semantic index and the two BM25
@@ -61,12 +60,111 @@ package from GitHub.
 
 | Variable | Required for | Purpose |
 |---|---|---|
-| `OPENROUTER_API_KEY` | informalize stage | LLM calls go through [OpenRouter](https://openrouter.ai). |
+| `OPENROUTER_API_KEY` | informalize stage with `--informalize-provider openrouter` (the default) | Requests go through [OpenRouter](https://openrouter.ai). The `codex` and `claude` providers use those tools' own sign-in. |
 | `LEAN_EXPLORE_DATA_DIR` | optional | Where extractions are written. Default: `<repo-root>/data`. |
 | `LEAN_EXPLORE_PACKAGES_ROOT` | optional | Root for per-package Lean workspaces. Default: `<repo-root>/lean`. |
 | `LEAN_EXPLORE_EMBEDDING_BATCH_SIZE` | optional | Overrides the embedding batch size. |
 
 See [Configuration](./configuration.md) for the full list.
+
+## Informalization
+
+### What the model is shown
+
+A declaration's own source does not state everything it assumes: the section
+variables it uses and the hypotheses that `include` adds are written elsewhere
+in the file. A model shown only `theorem foo : a * b = b * a` has to guess what
+`a` and `b` are, and guesses wrong often. Each request therefore holds:
+
+- **The statement with its scope.** Source extraction records, for every
+  declaration, the namespace, the opened namespaces, a `variable` line with
+  exactly the section variables the declaration uses, and the declaration up
+  to its proof (`extract/source/statement_context.py`). An alias or a
+  constant that an attribute generates (`to_additive`, `to_dual`, `reassoc`,
+  `simps` and so on) gets the statement it comes from and a sentence saying
+  how it differs. Declarations extracted through doc-gen4 have no recorded
+  scope and are shown their source up to the proof.
+- **The Lean definitions of the terms it uses.** For each dependency, its
+  own statement context when one was recorded and otherwise its stored source
+  up to the proof. The names listed in
+  `extract/informalize/common_dependencies.txt` (`Eq`, `HAdd.hAdd`, `Nat` and
+  the like) and names that thousands of declarations use are left out, since
+  a model already knows them.
+
+Which section variables a declaration uses is decided on the text, following
+Lean's rule: a variable is used when the statement mentions it, when a used
+variable mentions it, when `include` names it, or when it is an instance all
+of whose variables are used; `omit` removes it. Assumptions that Lean adds
+only after resolving instances cannot be seen without building the package
+and are left out.
+
+Statement contexts are stored in the `statement_contexts` table of the
+extraction database. Search does not read it.
+
+### Requests
+
+Declarations of one module are asked for together, `--informalize-group-size`
+per request in file order, so that the instructions and the term definitions
+are sent once. Each declaration lists which of the quoted definitions are its
+own. The model answers with a JSON object from declaration name to
+description. A name that is missing from the answer is asked for again on its
+own. A run in which the model describes nothing fails, since that means the
+provider is not working.
+
+The step fills in declarations that have no description. It never replaces a
+description already in the database it is run on.
+
+Each description is stored with a fingerprint of what the model was shown
+for it: the statement, its note, and the definitions of its own terms
+(`informalization_inputs` table). When a new extraction is informalized, a
+description is copied from an earlier extraction database if the
+declaration's name and that fingerprint are both unchanged. Editing a proof
+keeps the description; changing the statement, a `variable` line it uses, or
+a definition it quotes means it is generated again.
+
+Descriptions made before fingerprints were recorded carry no record of their
+inputs and are not copied, so the first new extraction after this change
+describes every declaration again. Raising `PROMPT_VERSION` in
+`extract/informalize/prompt.py` has the same effect for later extractions and
+is the way to regenerate after changing the instructions.
+
+A request that fails is logged and its declarations are left without a
+description for the next run to pick up; that includes a single prompt the
+provider refuses, as a guardrail does. A rejected credential, exhausted
+credits, or a model or setting the provider does not have ends the run at
+once, with any provider. A provider that answers none of the first few groups
+ends it too, once the groups already in flight have finished. Descriptions
+made before a run ends this way are still written.
+
+### Providers
+
+| `--informalize-provider` | Sends requests through | Needs | Default model |
+|---|---|---|---|
+| `openrouter` | The [OpenRouter](https://openrouter.ai) API | `OPENROUTER_API_KEY` | `google/gemini-3-flash-preview` |
+| `codex` | The Codex command-line tool (`codex exec`) | `codex` on `PATH`, signed in | `gpt-6.1-terra` |
+| `claude` | The Claude Code command-line tool (`claude --print`) | `claude` on `PATH`, signed in | `claude-haiku-5-5` |
+
+The two command-line providers start one process per request with the tool's
+own instructions replaced and its tools switched off. They add their own
+context to every request, which is why grouping matters most for them. The
+`codex` provider asks for reasoning effort `none` unless
+`--informalize-reasoning-effort` says otherwise.
+
+```bash
+# OpenRouter, any hosted model
+python -m lean_explore.extract --informalize \
+  --informalize-model deepseek/deepseek-v4.1-flash-1017 \
+  --informalize-reasoning-effort low
+
+# OpenAI models through Codex
+python -m lean_explore.extract --informalize \
+  --informalize-provider codex --informalize-model gpt-6.1-terra \
+  --informalize-group-size 16
+
+# Claude models through Claude Code
+python -m lean_explore.extract --informalize \
+  --informalize-provider claude --informalize-model claude-haiku-5-5
+```
 
 ## Usage
 
@@ -119,7 +217,10 @@ commonly used flags:
 | `--informalize / --no-informalize` | on* | Generate natural-language descriptions. |
 | `--embeddings / --no-embeddings` | on* | Generate embeddings. |
 | `--index / --no-index` | on* | Build FAISS + BM25 indices. |
-| `--informalize-model` | `google/gemini-3-flash-preview` | OpenRouter model id. |
+| `--informalize-provider` | `openrouter` | Where requests are sent: `openrouter`, `codex` or `claude`. |
+| `--informalize-model` | the provider's default | Model name for that provider. |
+| `--informalize-reasoning-effort` | the provider's default (`none` for `codex`) | Reasoning effort to request, such as `none` or `low`. |
+| `--informalize-group-size` | `8` | Declarations asked for in one request. |
 | `--informalize-max-concurrent` | `10` | Parallel informalization requests. |
 | `--informalize-limit` | none | Cap informalization count (for testing). |
 | `--embedding-model` | `Qwen/Qwen3-Embedding-0.6B` | Sentence-transformer model. |

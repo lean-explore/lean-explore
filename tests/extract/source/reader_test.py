@@ -265,6 +265,18 @@ class TestParsePackageSources:
             "@[simp]\ntheorem addOne_zero : addOne 0 = 1 := rfl"
         )
 
+    def test_rows_carry_their_statement_context(self, package):
+        """Each row has the statement the model is shown, without the proof."""
+        rows = {d.name: d for d in parse_package_sources(package, BASE, _include_pkg)}
+
+        assert rows["Pkg.addOne_zero"].statement_context == (
+            "namespace Pkg\ntheorem addOne_zero : addOne 0 = 1"
+        )
+        assert rows["Pkg.addOne"].statement_context == (
+            "namespace Pkg\n/-- Adds one. -/\ndef addOne (n : Nat) : Nat := n + 1"
+        )
+        assert all(row.statement_note is None for row in rows.values())
+
 
 @pytest.mark.usefixtures("requires_parser")
 class TestSourceExtraction:

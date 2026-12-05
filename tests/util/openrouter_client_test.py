@@ -7,9 +7,15 @@ OpenRouter API using OpenAI SDK types.
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+import openai
 import pytest
 
-from lean_explore.util.openrouter_client import OpenRouterClient
+from lean_explore.util.openrouter_client import (
+    OpenRouterClient,
+    is_rejection,
+    rejects_every_request,
+)
 
 
 class TestOpenRouterClientInit:
@@ -126,3 +132,106 @@ class TestOpenRouterClientIntegration:
         assert response is not None
         assert len(response.choices) > 0
         assert "hello" in response.choices[0].message.content.lower()
+
+
+class TestRejections:
+    """Tests for responses that the same request would get again."""
+
+    @staticmethod
+    def _error(status: int, message: str = "no"):
+        response = httpx.Response(status, request=httpx.Request("POST", "https://x"))
+        return openai.APIStatusError(message, response=response, body=None)
+
+    @pytest.mark.parametrize("status", [400, 401, 402, 403, 404])
+    async def test_rejection_is_not_retried(self, status):
+        """A refused request is sent once."""
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "key"}):
+            client = OpenRouterClient()
+        create = AsyncMock(side_effect=self._error(status))
+        client.client = MagicMock()
+        client.client.chat.completions.create = create
+
+        with pytest.raises(openai.APIStatusError):
+            await client.generate(model="m", messages=[])
+
+        assert create.await_count == 1
+
+    def test_which_rejections_concern_every_request(self):
+        """The credential, the credits and the model; not one prompt."""
+        assert rejects_every_request(self._error(401))
+        assert rejects_every_request(self._error(402))
+        assert rejects_every_request(self._error(404))
+        assert rejects_every_request(self._error(400, "x is not a valid model ID"))
+        assert not rejects_every_request(self._error(400, "prompt too long"))
+        assert not rejects_every_request(self._error(403))
+        assert not rejects_every_request(self._error(500))
+        assert not is_rejection(TimeoutError())
+
+    def test_spending_limit_for_requests_in_flight_is_retried(self):
+        """A 402 that says to come back is not a rejection."""
+        request = httpx.Request("POST", "https://x")
+        waiting = httpx.Response(402, request=request, headers={"Retry-After": "2"})
+        body = {"metadata": {"limit_source": "openrouter_in_flight_budget"}}
+        plain = httpx.Response(402, request=request)
+
+        assert not is_rejection(
+            openai.APIStatusError("no", response=waiting, body=None)
+        )
+        assert not is_rejection(openai.APIStatusError("no", response=plain, body=body))
+
+    def test_refused_prompt_concerns_that_prompt(self):
+        """A content-policy 403 is about one prompt."""
+        refused = self._error(403, "This prompt is not allowed by the content policy")
+
+        assert not rejects_every_request(refused)
+        blocked = self._error(
+            403,
+            "This prompt was blocked by the content policy: "
+            "you are not allowed to use this content.",
+        )
+        assert not rejects_every_request(blocked)
+
+    def test_exhausted_budget_ends_the_run(self):
+        """A guardrail budget that is used up blocks every request."""
+        request = httpx.Request("POST", "https://x")
+        body = {"metadata": {"limit_source": "workspace_default_key"}}
+        error = openai.APIStatusError(
+            "Guardrail budget exceeded",
+            response=httpx.Response(403, request=request),
+            body=body,
+        )
+
+        assert rejects_every_request(error)
+        nested = openai.APIStatusError(
+            "no",
+            response=httpx.Response(403, request=request),
+            body={"error": {"metadata": {"limit_source": "api_key"}}},
+        )
+        assert rejects_every_request(nested)
+
+    def test_refusal_that_quotes_the_word_budget(self):
+        """What a refusal quotes from the prompt decides nothing."""
+        request = httpx.Request("POST", "https://x")
+        body = {"metadata": {"flagged_input": "our budget", "label": "Budget"}}
+        error = openai.APIStatusError(
+            "Input was flagged by moderation",
+            response=httpx.Response(403, request=request),
+            body=body,
+        )
+
+        assert not rejects_every_request(error)
+        assert not rejects_every_request(
+            self._error(403, "Filter: Confidential Budget")
+        )
+
+    def test_refused_account_ends_the_run(self):
+        """A 403 about the account concerns every request."""
+        assert rejects_every_request(
+            self._error(403, "Model is not available in your region")
+        )
+        assert rejects_every_request(
+            self._error(403, "No allowed providers: data policy")
+        )
+        assert rejects_every_request(
+            self._error(403, "This API key is not allowed to access this model")
+        )

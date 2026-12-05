@@ -28,6 +28,10 @@ from lean_explore.extract.docgen.lean_source import select_source_lines
 from lean_explore.extract.packages.config import PackageConfig
 from lean_explore.extract.source.context import context_source_files
 from lean_explore.extract.source.fetch import read_commit, source_directory
+from lean_explore.extract.source.statement_context import (
+    StatementContext,
+    statement_contexts,
+)
 from lean_explore.extract.types import Declaration
 
 logger = logging.getLogger(__name__)
@@ -191,8 +195,13 @@ def _stored_rows(
     file_declarations: list[dict[str, Any]],
     link_base: str,
     include_approximate: bool,
+    contexts: dict[int, StatementContext],
 ) -> list[tuple[Declaration, list[str]]]:
-    """Build one file's stored rows, each with the names it refers to."""
+    """Build one file's stored rows, each with the names it refers to.
+
+    Each row takes the statement context recorded for its own position in the
+    file, so a name declared twice cannot take the other one's statement.
+    """
     stored = [
         declaration
         for declaration in file_declarations
@@ -202,13 +211,15 @@ def _stored_rows(
         return []
     with open(path, encoding="utf-8", errors="replace") as source_file:
         lines = source_file.readlines()
-    return [
-        (
-            _to_declaration(declaration, lines, str(path), link_base),
-            declaration["references"],
-        )
-        for declaration in stored
-    ]
+    rows = []
+    for declaration in stored:
+        row = _to_declaration(declaration, lines, str(path), link_base)
+        context = contexts.get(declaration["index"])
+        if context is not None:
+            row.statement_context = context.statement
+            row.statement_note = context.note
+        rows.append((row, declaration["references"]))
+    return rows
 
 
 def _read_rows(
@@ -221,10 +232,12 @@ def _read_rows(
 ) -> dict[str, tuple[Declaration, list[str]]]:
     """Parse the files and build the stored rows by name, in file order.
 
-    Each row comes with the names the parser resolved in its signature. The
-    parser's output is released on return, before the rows are worked on.
+    Each row comes with the names the parser resolved in its signature and
+    carries its statement context. The parser's output is released on return,
+    before the rows are worked on.
     """
-    parsed = load_parser().parse_files(
+    parser = load_parser()
+    parsed = parser.parse_files(
         [str(path) for path in paths],
         root=str(source_root),
         text=True,
@@ -233,10 +246,13 @@ def _read_rows(
         known_names=list(known_names),
         include_approximate=include_approximate,
     )
+    contexts = statement_contexts(parser, paths, parsed)
     rows: dict[str, tuple[Declaration, list[str]]] = {}
-    for path, file_declarations in zip(paths, parsed, strict=True):
+    for path, file_declarations, file_contexts in zip(
+        paths, parsed, contexts, strict=True
+    ):
         for row in _stored_rows(
-            path, file_declarations, link_base, include_approximate
+            path, file_declarations, link_base, include_approximate, file_contexts
         ):
             # A name declared twice keeps its first declaration.
             rows.setdefault(row[0].name, row)

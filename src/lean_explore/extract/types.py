@@ -23,3 +23,14 @@ class Declaration(BaseModel):
 
     dependencies: list[str] | None
     """List of declaration names this declaration depends on."""
+
+    statement_context: str | None = None
+    """The statement with the section scope it uses, for informalization.
+
+    Written by source extraction, which sees the ``variable``, ``include``
+    and ``open`` commands around the declaration; None on the doc-gen4 path.
+    """
+
+    statement_note: str | None = None
+    """How the declaration differs from ``statement_context``, when that is
+    the statement of the declaration it is an alias of or is generated from."""

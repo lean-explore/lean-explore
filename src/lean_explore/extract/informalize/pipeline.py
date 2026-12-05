@@ -1,22 +1,29 @@
 """Generate informal natural language descriptions for Lean declarations.
 
-Reads declarations from the database, generates informal descriptions using
-an LLM via OpenRouter, and updates the informalization field.
+Reads declarations from the database, generates informal descriptions with a
+language model, and updates the informalization field.
 
-Informalizations from previous extraction databases are reused first, keyed by
-declaration name and statement text (the source without the proof of a
-theorem), so a description survives a change to a proof. The remaining
-declarations are processed in dependency order (see
-``informalize_generation``), so each prompt can include the informal
-descriptions of the declaration's dependencies.
+What the model is shown for a declaration is its statement context when
+source extraction recorded one (the statement with the section variables and
+included hypotheses it uses), and otherwise its source up to the proof with
+its stored docstring; with either come the definitions of the terms the
+statement uses. A fingerprint of all of it is stored with each description.
+
+Informalizations from previous extraction databases are reused first, when a
+declaration of the same name was described from inputs with the same
+fingerprint. A description therefore survives a change to a proof and is
+regenerated when the statement, the scope it relies on, or a definition it
+quotes changes. Descriptions stored without a fingerprint, by earlier
+versions, are not reused. The remaining declarations are grouped by module
+and sent to the model several per request (see ``generation``).
 """
 
-import asyncio
 import logging
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import Connection, create_engine, inspect, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import Session
 
@@ -26,61 +33,160 @@ from lean_explore.extract._cache import (
     load_cache_from_databases,
     split_cache_hits,
 )
-from lean_explore.extract.informalize.dependency_layers import build_dependency_layers
 from lean_explore.extract.informalize.generation import (
-    DeclarationData,
     InformalizationCache,
     InformalizationResult,
     InformalizationRun,
-    process_layers,
+    Target,
+    process_groups,
+    store_informalizations,
+)
+from lean_explore.extract.informalize.grouping import plan_groups
+from lean_explore.extract.informalize.prompt import (
+    PromptDeclaration,
+    input_fingerprint,
 )
 from lean_explore.extract.informalize.statement import statement_text
-from lean_explore.models import Declaration
-from lean_explore.util import OpenRouterClient
+from lean_explore.extract.informalize.terms import TermIndex, parse_dependencies
+from lean_explore.extract.source.comments import blank_comments, comment_spans
+from lean_explore.extract.source.scope import mask_strings
+from lean_explore.models import (
+    Declaration,
+    InformalizationInput,
+    StatementContext,
+    create_table_if_missing,
+)
+from lean_explore.util.text_generation import TextGenerator, create_text_generator
 
 __all__ = [
-    "DeclarationData",
     "InformalizationResult",
+    "Target",
     "informalize_declarations",
 ]
 
 logger = logging.getLogger(__name__)
 
-PROMPT_PATH = Path(__file__).parent / "prompt.txt"
-"""Prompt template with {name}, {source_text}, {docstring}, {dependencies}."""
+DEFAULT_GROUP_SIZE = 8
+"""Declarations asked for in one request.
+
+Eight to sixteen measured as accurate as one per request with a model that
+follows the output format, at a fraction of the cost.
+"""
+
+_INNERMOST_BRACKETS = re.compile(r"\[[^\[\]]*\]")
+
+Contexts = dict[str, tuple[str, str | None]]
+"""Statement context and note of each declaration that has one, by name."""
+
+DeclarationRow = tuple[int, str, str, str, str | None, str | None]
+"""Id, name, module, source text, docstring and dependencies."""
 
 
 # --- Database Loading ---
 
 
-async def _load_existing_informalizations(
-    session: AsyncSession,
-) -> list[InformalizationResult]:
-    """Load all existing informalizations from the database."""
-    logger.info("Loading existing informalizations...")
-    stmt = select(Declaration).where(Declaration.informalization.isnot(None))
-    result = await session.execute(stmt)
-    informalizations = [
-        InformalizationResult(
-            declaration_id=declaration.id,
-            declaration_name=declaration.name,
-            informalization=declaration.informalization,
-        )
-        for declaration in result.scalars().all()
-    ]
-    logger.info("Loaded %d existing informalizations", len(informalizations))
-    return informalizations
+def _has_table(connection: Connection, table: str) -> bool:
+    """Whether a database has a table that older extractions lack."""
+    return inspect(connection).has_table(table)
 
 
-async def _get_declarations_to_process(
+async def _load_statement_contexts(session: AsyncSession) -> Contexts:
+    """Load every recorded statement context and note, by declaration name."""
+    connection = await session.connection()
+    if not await connection.run_sync(_has_table, StatementContext.__tablename__):
+        return {}
+    result = await session.execute(
+        select(StatementContext.name, StatementContext.context, StatementContext.note)
+    )
+    return {name: (context, note) for name, context, note in result}
+
+
+async def _ensure_fingerprint_table(session: AsyncSession) -> None:
+    """Create the fingerprint table in a database made before it existed."""
+    connection = await session.connection()
+    await connection.run_sync(create_table_if_missing, InformalizationInput)
+    await session.commit()
+
+
+def _own_doc_comment(statement: str) -> str:
+    """Find the doc comment that documents a declaration.
+
+    Args:
+        statement: The declaration's source.
+
+    Returns:
+        The first doc comment, if only attributes, other comments and
+        wrappers such as ``open Nat in`` stand before it; otherwise nothing.
+        ``/-- … -/`` inside a string literal or after the declaration has
+        begun is not its doc comment.
+    """
+    code = mask_strings(blank_comments(statement))
+    for start, end in comment_spans(statement):
+        if not statement.startswith("/--", start):
+            continue
+        before = code[:start]
+        while _INNERMOST_BRACKETS.search(before):
+            before = _INNERMOST_BRACKETS.sub("", before)
+        before = before.strip("@ \n\t")
+        is_own = not before or before.split()[-1] == "in"
+        return statement[start + 3 : end - 2] if is_own else ""
+    return ""
+
+
+def _statement(source_text: str, docstring: str | None) -> str:
+    """Write what is shown for a declaration without a statement context.
+
+    The stored docstring is added when the source does not hold it, as for a
+    docstring that doc-gen4 reports from elsewhere.
+    """
+    statement = statement_text(source_text)
+    documentation = " ".join((docstring or "").split())
+    # Only the declaration's doc comment counts: the words can also occur in
+    # the code itself.
+    comment = " ".join(_own_doc_comment(statement).split())
+    if documentation and documentation not in comment:
+        return f"/-- {(docstring or '').strip()} -/\n{statement}"
+    return statement
+
+
+def _target(row: DeclarationRow, contexts: Contexts, terms: TermIndex) -> Target:
+    """Build what the model is shown for one declaration."""
+    identifier, name, module, source_text, docstring, dependencies = row
+    context, note = contexts.get(name, (None, None))
+    statement = context or _statement(source_text, docstring)
+    quoted = tuple(terms.terms_for([parse_dependencies(dependencies)]))
+    fingerprint = input_fingerprint(PromptDeclaration(name, statement, note), quoted)
+    return Target(identifier, name, module, statement, note, quoted, fingerprint)
+
+
+async def _load_term_index(session: AsyncSession, contexts: Contexts) -> TermIndex:
+    """Index every declaration's definition for quoting in prompts."""
+    result = await session.execute(
+        select(Declaration.name, Declaration.source_text, Declaration.dependencies)
+    )
+    rows = ((name, source, dependencies) for name, source, dependencies in result)
+    return TermIndex.from_rows(rows, contexts)
+
+
+async def _get_rows_to_process(
     session: AsyncSession, limit: int | None
-) -> list[Declaration]:
-    """Query and return declarations that need informalization."""
-    stmt = select(Declaration).where(Declaration.informalization.is_(None))
+) -> list[DeclarationRow]:
+    """Query the declarations that need informalization.
+
+    Only the columns a prompt needs are read, which leaves embeddings out.
+    """
+    statement = select(
+        Declaration.id,
+        Declaration.name,
+        Declaration.module,
+        Declaration.source_text,
+        Declaration.docstring,
+        Declaration.dependencies,
+    ).where(Declaration.informalization.is_(None))
     if limit:
-        stmt = stmt.limit(limit)
-    result = await session.execute(stmt)
-    return list(result.scalars().all())
+        statement = statement.limit(limit)
+    result = await session.execute(statement)
+    return [tuple(row) for row in result]  # type: ignore[misc]
 
 
 # --- Cross-Database Cache Loading ---
@@ -95,21 +201,23 @@ def _read_cached_informalizations(
         db_path: Path to a lean_explore.db file.
 
     Yields:
-        ((name, statement text), informalization) for each informalized
-        declaration. Keying on the statement lets a description survive a
-        change to the proof.
+        ((name, input fingerprint), informalization) for each declaration
+        that was described with a recorded fingerprint. A database written
+        before fingerprints were recorded yields nothing.
     """
     engine = create_engine(f"sqlite:///{db_path}")
     try:
         with Session(engine) as session:
-            stmt = select(
+            if not _has_table(session.connection(), InformalizationInput.__tablename__):
+                return
+            statement = select(
                 Declaration.name,
-                Declaration.source_text,
+                InformalizationInput.fingerprint,
                 Declaration.informalization,
-            ).where(Declaration.informalization.isnot(None))
-            for name, source_text, informalization in session.execute(stmt):
+            ).join(InformalizationInput, InformalizationInput.name == Declaration.name)
+            for name, fingerprint, informalization in session.execute(statement):
                 if informalization is not None:
-                    yield (name, statement_text(source_text)), informalization
+                    yield (name, fingerprint), informalization
     finally:
         engine.dispose()
 
@@ -121,36 +229,34 @@ def _load_cache_from_databases(database_files: list[Path]) -> InformalizationCac
         database_files: List of database file paths to scan
 
     Returns:
-        Dictionary mapping (name, statement text) -> informalization
+        Dictionary mapping (name, input fingerprint) -> informalization
     """
     return load_cache_from_databases(
         database_files, _read_cached_informalizations, "informalizations"
     )
 
 
-async def _apply_cache_to_declarations(
+async def _apply_cache_to_targets(
     session: AsyncSession,
-    declarations: list[Declaration],
+    targets: list[Target],
     cache: InformalizationCache,
     commit_batch_size: int = 1000,
-) -> tuple[int, list[Declaration]]:
+) -> tuple[int, list[Target]]:
     """Apply cached informalizations to declarations.
 
-    This is a fast first pass that applies all cache hits before making any
-    API calls, allowing the user to see exactly how many API calls will be needed.
+    This is a fast first pass that applies all cache hits before any request
+    is sent, so the log shows how many requests the run needs.
 
     Args:
         session: Async database session
-        declarations: List of declarations to check against cache
-        cache: Map of (name, statement text) to cached informalizations
+        targets: Declarations to check against the cache
+        cache: Map of (name, input fingerprint) to cached informalizations
         commit_batch_size: Number of updates to batch before committing
 
     Returns:
-        Tuple of (cache_hits_count, list of declarations still needing API calls)
+        Tuple of (cache_hits_count, list of targets still needing a request)
     """
-    hits, remaining = split_cache_hits(
-        declarations, cache, key=lambda d: (d.name, statement_text(d.source_text))
-    )
+    hits, remaining = split_cache_hits(targets, cache, key=lambda t: t.cache_key)
     logger.info(
         "Cache matching complete: %d hits, %d misses", len(hits), len(remaining)
     )
@@ -163,15 +269,16 @@ async def _apply_cache_to_declarations(
         len(hits),
         total_batches,
     )
-    # Raw SQL avoids ORM overhead for what can be hundreds of thousands of rows
-    stmt = text("UPDATE declarations SET informalization = :inf WHERE id = :id")
-    for batch_num, batch in enumerate(chunked(hits, commit_batch_size), 1):
-        params = [{"id": decl.id, "inf": informal} for decl, informal in batch]
-        connection = await session.connection()
-        await connection.execute(stmt, params)
-        await session.commit()
-        if batch_num % 10 == 0 or batch_num == total_batches:
-            logger.info("Committed batch %d/%d", batch_num, total_batches)
+    for batch_number, batch in enumerate(chunked(hits, commit_batch_size), 1):
+        await store_informalizations(
+            session,
+            [
+                InformalizationResult(t.id, t.name, informal, t.fingerprint)
+                for t, informal in batch
+            ],
+        )
+        if batch_number % 10 == 0 or batch_number == total_batches:
+            logger.info("Committed batch %d/%d", batch_number, total_batches)
 
     return len(hits), remaining
 
@@ -181,89 +288,83 @@ async def _apply_cache_to_declarations(
 
 async def _apply_cache_phase(
     session: AsyncSession,
+    targets: list[Target],
     cache: InformalizationCache,
-    limit: int | None,
     commit_batch_size: int,
-) -> list[Declaration]:
-    """Find declarations needing informalization and fill in cache hits.
+) -> list[Target]:
+    """Fill in cache hits.
 
     Args:
         session: Async database session for the search database.
-        cache: Map of (name, statement text) to cached informalizations.
-        limit: Maximum number of declarations to process (None for all).
+        targets: Declarations that need an informalization.
+        cache: Map of (name, input fingerprint) to cached informalizations.
         commit_batch_size: Number of updates to batch before committing.
 
     Returns:
-        Declarations that still need an LLM call.
+        Declarations that still need a request, in file order by module.
     """
-    declarations = await _get_declarations_to_process(session, limit)
-    logger.info("Found %d declarations needing informalization", len(declarations))
-    if not declarations:
-        logger.info("No declarations to process")
-        return []
-
     logger.info("Phase 1: Applying cached informalizations...")
-    cache_hits, remaining = await _apply_cache_to_declarations(
-        session, declarations, cache, commit_batch_size
+    cache_hits, remaining = await _apply_cache_to_targets(
+        session, targets, cache, commit_batch_size
     )
     logger.info(
-        "Applied %d informalizations from cache, %d remaining need API calls",
+        "Applied %d informalizations from cache, %d remaining need requests",
         cache_hits,
         len(remaining),
     )
     if not remaining:
-        logger.info("All declarations served from cache, no API calls needed")
-    return remaining
+        logger.info("All declarations served from cache, no requests needed")
+    # Rows are inserted in file order, so the id orders a module's declarations.
+    return sorted(remaining, key=lambda target: (target.module, target.id))
 
 
 async def _generate_phase(
     session: AsyncSession,
-    remaining: list[Declaration],
-    cache: InformalizationCache,
+    remaining: list[Target],
+    generator: TextGenerator,
     *,
-    model: str,
-    prompt_template: str,
+    group_size: int,
     max_concurrent: int,
     commit_batch_size: int,
 ) -> None:
-    """Generate informalizations for cache misses with the LLM.
+    """Generate informalizations for cache misses with the model.
 
     Args:
         session: Async database session for the search database.
         remaining: Declarations that still need informalization.
-        cache: Map of (name, statement text) to cached informalizations.
-        model: LLM model to use for generation.
-        prompt_template: Prompt template string.
-        max_concurrent: Maximum number of concurrent LLM API calls.
+        generator: Model that answers the requests.
+        group_size: Largest number of declarations in one request.
+        max_concurrent: Maximum number of concurrent requests.
         commit_batch_size: Number of updates to batch before committing.
     """
-    logger.info("Phase 2: Making API calls for remaining declarations...")
+    logger.info("Phase 2: Sending requests for remaining declarations...")
     run = InformalizationRun(
         session=session,
-        client=OpenRouterClient(),
-        model=model,
-        prompt_template=prompt_template,
-        # Includes the cache hits applied in phase 1
-        informalizations_by_name={
-            existing.declaration_name: existing.informalization
-            for existing in await _load_existing_informalizations(session)
-            if existing.informalization is not None
-        },
-        cache=cache,
-        semaphore=asyncio.Semaphore(max_concurrent),
+        generator=generator,
+        max_concurrent=max_concurrent,
         commit_batch_size=commit_batch_size,
     )
-
-    logger.info("Building dependency layers for remaining declarations...")
-    layers = build_dependency_layers(remaining)
-    logger.info("Built %d dependency layers", len(layers))
-
-    processed = await process_layers(run, layers)
+    groups = plan_groups(remaining, group_size)
+    logger.info("Planned %d requests for %d declarations", len(groups), len(remaining))
+    processed = await process_groups(run, groups)
     logger.info(
-        "Informalization complete. Processed %d/%d remaining declarations via API",
+        "Informalization complete. Described %d/%d remaining declarations",
         processed,
         len(remaining),
     )
+
+
+async def _load_targets(session: AsyncSession, limit: int | None) -> list[Target]:
+    """Find the declarations to describe and what the model is shown for each."""
+    rows = await _get_rows_to_process(session, limit)
+    logger.info("Found %d declarations needing informalization", len(rows))
+    if not rows:
+        logger.info("No declarations to process")
+        return []
+    contexts = await _load_statement_contexts(session)
+    logger.info("Loaded %d statement contexts", len(contexts))
+    terms = await _load_term_index(session, contexts)
+    return [_target(row, contexts, terms) for row in rows]
 
 
 # --- Public API ---
@@ -272,41 +373,63 @@ async def _generate_phase(
 async def informalize_declarations(
     search_db_engine: AsyncEngine,
     *,
-    model: str = "google/gemini-3-flash-preview",
+    provider: str = "openrouter",
+    model: str | None = None,
+    reasoning_effort: str | None = None,
+    group_size: int = DEFAULT_GROUP_SIZE,
     commit_batch_size: int = 1000,
     max_concurrent: int = 10,
     limit: int | None = None,
+    generator: TextGenerator | None = None,
 ) -> None:
     """Generate informalizations for declarations missing them.
 
     Args:
         search_db_engine: Async database engine for search database (Declaration table)
-        model: LLM model to use for generation
+        provider: Model provider: ``openrouter``, ``codex`` or ``claude``.
+        model: Model to use; None selects the provider's default.
+        reasoning_effort: Reasoning effort to request; None selects the
+            provider's default.
+        group_size: Largest number of declarations asked for in one request.
         commit_batch_size: Number of updates to batch before committing to database
-        max_concurrent: Maximum number of concurrent LLM API calls
+        max_concurrent: Maximum number of concurrent requests
         limit: Maximum number of declarations to process (None for all)
+        generator: Model to send requests to, in place of the one that
+            ``provider``, ``model`` and ``reasoning_effort`` select.
+
+    Raises:
+        ValueError: If the provider is unknown or ``group_size`` is not
+            positive.
+        RuntimeError: If the provider cannot be set up, rejects the requests
+            for a reason no retry can fix, or describes none of the
+            declarations.
     """
-    prompt_template = PROMPT_PATH.read_text()
     logger.info("Starting informalization process...")
     logger.info(
-        "Model: %s, Max concurrent: %d, Commit batch size: %d",
-        model,
+        "Provider: %s, Model: %s, Group size: %d, Max concurrent: %d",
+        provider,
+        model or "provider default",
+        group_size,
         max_concurrent,
-        commit_batch_size,
     )
 
     logger.info("Discovering existing databases for cache...")
     cache = _load_cache_from_databases(discover_database_files())
 
     async with AsyncSession(search_db_engine, expire_on_commit=False) as session:
-        remaining = await _apply_cache_phase(session, cache, limit, commit_batch_size)
+        targets = await _load_targets(session, limit)
+        if not targets:
+            return
+        await _ensure_fingerprint_table(session)
+        remaining = await _apply_cache_phase(session, targets, cache, commit_batch_size)
         if remaining:
+            if generator is None:
+                generator = create_text_generator(provider, model, reasoning_effort)
             await _generate_phase(
                 session,
                 remaining,
-                cache,
-                model=model,
-                prompt_template=prompt_template,
+                generator,
+                group_size=group_size,
                 max_concurrent=max_concurrent,
                 commit_batch_size=commit_batch_size,
             )

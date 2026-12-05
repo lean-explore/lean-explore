@@ -7,7 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-N/A
+### Added
+- Informalization can send its requests through the OpenRouter API, the Codex
+  command-line tool or the Claude Code command-line tool
+  (`--informalize-provider`, `--informalize-reasoning-effort`).
+- Source extraction records each declaration's statement together with the
+  section variables and included hypotheses it uses, and informalization shows
+  that to the model in place of the declaration's own source.
+- `--informalize-group-size`: several declarations of a module are asked for in
+  one request.
+
+### Changed
+- Informalization prompts quote the Lean definitions of the terms a statement
+  uses instead of the generated descriptions of its dependencies, so
+  declarations no longer have to be described in dependency order.
+- `--informalize-model` defaults to the provider's default model.
+- Each description is stored with a fingerprint of what the model was shown
+  (statement, section scope and quoted definitions), and an earlier
+  description is reused only when that fingerprint is unchanged. Descriptions
+  made before this change have no fingerprint and are regenerated once.
+- A failed request no longer ends the run. A rejected credential or model
+  does, and so does a provider that answers none of the first requests.
+- The cache scan of earlier extraction databases no longer loads embeddings.
 
 ## [1.3.0] - 2026-08-02
 

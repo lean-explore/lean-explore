@@ -7,9 +7,10 @@ particularly the BinaryEmbedding type for storing embeddings.
 import struct
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import inspect, select
+from sqlalchemy.ext.asyncio import create_async_engine
 
-from lean_explore.models import Declaration
+from lean_explore.models import Declaration, create_schema
 from lean_explore.models.search_db import BinaryEmbedding
 
 
@@ -167,3 +168,21 @@ class TestDeclarationModel:
         assert loaded.dependencies is None
         assert loaded.informalization is None
         assert loaded.informalization_embedding is None
+
+
+async def test_create_schema_twice_and_on_an_older_database(tmp_path):
+    """Every statement is idempotent, so preparing a database again is safe."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'old.db'}")
+    async with engine.begin() as connection:
+        await connection.run_sync(Declaration.__table__.create)
+
+    for _ in range(2):
+        async with engine.begin() as connection:
+            await connection.run_sync(create_schema)
+
+    async with engine.begin() as connection:
+        tables = await connection.run_sync(
+            lambda sync: set(inspect(sync).get_table_names())
+        )
+    await engine.dispose()
+    assert {"declarations", "statement_contexts", "informalization_inputs"} <= tables
