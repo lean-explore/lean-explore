@@ -64,6 +64,24 @@ class StatementContext(Base):
     statement of the declaration it is an alias of or is generated from."""
 
 
+class InformalizationInput(Base):
+    """A fingerprint of what the model was shown when it described a declaration.
+
+    An informalization is reused in a later extraction only when the
+    fingerprint of what the model would be shown now is the same. A
+    description without a row here was made before fingerprints were recorded
+    and is not reused.
+    """
+
+    __tablename__ = "informalization_inputs"
+
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    """Fully qualified Lean name of the declaration."""
+
+    fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
+    """Hash of the prompt version, the statement shown and its term definitions."""
+
+
 class Declaration(Base):
     """Represents a Lean declaration for search."""
 

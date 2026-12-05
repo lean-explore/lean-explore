@@ -15,7 +15,12 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import Session
 
-from lean_explore.models import Base, Declaration, StatementContext
+from lean_explore.models import (
+    Base,
+    Declaration,
+    InformalizationInput,
+    StatementContext,
+)
 
 
 def make_declaration(
@@ -46,6 +51,11 @@ def make_declaration(
 def make_context(name: str, context: str, note: str | None = None) -> StatementContext:
     """Create the statement context row of a declaration."""
     return StatementContext(name=name, context=context, note=note)
+
+
+def make_input(name: str, fingerprint: str) -> InformalizationInput:
+    """Create the input fingerprint row of a described declaration."""
+    return InformalizationInput(name=name, fingerprint=fingerprint)
 
 
 def sqlite_url(path: Path, *, async_driver: bool = True) -> str:

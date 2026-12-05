@@ -2,9 +2,13 @@
 
 import asyncio
 import json
+import os
 import sys
 
+import httpx
+import openai
 import pytest
+from tenacity import RetryError, retry, stop_after_attempt
 
 from lean_explore.util import text_generation
 from lean_explore.util.text_generation import (
@@ -13,6 +17,7 @@ from lean_explore.util.text_generation import (
     ClaudeGenerator,
     CodexGenerator,
     OpenRouterGenerator,
+    ProviderConfigurationError,
     create_text_generator,
     parse_claude_result,
     parse_codex_events,
@@ -83,6 +88,42 @@ class TestOpenRouterGenerator:
         """An empty or missing answer is None."""
         assert await OpenRouterGenerator("m", client=client).generate("Prompt.") is None
 
+    @pytest.mark.parametrize("wrapped", [False, True])
+    async def test_rejected_credential_is_a_configuration_error(self, wrapped):
+        """A bad key or unknown model is permanent, also after the client's retries."""
+        response = httpx.Response(401, request=httpx.Request("POST", "https://x"))
+        rejected = openai.AuthenticationError("bad key", response=response, body=None)
+
+        class RejectingClient:
+            async def generate(self, **request):
+                if not wrapped:
+                    raise rejected
+
+                @retry(stop=stop_after_attempt(1))
+                async def attempt():
+                    raise rejected
+
+                await attempt()
+
+        generator = OpenRouterGenerator("some/model", client=RejectingClient())
+
+        with pytest.raises(ProviderConfigurationError, match="some/model"):
+            await generator.generate("Prompt.")
+
+    async def test_other_errors_are_passed_on(self):
+        """A failure that may pass on another try keeps its own type."""
+
+        class FlakyClient:
+            async def generate(self, **request):
+                @retry(stop=stop_after_attempt(1))
+                async def attempt():
+                    raise TimeoutError("slow")
+
+                await attempt()
+
+        with pytest.raises(RetryError):
+            await OpenRouterGenerator("m", client=FlakyClient()).generate("Prompt.")
+
     def test_default_client_reads_the_api_key(self, monkeypatch):
         """Without a client one is created from the environment."""
         monkeypatch.setenv("OPENROUTER_API_KEY", "key")
@@ -125,6 +166,26 @@ class TestRunCommand:
 
         assert await run_command([sys.executable, "-c", script], "") is None
         assert "timed out" in caplog.text
+
+
+async def test_cancelling_a_request_stops_the_program(tmp_path):
+    """A cancelled request does not leave the tool running."""
+    marker = tmp_path / "pid"
+    script = (
+        "import os, sys, time; "
+        f"open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    )
+    task = asyncio.create_task(run_command([sys.executable, "-c", script], ""))
+    while not marker.exists() or not marker.read_text():
+        await asyncio.sleep(0.01)
+    process_id = int(marker.read_text())
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    with pytest.raises(ProcessLookupError):
+        os.kill(process_id, 0)
 
 
 class TestCodexGenerator:
@@ -281,12 +342,28 @@ class TestCreateTextGenerator:
             create_text_generator("other")
 
 
-async def test_generators_satisfy_the_protocol(installed):
-    """Each provider can be awaited through the same call."""
+async def test_every_provider_answers_through_the_same_call(installed, monkeypatch):
+    """Each provider returns the model's text from ``generate(prompt)``."""
+    outputs = {
+        "codex": json.dumps(
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Hi."}}
+        ),
+        "claude": json.dumps({"result": "Hi."}),
+    }
+
+    async def run(command, prompt):
+        assert prompt == "Prompt."
+        return outputs[command[0]]
+
+    monkeypatch.setattr(text_generation, "run_command", run)
     generators = [
-        OpenRouterGenerator("m", client=FakeOpenRouterClient()),
+        OpenRouterGenerator("m", client=FakeOpenRouterClient(content="Hi.")),
         CodexGenerator("m"),
         ClaudeGenerator("m"),
     ]
 
-    assert all(asyncio.iscoroutinefunction(g.generate) for g in generators)
+    assert [await generator.generate("Prompt.") for generator in generators] == [
+        "Hi.",
+        "Hi.",
+        "Hi.",
+    ]

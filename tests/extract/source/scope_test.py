@@ -6,6 +6,7 @@ from lean_explore.extract.source.scope import (
     Binder,
     ScopeTracker,
     binder_groups,
+    mask_strings,
     merge_binders,
     parse_binders,
     scopes_at_declarations,
@@ -125,12 +126,24 @@ class TestScopeTracker:
         assert inner.opens == ["open Set Function"]
         assert _rendered(inner.binders) == "{α : Type*} [Group α]"
         assert inner.included == {"h", "x"}
-        assert inner.omitted == {"Fintype", "α", "y"}
+        assert inner.omitted == {"y"}
+        assert inner.omitted_instances == {"Fintype α"}
 
         tracker.pop()
         outer = tracker.snapshot("")
         assert _rendered(outer.binders) == "{α : Type*}"
         assert outer.included == frozenset()
+
+    def test_latest_include_or_omit_decides(self):
+        """`include h`, `omit h`, `include h` leaves `h` included."""
+        tracker = ScopeTracker()
+        for command in ("include h k", "omit h", "include h", "omit k"):
+            tracker.apply(command.split()[0], command)
+
+        snapshot = tracker.snapshot("")
+
+        assert snapshot.included == {"h"}
+        assert snapshot.omitted == {"k"}
 
     def test_pop_at_the_top_level_is_ignored(self):
         """An unmatched `end` does not remove the file's own frame."""
@@ -140,6 +153,71 @@ class TestScopeTracker:
         tracker.apply("include", "include")
 
         assert tracker.snapshot("").binders == []
+
+
+def _scopes_by_name(lines: list[tuple[str, str]]) -> dict[str, object]:
+    """Scopes of a file given as (kind, text) lines, by declaration name."""
+    text = "\n".join(line for _, line in lines)
+    source = text.encode("utf-8")
+    scopes = scopes_at_declarations(
+        _commands(text, [(k, "") for k, _ in lines]), source
+    )
+    return {
+        source[offset:].decode("utf-8").split()[1]: scope
+        for offset, scope in scopes.items()
+    }
+
+
+class TestWrappers:
+    """Tests for commands that wrap what follows."""
+
+    def test_other_wrappers_do_not_end_a_temporary_scope(self):
+        """`open A in` reaches the theorem through `set_option … in`."""
+        scopes = _scopes_by_name(
+            [
+                ("open", "open A in"),
+                ("set_option", "set_option maxHeartbeats 100 in"),
+                ("declaration", "theorem t : True"),
+                ("declaration", "theorem u : True"),
+            ]
+        )
+
+        assert scopes["t"].opens == ["open A"]
+        assert scopes["u"].opens == []
+        assert list(scopes) == ["t", "u"]
+
+    def test_wrapper_before_mutual_covers_the_block_and_end_closes_it(self):
+        """`include h in mutual … end` applies to both members only."""
+        scopes = _scopes_by_name(
+            [
+                ("section", "section"),
+                ("variable", "variable (h : True) (k : True)"),
+                ("other", "include h in"),
+                ("mutual", "mutual"),
+                ("declaration", "theorem a : True"),
+                ("declaration", "theorem b : True"),
+                ("end", "end"),
+                ("declaration", "theorem c : True"),
+                ("end", "end"),
+                ("declaration", "theorem d : True"),
+            ]
+        )
+
+        assert scopes["a"].included == scopes["b"].included == {"h"}
+        assert scopes["c"].included == frozenset()
+        assert _rendered(scopes["c"].binders) == "(h : True) (k : True)"
+        assert scopes["d"].binders == []
+
+
+def test_brackets_inside_strings_are_not_brackets():
+    """A string literal cannot end a binder or split it."""
+    assert mask_strings('f "a)b" "\\"" x') == 'f "   " "  " x'
+    binders = parse_binders('(h : text ")" = ": x") (n : Nat)')
+
+    assert [(b.names, b.type) for b in binders] == [
+        (["h"], 'text ")" = ": x"'),
+        (["n"], "Nat"),
+    ]
 
 
 class TestScopesAtDeclarations:

@@ -18,7 +18,9 @@ rule: a variable is used when the statement mentions it, when a used variable
 mentions it, when ``include`` names it, or when it is an instance all of whose
 variables are used; ``omit`` removes it. For a definition the body counts as
 part of the statement. Assumptions that Lean adds only after resolving
-instances cannot be seen without elaborating and are left out.
+instances cannot be seen without elaborating and are left out. A name bound
+inside the statement (``∀ i``, ``fun i ↦``, ``∑ i ∈ s``) is not a mention of
+the section variable of the same name.
 """
 
 import re
@@ -27,10 +29,15 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from lean_explore.extract.source.generated_notes import generated_note
 from lean_explore.extract.source.scope import (
+    CLOSING,
+    OPENING,
     Binder,
     ScopeSnapshot,
     binder_groups,
+    mask_strings,
+    normalize,
     scopes_at_declarations,
     split_binder,
 )
@@ -43,46 +50,16 @@ _MAX_STATEMENT_CHARACTERS = 6000
 
 _IDENTIFIER = re.compile(r"[^\W\d][\w'!?.]*")
 
-_ALIAS_TARGET = re.compile(r"\balias\s+(?:⟨[^⟩]*⟩|\S+)\s*:=\s*(\S+)")
+_ALIAS = re.compile(r"\balias\s+(?:⟨(?P<pair>[^⟩]*)⟩|\S+)\s*:=\s*(?P<target>\S+)")
 
-_ORIGIN_NOTES = {
-    "to_additive": (
-        "its additive version: the same statement with every multiplicative "
-        "notion replaced by the additive one (product by sum, 1 by 0, inverse "
-        "by negation, power by scalar multiple, group by additive group)"
-    ),
-    "to_dual": (
-        "its order dual: the same statement with the order reversed (≤ by ≥, "
-        "supremum by infimum, top by bottom, upper by lower, max by min)"
-    ),
-    "reassoc": (
-        "its reassociated form: for an equation f ≫ g = h between morphisms, "
-        "the statement that f ≫ (g ≫ k) = h ≫ k for every further morphism k "
-        "out of the common target"
-    ),
-    "elementwise": (
-        "its elementwise form: the equation between morphisms applied to an "
-        "arbitrary element"
-    ),
-    "simps": (
-        "a simp lemma stating what one projection or component of the defined "
-        "object equals, obtained by unfolding the definition"
-    ),
-    "ext": (
-        "an extensionality lemma for the structure: two of its elements are "
-        "equal when their fields or values agree; the `_iff` form states the "
-        "equivalence"
-    ),
-    "mk_iff": (
-        "the lemma stating that the structure or inductive proposition holds "
-        "if and only if its fields or constructor conditions hold"
-    ),
-    "to_fun": (
-        "the same statement written with functions applied to arguments "
-        "instead of as an equation of functions"
-    ),
-}
-"""What each generating attribute does to the statement it is written on."""
+_PLAIN_OPEN = re.compile(r"open(?: scoped)?((?: [^\s()]+)+)$")
+"""``open A B`` and ``open scoped A``; forms that select or hide names are not
+used to look up an alias target."""
+
+_MAX_ALIAS_CHAIN = 8
+
+_BINDER_NOTATION = re.compile(r"∀|∃!?|\bfun\b|λ|∑|∏|⨆|⨅|⋃|⋂|Π|Σ")
+"""Notation after which the names up to a comma or an arrow are bound."""
 
 
 @dataclass(frozen=True)
@@ -104,27 +81,102 @@ def mentioned_names(text: str) -> set[str]:
         text: Lean source.
 
     Returns:
-        Every identifier, and for a dotted one such as ``e.symm`` also its
-        first component, since that is the variable a field is accessed on.
+        Every identifier outside string literals, and for a dotted one such
+        as ``e.symm`` also its first component, since that is the variable a
+        field is accessed on.
     """
     names: set[str] = set()
-    for match in _IDENTIFIER.findall(text):
+    for match in _IDENTIFIER.findall(mask_strings(text)):
         identifier = match.rstrip(".")
         names.add(identifier)
         names.add(identifier.split(".")[0])
     return names
 
 
-def _own_binder_names(signature: str) -> set[str]:
-    """Names a declaration binds itself, which hide section variables.
+def locally_bound_names(text: str) -> set[str]:
+    """Collect the names that binder notation binds inside a term.
 
-    Only a bracketed group with a colon binds names: ``(a : α)`` binds ``a``,
-    while ``(f a)`` in the statement is a term and binds nothing.
+    Args:
+        text: A Lean term, such as the type of a theorem.
+
+    Returns:
+        The names introduced after ``∀``, ``∃``, ``fun``, ``∑`` and the like,
+        written bare (``∀ i j,``) or in binder brackets (``∀ (i : ι),``). A
+        type ascription such as ``(n : Nat)`` elsewhere in the term binds
+        nothing.
     """
-    names: set[str] = set()
-    for _, inner in binder_groups(signature.split(":=")[0]):
-        names.update(split_binder(inner)[0])
-    return names
+    masked = mask_strings(text)
+    bound: set[str] = set()
+    for match in _BINDER_NOTATION.finditer(masked):
+        position = match.end()
+        while position < len(masked):
+            character = masked[position]
+            if character.isspace():
+                position += 1
+            elif character in OPENING:
+                groups = binder_groups(text[position:])
+                if not groups:
+                    break
+                bound.update(split_binder(groups[0][1])[0])
+                position += len(groups[0][1]) + 2
+            else:
+                name = _IDENTIFIER.match(masked, position)
+                if name is None:
+                    break
+                bound.add(name[0].rstrip("."))
+                position = name.end()
+    return bound
+
+
+def _split_signature(signature: str) -> tuple[str, str]:
+    """Separate a signature's binders from the type after its colon."""
+    depth = 0
+    for position, character in enumerate(mask_strings(signature)):
+        if character in OPENING:
+            depth += 1
+        elif character in CLOSING:
+            depth -= 1
+        elif character == ":" and depth == 0:
+            if signature[position + 1 : position + 2] == "=":
+                return signature[:position], ""
+            return signature[:position], signature[position + 1 :]
+    return signature, ""
+
+
+def _statement_mentions(signature: str, body: str) -> set[str]:
+    """Collect the outside names a declaration mentions.
+
+    A declaration's own binders hide section variables of the same name, but
+    only from where they are bound: in ``(p : p → Prop)`` the type still
+    mentions the section's ``p``, and so does a type ascription such as
+    ``(n : Nat)`` after the colon, which binds nothing. Names that binder
+    notation introduces inside the statement are not mentions either.
+
+    Args:
+        signature: The declaration up to its body.
+        body: What follows the signature and counts as part of the statement:
+            the body of a definition, nothing for a theorem.
+
+    Returns:
+        The names mentioned that the declaration does not bind itself.
+    """
+    binders, type_text = _split_signature(signature)
+    mentioned: set[str] = set()
+    bound: set[str] = set()
+    for _, inner in binder_groups(binders):
+        names, binder_type = split_binder(inner)
+        mentioned |= mentioned_names(binder_type) - bound
+        bound.update(names)
+    rest = f"{type_text} {body}"
+    mentioned |= mentioned_names(rest) - bound - locally_bound_names(rest)
+    return mentioned
+
+
+def _is_omitted(binder: Binder, scope: ScopeSnapshot) -> bool:
+    """Whether ``omit`` removes an instance, by its name or by its type."""
+    return bool(set(binder.names) & scope.omitted) or (
+        normalize(binder.type) in scope.omitted_instances
+    )
 
 
 def used_binders(
@@ -145,8 +197,14 @@ def used_binders(
     """
     binders = scope.binders
     variables = {name for binder in binders for name in binder.names}
-    mentioned = mentioned_names(signature if is_proved else body)
-    used = (mentioned - _own_binder_names(signature)) & variables
+    rest = (
+        ""
+        if is_proved
+        else body[len(signature) :]
+        if body.startswith(signature)
+        else body
+    )
+    used = _statement_mentions(signature, rest) & variables
     used |= scope.included & variables
     instances: set[int] = set()
     changed = True
@@ -155,16 +213,21 @@ def used_binders(
         for position, binder in enumerate(binders):
             needs = mentioned_names(binder.type) & variables
             if binder.is_instance:
-                named = bool(set(binder.names) & used)
-                if position not in instances and (named or (needs and needs <= used)):
+                # Lean adds an instance once everything it mentions is used,
+                # which is at once for an instance about no variable.
+                wanted = bool(set(binder.names) & used) or needs <= used
+                if (
+                    position not in instances
+                    and wanted
+                    and not _is_omitted(binder, scope)
+                ):
                     instances.add(position)
                     used |= needs | set(binder.names)
                     changed = True
             elif set(binder.names) & used and not needs <= used:
                 used |= needs
                 changed = True
-    used -= scope.omitted
-    return _select(binders, used, instances)
+    return _select(binders, used - scope.omitted, instances)
 
 
 def _select(binders: list[Binder], used: set[str], instances: set[int]) -> list[Binder]:
@@ -231,96 +294,128 @@ def _scope_for(
     return ScopeSnapshot("", [], [], frozenset(), frozenset())
 
 
-def _alias_note(name: str, text: str, target: str) -> str:
+@dataclass(frozen=True)
+class _Written:
+    """A declaration the source states itself, with where it stands."""
+
+    declaration: dict[str, Any]
+    scope: ScopeSnapshot
+    statement: str
+
+
+def _alias_note(name: str, written: _Written, target: str) -> str:
     """Explain an alias of another declaration."""
-    if "⟨" in text:
-        return (
-            f"`{name}` is one direction of the equivalence `{target}`, the "
-            "declaration shown: the forward implication if its name is written "
-            "first in the alias pattern, the reverse implication if it is "
-            "second."
-        )
-    return f"`{name}` is another name for `{target}`, the declaration shown."
+    match = _ALIAS.search(written.declaration.get("text") or "")
+    pair = match["pair"] if match else None
+    if pair is None:
+        return f"`{name}` is another name for `{target}`, the declaration shown."
+    members = [member.strip() for member in pair.split(",")]
+    short = name.rsplit(".", 1)[-1]
+    reverse = len(members) > 1 and members[1] == short and members[0] != short
+    direction = (
+        "the reverse implication, from its right-hand side to its left-hand side"
+        if reverse
+        else "the forward implication, from its left-hand side to its right-hand side"
+    )
+    return (
+        f"`{name}` is one direction of the equivalence `{target}`, the "
+        f"declaration shown: {direction}."
+    )
 
 
-def _generated_note(name: str, origin: str | None, parent: str) -> str:
-    """Explain a constant that an attribute generates from another."""
-    note = f"`{name}` is not written in the source. It is generated from `{parent}`"
-    detail = _ORIGIN_NOTES.get((origin or "").rstrip("!"))
-    if not origin:
-        return f"{note}, the declaration shown."
-    if detail is None:
-        return f"{note}, the declaration shown, by the attribute `{origin}`."
-    return f"{note}, the declaration shown, by the attribute `{origin}`: {detail}."
+def _opened_namespaces(scope: ScopeSnapshot) -> list[str]:
+    """Namespaces that plain ``open`` commands of a scope open."""
+    opened: list[str] = []
+    for command in scope.opens:
+        match = _PLAIN_OPEN.match(command)
+        if match:
+            opened.extend(match[1].split())
+    return opened
 
 
-def _alias_target(
-    declaration: dict[str, Any], namespace: str, statements: dict[str, str]
+def _lookup(
+    written_name: str, scope: ScopeSnapshot, known: dict[str, Any]
 ) -> str | None:
-    """Resolve the declaration an alias points to, if it is known."""
-    match = _ALIAS_TARGET.search(declaration.get("text") or "")
-    if match is None:
-        return None
-    written = match.group(1)
-    parts = namespace.split(".") if namespace else []
-    # The innermost enclosing namespace wins, as in Lean's name lookup.
-    for depth in range(len(parts), -1, -1):
-        candidate = ".".join([*parts[:depth], written])
-        if candidate in statements and candidate != declaration["name"]:
+    """Resolve a name as Lean looks it up from a scope.
+
+    The enclosing namespaces are tried from the innermost outwards, then the
+    opened namespaces; ``_root_.`` names the root namespace directly.
+    """
+    if written_name.startswith("_root_."):
+        name = written_name.removeprefix("_root_.")
+        return name if name in known else None
+    parts = scope.namespace.split(".") if scope.namespace else []
+    prefixes = [".".join(parts[:depth]) for depth in range(len(parts), 0, -1)]
+    for prefix in [*prefixes, "", *_opened_namespaces(scope)]:
+        candidate = f"{prefix}.{written_name}" if prefix else written_name
+        if candidate in known:
             return candidate
     return None
 
 
-def _file_statements(
+def _alias_target(written: _Written, by_name: dict[str, _Written]) -> str | None:
+    """Find the declaration an alias stands for, following alias chains."""
+    target = None
+    current = written
+    for _ in range(_MAX_ALIAS_CHAIN):
+        match = _ALIAS.search(current.declaration.get("text") or "")
+        if current.declaration["kind"] != "alias" or match is None:
+            break
+        found = _lookup(match["target"], current.scope, by_name)
+        if found is None or by_name[found] is written:
+            break
+        target, current = found, by_name[found]
+    return target
+
+
+def _file_written(
     parser: ModuleType, path: Path, declarations: list[dict[str, Any]]
-) -> dict[int, tuple[str, str]]:
+) -> dict[int, _Written]:
     """Resolve the statement of each declaration written in one file.
 
     Returns:
-        The namespace and the resolved statement of every named declaration
-        that the source states itself, by its index in the file.
+        Every declaration that the source states itself, named or not, by
+        its index in the file.
     """
     source = path.read_bytes()
     scopes = scopes_at_declarations(
         parser.commands(source.decode("utf-8", "replace")), source
     )
-    resolved = {}
+    written = {}
     for declaration in declarations:
-        if declaration["name"] and not declaration["generated"]:
+        if not declaration["generated"]:
             scope = _scope_for(scopes, declaration)
-            resolved[declaration["index"]] = (
-                scope.namespace,
-                resolved_statement(declaration, scope),
+            written[declaration["index"]] = _Written(
+                declaration, scope, resolved_statement(declaration, scope)
             )
-    return resolved
+    return written
 
 
 def _context(
     declaration: dict[str, Any],
-    own: dict[int, tuple[str, str]],
-    by_index: dict[int, dict[str, Any]],
-    statements: dict[str, str],
+    written: dict[int, _Written],
+    by_name: dict[str, _Written],
 ) -> StatementContext | None:
-    """Write the statement context of one declaration."""
+    """Write the statement context of one named declaration."""
     name = declaration["name"]
     if declaration["generated"]:
-        parent = by_index.get(declaration["parent"])
-        if parent is None or parent["index"] not in own:
+        parent = written.get(declaration["parent"])
+        if parent is None:
             return None
-        note = _generated_note(name, declaration["origin"], parent["name"])
-        return StatementContext(own[parent["index"]][1], note)
-    namespace, statement = own[declaration["index"]]
-    if declaration["kind"] == "alias":
-        target = _alias_target(declaration, namespace, statements)
-        if target is not None:
-            note = _alias_note(name, declaration.get("text") or "", target)
-            return StatementContext(statements[target], note)
-    return StatementContext(statement)
+        note = generated_note(name, declaration["origin"], parent.declaration["name"])
+        return StatementContext(parent.statement, note)
+    own = written[declaration["index"]]
+    target = _alias_target(own, by_name)
+    if target is not None:
+        return StatementContext(
+            by_name[target].statement, _alias_note(name, own, target)
+        )
+    return StatementContext(own.statement)
 
 
 def statement_contexts(
     parser: ModuleType, paths: list[Path], parsed: list[list[dict[str, Any]]]
-) -> dict[str, StatementContext]:
+) -> list[dict[int, StatementContext]]:
     """Write the statement context of every declaration of a package.
 
     Args:
@@ -330,26 +425,29 @@ def statement_contexts(
             with ``text=True``, in the order of ``paths``.
 
     Returns:
-        The statement context of each named declaration, by name. A name
-        declared twice keeps its first declaration, and a generated constant
-        whose parent is unnamed has none.
+        For each file, the statement context of each named declaration by its
+        index in the file. Contexts are kept by position and not by name, so
+        that two declarations with one name each keep their own. A generated
+        constant whose parent is missing has none.
     """
-    resolved = [
-        _file_statements(parser, path, declarations)
+    written = [
+        _file_written(parser, path, declarations)
         for path, declarations in zip(paths, parsed, strict=True)
     ]
-    statements: dict[str, str] = {}
-    for own, declarations in zip(resolved, parsed, strict=True):
+    by_name: dict[str, _Written] = {}
+    for in_file in written:
+        for entry in in_file.values():
+            name = entry.declaration["name"]
+            # A private declaration cannot be an alias target in another file.
+            if name and "private" not in entry.declaration.get("modifiers", ()):
+                by_name.setdefault(name, entry)
+    contexts = []
+    for in_file, declarations in zip(written, parsed, strict=True):
+        file_contexts = {}
         for declaration in declarations:
-            if declaration["index"] in own:
-                statements.setdefault(declaration["name"], own[declaration["index"]][1])
-    contexts: dict[str, StatementContext] = {}
-    for own, declarations in zip(resolved, parsed, strict=True):
-        by_index = {declaration["index"]: declaration for declaration in declarations}
-        for declaration in declarations:
-            if not declaration["name"] or declaration["name"] in contexts:
-                continue
-            context = _context(declaration, own, by_index, statements)
-            if context is not None:
-                contexts[declaration["name"]] = context
+            if declaration["name"]:
+                context = _context(declaration, in_file, by_name)
+                if context is not None:
+                    file_contexts[declaration["index"]] = context
+        contexts.append(file_contexts)
     return contexts

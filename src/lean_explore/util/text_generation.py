@@ -24,6 +24,9 @@ import tempfile
 from collections.abc import Sequence
 from typing import Any, Protocol
 
+import openai
+from tenacity import RetryError
+
 from lean_explore.util.openrouter_client import OpenRouterClient
 
 logger = logging.getLogger(__name__)
@@ -69,6 +72,19 @@ halves the tokens Codex sends on top of the prompt.
 
 _REQUEST_TIMEOUT_SECONDS = 600
 
+_PERMANENT_API_ERRORS = (
+    openai.AuthenticationError,
+    openai.PermissionDeniedError,
+    openai.NotFoundError,
+)
+"""API errors that sending the request again cannot fix: a bad or missing
+credential, an account that may not use the model, a model that does not
+exist."""
+
+
+class ProviderConfigurationError(RuntimeError):
+    """The provider rejected a request for a reason no retry can fix."""
+
 
 class TextGenerator(Protocol):
     """A language model that answers one prompt with text."""
@@ -111,16 +127,33 @@ class OpenRouterGenerator:
         self.client = client or OpenRouterClient()
 
     async def generate(self, prompt: str) -> str | None:
-        """Answer a prompt with one chat completion."""
+        """Answer a prompt with one chat completion.
+
+        Raises:
+            ProviderConfigurationError: If OpenRouter rejects the credential
+                or the model.
+        """
         options: dict[str, Any] = {}
         if self.reasoning_effort is not None:
             options["extra_body"] = {"reasoning": {"effort": self.reasoning_effort}}
-        response = await self.client.generate(
-            model=self.model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=self.temperature,
-            **options,
-        )
+        try:
+            response = await self.client.generate(
+                model=self.model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=self.temperature,
+                **options,
+            )
+        except (RetryError, *_PERMANENT_API_ERRORS) as error:
+            cause = (
+                error.last_attempt.exception()
+                if isinstance(error, RetryError)
+                else error
+            )
+            if isinstance(cause, _PERMANENT_API_ERRORS):
+                raise ProviderConfigurationError(
+                    f"OpenRouter rejected the request for {self.model}: {cause}"
+                ) from cause
+            raise
         if response.choices and response.choices[0].message.content:
             return response.choices[0].message.content.strip()
         return None
@@ -154,10 +187,14 @@ async def run_command(command: Sequence[str], prompt: str) -> str | None:
                 timeout=_REQUEST_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
             logger.warning("%s timed out", command[0])
             return None
+        finally:
+            # Also reached when the request is cancelled, as on Ctrl-C: the
+            # tool must not outlive the run.
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
     if process.returncode != 0:
         tail = errors.decode("utf-8", "replace").strip()[-300:]
         logger.warning("%s exited with %s: %s", command[0], process.returncode, tail)
@@ -181,7 +218,9 @@ class CodexGenerator:
 
         Args:
             model: OpenAI model name, such as ``gpt-6.1-terra``.
-            reasoning_effort: Reasoning effort; None means ``none``.
+            reasoning_effort: Reasoning effort; None means ``none``, since
+                the models this is meant for describe a statement without
+                reasoning and Codex would otherwise use its own default.
 
         Raises:
             RuntimeError: If the ``codex`` command is not installed.

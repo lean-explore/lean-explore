@@ -84,17 +84,19 @@ in the file. A model shown only `theorem foo : a * b = b * a` has to guess what
   `simps` and so on) gets the statement it comes from and a sentence saying
   how it differs. Declarations extracted through doc-gen4 have no recorded
   scope and are shown their source up to the proof.
-- **The Lean definitions of the terms it uses.** The stored source of the
-  declaration's dependencies, each up to its proof, leaving out the names
-  listed in `extract/informalize/common_dependencies.txt` (`Eq`, `HAdd.hAdd`,
-  `Nat` and the like) and names that thousands of declarations use, which a
-  model already knows.
+- **The Lean definitions of the terms it uses.** For each dependency, its
+  own statement context when one was recorded and otherwise its stored source
+  up to the proof. The names listed in
+  `extract/informalize/common_dependencies.txt` (`Eq`, `HAdd.hAdd`, `Nat` and
+  the like) and names that thousands of declarations use are left out, since
+  a model already knows them.
 
 Which section variables a declaration uses is decided on the text, following
 Lean's rule: a variable is used when the statement mentions it, when a used
 variable mentions it, when `include` names it, or when it is an instance all
-of whose variables are used. Assumptions that Lean adds only after resolving
-instances cannot be seen without building the package and are left out.
+of whose variables are used; `omit` removes it. Assumptions that Lean adds
+only after resolving instances cannot be seen without building the package
+and are left out.
 
 Statement contexts are stored in the `statement_contexts` table of the
 extraction database. Search does not read it.
@@ -108,11 +110,23 @@ description. A name that is missing from the answer is asked for again on its
 own. A run in which the model describes nothing fails, since that means the
 provider is not working.
 
-A description is reused from an earlier extraction when the declaration's name
-and what the model was shown for it are both unchanged. Editing a proof keeps
-the description; changing the statement, or a `variable` line it uses,
-regenerates it. Descriptions made before statement contexts were recorded are
-therefore regenerated for source-extracted packages the first time this runs.
+Each description is stored with a fingerprint of what the model was shown
+for it: the statement, its note, and the term definitions quoted
+(`informalization_inputs` table). A description is reused from an earlier
+extraction when the declaration's name and that fingerprint are both
+unchanged. Editing a proof keeps the description; changing the statement, a
+`variable` line it uses, or a definition it quotes regenerates it.
+
+Descriptions made before fingerprints were recorded carry no record of their
+inputs and are not reused, so the first run after this change describes every
+declaration again. Raising `PROMPT_VERSION` in `extract/informalize/prompt.py`
+has the same effect and is the way to regenerate after changing the
+instructions.
+
+A request that fails is logged and its declarations are left without a
+description for the next run to pick up. A credential or model that the
+provider rejects ends the run at once, and so does a provider that answers
+none of the first few requests.
 
 ### Providers
 
@@ -124,7 +138,9 @@ therefore regenerated for source-extracted packages the first time this runs.
 
 The two command-line providers start one process per request with the tool's
 own instructions replaced and its tools switched off. They add their own
-context to every request, which is why grouping matters most for them.
+context to every request, which is why grouping matters most for them. The
+`codex` provider asks for reasoning effort `none` unless
+`--informalize-reasoning-effort` says otherwise.
 
 ```bash
 # OpenRouter, any hosted model
@@ -195,7 +211,7 @@ commonly used flags:
 | `--index / --no-index` | on* | Build FAISS + BM25 indices. |
 | `--informalize-provider` | `openrouter` | Where requests are sent: `openrouter`, `codex` or `claude`. |
 | `--informalize-model` | the provider's default | Model name for that provider. |
-| `--informalize-reasoning-effort` | the provider's default | Reasoning effort to request, such as `none` or `low`. |
+| `--informalize-reasoning-effort` | the provider's default (`none` for `codex`) | Reasoning effort to request, such as `none` or `low`. |
 | `--informalize-group-size` | `8` | Declarations asked for in one request. |
 | `--informalize-max-concurrent` | `10` | Parallel informalization requests. |
 | `--informalize-limit` | none | Cap informalization count (for testing). |

@@ -5,7 +5,7 @@ import pytest
 from lean_explore.extract.informalize import statement
 from lean_explore.extract.informalize.pipeline import _target
 from lean_explore.extract.informalize.statement import statement_text
-from tests.extract.builders import make_declaration
+from lean_explore.extract.informalize.terms import TermIndex
 
 THEOREM = "/-- Doc. -/\n@[simp]\ntheorem foo (n : Nat) : n + 0 = n := by\n  simp\n"
 STATEMENT = "/-- Doc. -/\n@[simp]\ntheorem foo (n : Nat) : n + 0 = n"
@@ -90,15 +90,18 @@ def test_missing_bindings_are_reported_once(monkeypatch, caplog):
 
 
 def test_prompt_and_cache_use_the_statement(monkeypatch):
-    """The model is shown the statement, and a proof edit keeps the cache key."""
+    """The model is shown the statement, and a proof edit keeps the fingerprint."""
     end = len(STATEMENT.encode("utf-8"))
     parser = FakeParser([{"kind": "theorem", "signature": signature(end)}])
     use_parser(monkeypatch, parser)
-    first = make_declaration("foo", source_text=THEOREM)
-    edited = make_declaration("foo", source_text=STATEMENT + " := by\n  omega\n")
+    terms = TermIndex({}, {})
+    first = _target((1, "foo", "M", THEOREM, None, None), {}, terms)
+    edited = _target(
+        (1, "foo", "M", STATEMENT + " := by\n  omega\n", None, None), {}, terms
+    )
 
-    assert _target(first, {}).statement == STATEMENT
-    assert _target(first, {}).cache_key == _target(edited, {}).cache_key
+    assert first.statement == STATEMENT
+    assert first.cache_key == edited.cache_key
 
 
 def test_real_parser_cuts_theorems_only():

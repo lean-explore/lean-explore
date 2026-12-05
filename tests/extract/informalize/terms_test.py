@@ -93,6 +93,31 @@ class TestTermIndex:
 
         assert [term.name for term in chosen] == names[:MAX_TERMS]
 
+    def test_statement_context_is_the_definition_when_recorded(self):
+        """A term with a context is quoted with its scope and its note."""
+        index = TermIndex(
+            {"Plain": "def Plain := 0", "Add.x": "to_additive x", "Scoped": "def s"},
+            {},
+            {
+                "Add.x": ("def Mul.x := 1", "`Add.x` is the additive version."),
+                "Scoped": ("variable (a : Nat)\ndef s := a", None),
+            },
+        )
+
+        assert index.terms_for([["Plain", "Add.x", "Scoped"]]) == [
+            Term("Plain", "def Plain := 0"),
+            Term("Add.x", "-- `Add.x` is the additive version.\ndef Mul.x := 1"),
+            Term("Scoped", "variable (a : Nat)\ndef s := a"),
+        ]
+
+    def test_from_rows_takes_contexts(self):
+        """Contexts given with the rows are used for definitions."""
+        index = TermIndex.from_rows(
+            [("T", "def T := 0", None)], {"T": ("namespace N\ndef T := 0", None)}
+        )
+
+        assert index.terms_for([["T"]]) == [Term("T", "namespace N\ndef T := 0")]
+
     def test_long_definition_is_cut(self):
         """A long definition ends with an ellipsis at the limit."""
         index = TermIndex({"Long": "def Long := " + "x" * 2000}, {})

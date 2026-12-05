@@ -4,15 +4,22 @@ import asyncio
 
 import pytest
 from rich.progress import Progress
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from lean_explore.extract.informalize import generation
 from lean_explore.extract.informalize.generation import (
+    InformalizationResult,
     InformalizationRun,
+    ProviderUnavailableError,
     RunProgress,
     Target,
     process_groups,
+    store_informalizations,
 )
 from lean_explore.extract.informalize.terms import TermIndex
+from lean_explore.models import InformalizationInput
+from lean_explore.util.text_generation import ProviderConfigurationError
 from tests.extract.builders import (
     FakeTextGenerator,
     create_database,
@@ -24,7 +31,12 @@ from tests.extract.builders import (
 
 def _target(name: str, identifier: int = 1, **fields) -> Target:
     return Target(
-        id=identifier, name=name, module="Test", statement=f"def {name} := 0", **fields
+        id=identifier,
+        name=name,
+        module="Test",
+        statement=f"def {name} := 0",
+        fingerprint=f"print-{name}",
+        **fields,
     )
 
 
@@ -33,28 +45,28 @@ def _run(generator, session=None, *, commit_batch_size=1000, concurrent=4):
         session=session,
         generator=generator,
         terms=TermIndex({"Base": "def Base := 0"}, {"Base": 1}),
-        semaphore=asyncio.Semaphore(concurrent),
+        max_concurrent=concurrent,
         commit_batch_size=commit_batch_size,
     )
 
 
-class TestTarget:
-    """Tests for the cache key of a target."""
+class FailingGenerator:
+    """A model whose every request raises."""
 
-    def test_key_is_name_and_statement(self):
-        """Without a note the statement alone identifies what was shown."""
-        target = _target("Foo")
+    def __init__(self, error: Exception):
+        """Remember what to raise."""
+        self.error = error
+        self.calls = 0
 
-        assert target.statement_key == "def Foo := 0"
-        assert target.cache_key == ("Foo", "def Foo := 0")
+    async def generate(self, prompt):
+        """Fail the request."""
+        self.calls += 1
+        raise self.error
 
-    def test_note_is_part_of_the_key(self):
-        """Two names for one statement do not share a description."""
-        target = _target("Foo", note="`Foo` is another name for `Bar`.")
 
-        assert target.statement_key == (
-            "`Foo` is another name for `Bar`.\n\ndef Foo := 0"
-        )
+def test_cache_key_is_name_and_fingerprint():
+    """An earlier description matches on what the model was shown."""
+    assert _target("Foo").cache_key == ("Foo", "print-Foo")
 
 
 class TestDescribe:
@@ -98,25 +110,65 @@ class TestDescribe:
         assert await _run(generator).describe([_target("Foo")]) == {}
 
     async def test_failed_request_is_logged_and_skipped(self, caplog):
-        """A provider error does not end the run."""
+        """A provider error on one request does not end the run."""
+        run = _run(FailingGenerator(RuntimeError("rate limited")))
 
-        class FailingGenerator:
-            async def generate(self, prompt):
-                raise RuntimeError("rate limited")
-
-        described = await _run(FailingGenerator()).describe([_target("Foo")])
-
-        assert described == {}
+        assert await run.describe([_target("Foo")]) == {}
         assert "Request for Foo failed: rate limited" in caplog.text
 
-    async def test_semaphore_limits_concurrent_requests(self):
-        """No more requests run at once than the semaphore allows."""
+    async def test_configuration_error_ends_the_run(self):
+        """A rejected credential is raised, not retried declaration by declaration."""
+        generator = FailingGenerator(ProviderConfigurationError("bad key"))
+        group = [_target("Foo", 1), _target("Bar", 2)]
+
+        with pytest.raises(ProviderConfigurationError, match="bad key"):
+            await _run(generator).informalize(group)
+
+        assert generator.calls == 1
+
+    async def test_provider_that_never_answers_stops_early(self):
+        """After the first few unanswered requests the run gives up."""
+        generator = FailingGenerator(RuntimeError("down"))
+        run = _run(generator)
+
+        with pytest.raises(ProviderUnavailableError, match="first 4 requests"):
+            for index in range(10):
+                await run.describe([_target(f"D{index}", index)])
+
+        assert generator.calls == generation.MAX_INITIAL_FAILURES + 1
+
+    async def test_failures_after_a_success_do_not_stop_the_run(self):
+        """Once the provider has answered, later failures are only logged."""
+        generator = FakeTextGenerator(empty_for={f"D{i}" for i in range(10)})
+        run = _run(generator)
+
+        await run.describe([_target("Good")])
+        for index in range(10):
+            assert await run.describe([_target(f"D{index}", index)]) == {}
+
+        assert (run.answered, run.unanswered) == (1, 10)
+
+    async def test_requests_are_limited_and_prompts_built_inside_the_limit(self):
+        """No more requests run, or prompts exist, than the limit allows."""
         generator = FakeTextGenerator(delay=0.01)
         run = _run(generator, concurrent=2)
+        rendered = []
+        original = generation.render_prompt
 
-        await asyncio.gather(*(run.describe([_target(f"D{i}", i)]) for i in range(6)))
+        def render(declarations, terms):
+            rendered.append(generator.active)
+            return original(declarations, terms)
+
+        generation.render_prompt = render
+        try:
+            await asyncio.gather(
+                *(run.describe([_target(f"D{i}", i)]) for i in range(6))
+            )
+        finally:
+            generation.render_prompt = original
 
         assert generator.max_active == 2
+        assert max(rendered) <= 1
 
 
 class TestInformalize:
@@ -134,6 +186,7 @@ class TestInformalize:
             describe("Foo"),
             describe("Bar"),
         ]
+        assert [r.fingerprint for r in results] == ["print-Foo", "print-Bar"]
         assert generator.requests == [("Foo", "Bar"), ("Bar",)]
         assert "1 of 2 declarations missing from a grouped answer" in caplog.text
 
@@ -161,24 +214,27 @@ class TestInformalize:
 
 
 class TestProcessGroups:
-    """Tests for storing results."""
+    """Tests for running the workers and storing results."""
 
-    async def _process(self, tmp_path, generator, names, *, commit_batch_size=1000):
+    async def _process(self, tmp_path, generator, names, **settings):
         engine = await create_database(
             tmp_path / "lean_explore.db", [make_declaration(name) for name in names]
         )
         stored = await load_by_name(engine)
         groups = [[_target(name, stored[name].id)] for name in names]
-        async with AsyncSession(engine, expire_on_commit=False) as session:
-            run = _run(generator, session, commit_batch_size=commit_batch_size)
-            processed = await process_groups(run, groups)
-        stored = await load_by_name(engine)
-        await engine.dispose()
-        return processed, stored
+        try:
+            async with AsyncSession(engine, expire_on_commit=False) as session:
+                run = _run(generator, session, **settings)
+                processed = await process_groups(run, groups)
+                result = await session.execute(select(InformalizationInput))
+                fingerprints = {row.name: row.fingerprint for row in result.scalars()}
+            return processed, await load_by_name(engine), fingerprints
+        finally:
+            await engine.dispose()
 
-    async def test_descriptions_are_stored(self, tmp_path):
-        """Every description is written to its declaration."""
-        processed, stored = await self._process(
+    async def test_descriptions_and_fingerprints_are_stored(self, tmp_path):
+        """Every description is written with the fingerprint of its inputs."""
+        processed, stored, fingerprints = await self._process(
             tmp_path, FakeTextGenerator(), ["A", "B", "C"]
         )
 
@@ -186,11 +242,12 @@ class TestProcessGroups:
         assert {n: d.informalization for n, d in stored.items()} == {
             name: describe(name) for name in "ABC"
         }
+        assert fingerprints == {name: f"print-{name}" for name in "ABC"}
 
     async def test_commits_in_batches(self, tmp_path, caplog):
         """Results are committed whenever a batch fills up."""
         caplog.set_level("INFO")
-        processed, stored = await self._process(
+        processed, stored, _ = await self._process(
             tmp_path, FakeTextGenerator(), ["A", "B", "C"], commit_batch_size=2
         )
 
@@ -201,12 +258,13 @@ class TestProcessGroups:
 
     async def test_undescribed_declarations_stay_unset(self, tmp_path):
         """A declaration without an answer is not counted or written."""
-        processed, stored = await self._process(
+        processed, stored, fingerprints = await self._process(
             tmp_path, FakeTextGenerator(empty_for={"B"}), ["A", "B"]
         )
 
         assert processed == 1
         assert stored["B"].informalization is None
+        assert set(fingerprints) == {"A"}
 
     async def test_run_that_describes_nothing_fails(self, tmp_path):
         """A provider that never answers is an error, not a quiet success."""
@@ -218,6 +276,53 @@ class TestProcessGroups:
     async def test_no_groups_is_not_an_error(self):
         """With nothing to do the run reports zero."""
         assert await process_groups(_run(FakeTextGenerator()), []) == 0
+
+    async def test_workers_take_groups_only_as_they_are_free(self, tmp_path):
+        """At most max_concurrent groups are in flight."""
+        generator = FakeTextGenerator(delay=0.01)
+
+        processed, _, _ = await self._process(
+            tmp_path, generator, [f"D{i}" for i in range(7)], concurrent=3
+        )
+
+        assert processed == 7
+        assert generator.max_active == 3
+
+    async def test_database_failure_stops_the_other_workers(
+        self, tmp_path, monkeypatch
+    ):
+        """Once a commit fails, no further request is sent."""
+        generator = FakeTextGenerator(delay=0.01)
+
+        async def fail(session, results):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(generation, "store_informalizations", fail)
+
+        with pytest.raises(RuntimeError, match="disk full"):
+            await self._process(
+                tmp_path,
+                generator,
+                [f"D{i}" for i in range(40)],
+                concurrent=2,
+                commit_batch_size=1,
+            )
+
+        assert len(generator.requests) <= 4
+
+
+async def test_store_replaces_an_earlier_fingerprint(tmp_path):
+    """Describing a declaration again updates its fingerprint."""
+    engine = await create_database(tmp_path / "db", [make_declaration("A")])
+    identifier = (await load_by_name(engine))["A"].id
+    async with AsyncSession(engine) as session:
+        for fingerprint in ("old", "new"):
+            await store_informalizations(
+                session, [InformalizationResult(identifier, "A", "Text.", fingerprint)]
+            )
+        result = await session.execute(select(InformalizationInput.fingerprint))
+        assert result.scalars().all() == ["new"]
+    await engine.dispose()
 
 
 def test_progress_counts_several_declarations_at_once():

@@ -1,9 +1,11 @@
 """Tests for assembling informalization prompts."""
 
+from lean_explore.extract.informalize import prompt as prompt_module
 from lean_explore.extract.informalize.prompt import (
     GROUP_FORMAT,
     SINGLE_FORMAT,
     PromptDeclaration,
+    input_fingerprint,
     instructions,
     render_prompt,
 )
@@ -56,3 +58,28 @@ def test_no_terms_is_stated():
     assert "Terms used (their Lean definitions):\n(none needed)" in render_prompt(
         [FOO], []
     )
+
+
+class TestInputFingerprint:
+    """Tests for the digest of what the model is shown."""
+
+    def test_same_inputs_same_fingerprint(self):
+        """The name is not part of it; the statement, note and terms are."""
+        renamed = PromptDeclaration("Other", FOO.statement)
+
+        assert input_fingerprint(FOO, [TERM]) == input_fingerprint(renamed, [TERM])
+        assert len(input_fingerprint(FOO, [TERM])) == 64
+
+    def test_any_shown_input_changes_it(self, monkeypatch):
+        """Statement, note, a term's definition and the version all count."""
+        base = input_fingerprint(FOO, [TERM])
+        changed = [
+            input_fingerprint(PromptDeclaration("Foo", "theorem Foo : False"), [TERM]),
+            input_fingerprint(PromptDeclaration("Foo", FOO.statement, "Note."), [TERM]),
+            input_fingerprint(FOO, [Term("Group", "class Group (G : Type*) where")]),
+            input_fingerprint(FOO, []),
+        ]
+        monkeypatch.setattr(prompt_module, "PROMPT_VERSION", "next")
+        changed.append(input_fingerprint(FOO, [TERM]))
+
+        assert len({base, *changed}) == 6

@@ -73,8 +73,10 @@ async def insert_declarations_batch(
             for i in range(0, len(declarations), batch_size):
                 for declaration in declarations[i : i + batch_size]:
                     result = await session.execute(_insert_statement(declaration))
-                    inserted_count += cast(CursorResult, result).rowcount
-                    if declaration.statement_context:
+                    inserted = cast(CursorResult, result).rowcount
+                    inserted_count += inserted
+                    # A skipped duplicate keeps the context of the stored row.
+                    if inserted and declaration.statement_context:
                         await session.execute(_context_statement(declaration))
                     progress.update(task, advance=1)
 

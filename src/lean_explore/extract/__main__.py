@@ -239,10 +239,7 @@ async def run_pipeline(
     informalize: bool = True,
     embeddings: bool = True,
     index: bool = True,
-    informalize_provider: str = "openrouter",
     informalize_model: str | None = None,
-    informalize_reasoning_effort: str | None = None,
-    informalize_group_size: int = 8,
     informalize_batch_size: int = 1000,
     informalize_max_concurrent: int = 100,
     informalize_limit: int | None = None,
@@ -252,6 +249,10 @@ async def run_pipeline(
     embedding_max_seq_length: int = 512,
     embedding_server_url: str | None = None,
     verbose: bool = False,
+    *,
+    informalize_provider: str = "openrouter",
+    informalize_reasoning_effort: str | None = None,
+    informalize_group_size: int = 8,
 ) -> None:
     """Run the Lean declaration extraction and enrichment pipeline.
 
@@ -264,13 +265,8 @@ async def run_pipeline(
         informalize: Run informalization step
         embeddings: Run embeddings generation step
         index: Run FAISS index building step
-        informalize_provider: Model provider for informalization
-            (``openrouter``, ``codex`` or ``claude``)
         informalize_model: Model for generating informalizations, or None for
             the provider's default
-        informalize_reasoning_effort: Reasoning effort to request, or None for
-            the provider's default
-        informalize_group_size: Declarations asked for in one request
         informalize_batch_size: Commit batch size for informalization
         informalize_max_concurrent: Maximum concurrent informalization requests
         informalize_limit: Limit number of declarations to informalize
@@ -281,6 +277,11 @@ async def run_pipeline(
         embedding_server_url: URL of a running backend to delegate embedding
             generation to, avoiding local GPU memory usage.
         verbose: Enable verbose logging
+        informalize_provider: Model provider for informalization
+            (``openrouter``, ``codex`` or ``claude``)
+        informalize_reasoning_effort: Reasoning effort to request, or None for
+            the provider's default
+        informalize_group_size: Declarations asked for in one request
 
     Raises:
         RuntimeError: If informalization runs through OpenRouter but
@@ -371,7 +372,7 @@ async def run_pipeline(
 @click.option(
     "--informalize-reasoning-effort",
     default=None,
-    help="Reasoning effort to request (default: the provider's)",
+    help="Reasoning effort to request (default: the provider's; none for codex)",
 )
 @click.option(
     "--informalize-group-size",

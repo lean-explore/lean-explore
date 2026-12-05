@@ -3,7 +3,12 @@
 This package contains database models and type definitions for search results.
 """
 
-from lean_explore.models.search_db import Base, Declaration, StatementContext
+from lean_explore.models.search_db import (
+    Base,
+    Declaration,
+    InformalizationInput,
+    StatementContext,
+)
 from lean_explore.models.search_types import (
     SearchResponse,
     SearchResult,
@@ -15,6 +20,7 @@ from lean_explore.models.search_types import (
 __all__ = [
     "Base",
     "Declaration",
+    "InformalizationInput",
     "SearchResult",
     "SearchResponse",
     "SearchResultSummary",

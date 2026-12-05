@@ -28,7 +28,10 @@ from lean_explore.extract.docgen.lean_source import select_source_lines
 from lean_explore.extract.packages.config import PackageConfig
 from lean_explore.extract.source.context import context_source_files
 from lean_explore.extract.source.fetch import read_commit, source_directory
-from lean_explore.extract.source.statement_context import statement_contexts
+from lean_explore.extract.source.statement_context import (
+    StatementContext,
+    statement_contexts,
+)
 from lean_explore.extract.types import Declaration
 
 logger = logging.getLogger(__name__)
@@ -192,8 +195,13 @@ def _stored_rows(
     file_declarations: list[dict[str, Any]],
     link_base: str,
     include_approximate: bool,
+    contexts: dict[int, StatementContext],
 ) -> list[tuple[Declaration, list[str]]]:
-    """Build one file's stored rows, each with the names it refers to."""
+    """Build one file's stored rows, each with the names it refers to.
+
+    Each row takes the statement context recorded for its own position in the
+    file, so a name declared twice cannot take the other one's statement.
+    """
     stored = [
         declaration
         for declaration in file_declarations
@@ -203,13 +211,15 @@ def _stored_rows(
         return []
     with open(path, encoding="utf-8", errors="replace") as source_file:
         lines = source_file.readlines()
-    return [
-        (
-            _to_declaration(declaration, lines, str(path), link_base),
-            declaration["references"],
-        )
-        for declaration in stored
-    ]
+    rows = []
+    for declaration in stored:
+        row = _to_declaration(declaration, lines, str(path), link_base)
+        context = contexts.get(declaration["index"])
+        if context is not None:
+            row.statement_context = context.statement
+            row.statement_note = context.note
+        rows.append((row, declaration["references"]))
+    return rows
 
 
 def _read_rows(
@@ -236,19 +246,16 @@ def _read_rows(
         known_names=list(known_names),
         include_approximate=include_approximate,
     )
+    contexts = statement_contexts(parser, paths, parsed)
     rows: dict[str, tuple[Declaration, list[str]]] = {}
-    for path, file_declarations in zip(paths, parsed, strict=True):
+    for path, file_declarations, file_contexts in zip(
+        paths, parsed, contexts, strict=True
+    ):
         for row in _stored_rows(
-            path, file_declarations, link_base, include_approximate
+            path, file_declarations, link_base, include_approximate, file_contexts
         ):
             # A name declared twice keeps its first declaration.
             rows.setdefault(row[0].name, row)
-    contexts = statement_contexts(parser, paths, parsed)
-    for name, (declaration, _) in rows.items():
-        context = contexts.get(name)
-        if context is not None:
-            declaration.statement_context = context.statement
-            declaration.statement_note = context.note
     return rows
 
 

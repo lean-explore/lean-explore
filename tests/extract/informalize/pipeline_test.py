@@ -5,7 +5,8 @@ model, and checks what ends up stored in the database.
 """
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from lean_explore.extract.informalize import pipeline
@@ -110,30 +111,61 @@ class TestInformalizeDeclarations:
         assert "variable (a : Nat)\ntheorem Foo : a = a\n```" in model.prompts["Foo"]
         assert "Requested declaration: Note." in model.prompts["Foo"]
 
-    async def test_reuses_matching_informalizations_from_previous_runs(
+    async def _earlier_run(self, directory, rows, model) -> None:
+        """Informalize rows into a database that later runs find as a cache."""
+        engine = await create_database(directory / "lean_explore.db", rows)
+        await informalize_declarations(engine, generator=model)
+        await engine.dispose()
+
+    async def test_reuses_descriptions_made_from_the_same_inputs(
         self, tmp_path, previous_runs, model
     ):
-        """Previous results are reused only when name and statement match."""
-        data_directory, cache_directory = previous_runs
-        write_database(
-            data_directory / "v1" / "lean_explore.db",
+        """An earlier description is reused when nothing shown has changed."""
+        data_directory, _ = previous_runs
+        earlier = FakeTextGenerator()
+        await self._earlier_run(
+            data_directory / "v1",
             [
-                make_declaration("Base", informalization="Cached base."),
-                make_declaration(
-                    "Mid", source_text="def Mid := old", informalization="Stale."
-                ),
+                make_declaration("Base", source_text="def Base := 1"),
+                make_declaration("Mid", source_text="def Mid := old"),
+                make_declaration("Top", dependencies=["Base"]),
             ],
+            earlier,
         )
-        write_database(
-            cache_directory / "v0" / "lean_explore.db",
-            [make_declaration("Base", informalization="Older cached base.")],
+        rows = [
+            make_declaration("Base", source_text="def Base := 1"),
+            make_declaration("Mid", source_text="def Mid := new"),
+            make_declaration("Top", dependencies=["Base"]),
+        ]
+
+        stored = await _informalize(tmp_path, rows, model)
+
+        assert model.order == ["Mid"]
+        assert all(d.informalization == describe(n) for n, d in stored.items())
+
+    async def test_changed_term_definition_regenerates_its_users(
+        self, tmp_path, previous_runs, model
+    ):
+        """A statement is described again when a definition it quotes changes."""
+        data_directory, _ = previous_runs
+        await self._earlier_run(
+            data_directory / "v1",
+            [
+                make_declaration("Pred", source_text="def Pred (n : Nat) := n > 0"),
+                make_declaration("Uses", dependencies=["Pred"]),
+                make_declaration("Other"),
+            ],
+            FakeTextGenerator(),
         )
+        rows = [
+            make_declaration("Pred", source_text="def Pred (n : Nat) := n > 1"),
+            make_declaration("Uses", dependencies=["Pred"]),
+            make_declaration("Other"),
+        ]
 
-        stored = await _informalize(tmp_path, _chain(), model)
+        await _informalize(tmp_path, rows, model)
 
-        assert model.order == ["Mid", "Top"]
-        assert stored["Base"].informalization == "Cached base."
-        assert stored["Mid"].informalization == describe("Mid")
+        assert model.order == ["Pred", "Uses"]
 
     async def test_changed_scope_is_not_served_from_the_cache(
         self, tmp_path, previous_runs, model
@@ -141,14 +173,15 @@ class TestInformalizeDeclarations:
         """The same source under a different variable line is described again."""
         data_directory, _ = previous_runs
         source = "theorem Foo : a = a := rfl"
-        write_database(
-            data_directory / "lean_explore.db",
+        await self._earlier_run(
+            data_directory / "v1",
             [
-                make_declaration("Foo", source_text=source, informalization="Old."),
+                make_declaration("Foo", source_text=source),
                 make_context("Foo", "variable (a : Nat)\ntheorem Foo : a = a"),
-                make_declaration("Bar", source_text=source, informalization="Kept."),
+                make_declaration("Bar", source_text=source),
                 make_context("Bar", "variable (a : Int)\ntheorem Bar : a = a"),
             ],
+            FakeTextGenerator(),
         )
         rows = [
             make_declaration("Foo", source_text=source),
@@ -157,36 +190,102 @@ class TestInformalizeDeclarations:
             make_context("Bar", "variable (a : Int)\ntheorem Bar : a = a"),
         ]
 
-        stored = await _informalize(tmp_path, rows, model)
+        await _informalize(tmp_path, rows, model)
 
         assert model.order == ["Foo"]
-        assert stored["Foo"].informalization == describe("Foo")
-        assert stored["Bar"].informalization == "Kept."
 
-    async def test_database_without_the_context_table(
+    async def test_descriptions_without_a_fingerprint_are_not_reused(
         self, tmp_path, previous_runs, model
     ):
-        """An older database, without statement contexts, is still read."""
-        data_directory, _ = previous_runs
-        for directory in (data_directory, tmp_path / "run"):
-            path = write_database(
-                directory / "lean_explore.db",
-                [make_declaration("Base", informalization="Cached base.")]
-                if directory == data_directory
-                else [make_declaration("Base"), make_declaration("New")],
-            )
-            engine = create_engine(sqlite_url(path, async_driver=False))
-            with engine.begin() as connection:
-                connection.execute(text("DROP TABLE statement_contexts"))
-            engine.dispose()
-        engine = create_async_engine(sqlite_url(tmp_path / "run" / "lean_explore.db"))
+        """An earlier version's description has no record of what it was made from."""
+        data_directory, cache_directory = previous_runs
+        write_database(
+            data_directory / "lean_explore.db",
+            [make_declaration("Base", informalization="Legacy base.")],
+        )
+        legacy = write_database(
+            cache_directory / "lean_explore.db",
+            [make_declaration("Base", informalization="Older legacy base.")],
+        )
+        engine = create_engine(sqlite_url(legacy, async_driver=False))
+        with engine.begin() as connection:
+            connection.execute(text("DROP TABLE informalization_inputs"))
+        engine.dispose()
+
+        stored = await _informalize(tmp_path, [make_declaration("Base")], model)
+
+        assert stored["Base"].informalization == describe("Base")
+
+    async def test_run_database_made_before_the_new_tables(
+        self, tmp_path, previous_runs, model
+    ):
+        """A database without the context and fingerprint tables is informalized."""
+        path = write_database(
+            tmp_path / "run" / "lean_explore.db",
+            [
+                make_declaration("Base", informalization="Done."),
+                make_declaration("New"),
+            ],
+        )
+        engine = create_engine(sqlite_url(path, async_driver=False))
+        with engine.begin() as connection:
+            connection.execute(text("DROP TABLE statement_contexts"))
+            connection.execute(text("DROP TABLE informalization_inputs"))
+        engine.dispose()
+        engine = create_async_engine(sqlite_url(path))
 
         await informalize_declarations(engine, generator=model)
 
         stored = await load_by_name(engine)
         await engine.dispose()
-        assert stored["Base"].informalization == "Cached base."
+        assert stored["Base"].informalization == "Done."
         assert stored["New"].informalization == describe("New")
+
+    async def test_stored_docstring_is_shown_when_the_source_lacks_it(
+        self, tmp_path, previous_runs, model
+    ):
+        """A docstring kept apart from the source still reaches the model."""
+        rows = [
+            make_declaration("Apart", docstring="Inherited words."),
+            make_declaration(
+                "Inline",
+                source_text="/-- Written here. -/\ndef Inline := 0",
+                docstring="Written here.",
+            ),
+        ]
+
+        await _informalize(tmp_path, rows, model, group_size=1)
+
+        assert "/-- Inherited words. -/\ndef Apart := 0" in model.prompts["Apart"]
+        assert model.prompts["Inline"].count("Written here.") == 1
+
+    async def test_embeddings_are_not_loaded(self, tmp_path, previous_runs, model):
+        """Neither the run nor the cache scan reads the embedding column."""
+        data_directory, _ = previous_runs
+        await self._earlier_run(
+            data_directory / "v1",
+            [make_declaration("Base", embedding=[0.0] * 4)],
+            FakeTextGenerator(),
+        )
+        statements = []
+
+        def record(connection, cursor, statement, *rest):
+            statements.append(statement)
+
+        engine = await create_database(
+            tmp_path / "run" / "lean_explore.db",
+            [make_declaration("Base"), make_declaration("New")],
+        )
+        event.listen(Engine, "before_cursor_execute", record)
+        try:
+            await informalize_declarations(engine, generator=model)
+        finally:
+            event.remove(Engine, "before_cursor_execute", record)
+            await engine.dispose()
+
+        selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
+        assert selects
+        assert not any("informalization_embedding" in s for s in selects)
 
     async def test_unreadable_previous_database_is_skipped(
         self, tmp_path, previous_runs, model
@@ -202,16 +301,20 @@ class TestInformalizeDeclarations:
     async def test_all_cached_creates_no_model(self, tmp_path, previous_runs, no_model):
         """When every declaration is cached no model is created."""
         data_directory, _ = previous_runs
-        write_database(
-            data_directory / "lean_explore.db",
-            [make_declaration("Base", informalization="Cached base.")],
+        await self._earlier_run(
+            data_directory / "v1",
+            [make_declaration("Base"), make_declaration("Other")],
+            FakeTextGenerator(),
         )
 
         stored = await _informalize(
-            tmp_path, [make_declaration("Base")], commit_batch_size=1
+            tmp_path,
+            [make_declaration("Base"), make_declaration("Other")],
+            commit_batch_size=1,
         )
 
-        assert stored["Base"].informalization == "Cached base."
+        assert stored["Base"].informalization == describe("Base")
+        assert stored["Other"].informalization == describe("Other")
 
     async def test_nothing_to_do(self, tmp_path, previous_runs, no_model):
         """A fully informalized database is left alone."""

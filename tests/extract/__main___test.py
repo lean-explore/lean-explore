@@ -277,6 +277,25 @@ class TestRunPipeline:
 
         assert not (tmp_path / "lean_explore.db").exists()
 
+    async def test_earlier_positional_arguments_keep_their_meaning(
+        self, tmp_path, recorded_steps
+    ):
+        """The ninth positional argument is still the informalization model."""
+        await run_pipeline(
+            database_url_for(tmp_path),
+            tmp_path,
+            False,
+            False,
+            False,
+            True,
+            False,
+            False,
+            "some/model",
+        )
+
+        assert recorded_steps[0][1][1].model == "some/model"
+        assert recorded_steps[0][1][1].provider == "openrouter"
+
     async def test_command_line_provider_needs_no_api_key(
         self, tmp_path, recorded_steps, monkeypatch
     ):

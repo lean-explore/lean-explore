@@ -7,6 +7,8 @@ instructions and the term definitions, which is most of what a request
 costs; each is still described from its own block only.
 """
 
+import hashlib
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -50,6 +52,33 @@ class PromptDeclaration:
 
     note: str | None = None
     """How the declaration differs from the statement shown, if it does."""
+
+
+PROMPT_VERSION = "1"
+"""Bump when the instructions or the layout of a prompt change in a way that
+should regenerate existing descriptions."""
+
+
+def input_fingerprint(declaration: PromptDeclaration, terms: Sequence[Term]) -> str:
+    """Hash everything the model is shown about one declaration.
+
+    Args:
+        declaration: The declaration's statement and note.
+        terms: The definitions quoted for it.
+
+    Returns:
+        A digest that changes when the prompt version, the statement, the
+        note, or any quoted definition changes. An earlier description is
+        reused only while it stays the same.
+    """
+    shown = [
+        PROMPT_VERSION,
+        declaration.note,
+        declaration.statement,
+        [[term.name, term.definition] for term in terms],
+    ]
+    encoded = json.dumps(shown, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 @cache

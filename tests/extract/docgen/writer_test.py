@@ -67,6 +67,18 @@ class TestInsertDeclarationsBatch:
             ("Test.Declaration0", "variable (a : Nat)", "N.")
         ]
 
+    async def test_skipped_duplicate_does_not_bring_its_context(self, async_db_session):
+        """A row that is not inserted cannot attach its statement to the stored one."""
+        stored_first = _declaration(0)
+        same_name = stored_first.model_copy(
+            update={"source_text": "other", "statement_context": "other statement"}
+        )
+
+        await insert_declarations_batch(async_db_session, [stored_first, same_name])
+
+        result = await async_db_session.execute(select(StatementContext))
+        assert result.scalars().all() == []
+
     async def test_empty_dependencies_stored_as_null(self, async_db_session):
         """Test that None and empty dependency lists are stored as NULL."""
         await insert_declarations_batch(

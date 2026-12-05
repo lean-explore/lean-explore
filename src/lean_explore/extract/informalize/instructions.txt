@@ -8,5 +8,6 @@ Translate the Lean declaration below into a faithful, standalone mathematical st
 - For a definition or instance, state its defining behaviour (the formula, or what it does to its arguments), not only that such an object exists. For an instance of a structure with several operations or laws, state how each operation is defined.
 - Keep every index set, range and bound exactly as written. A variable that is fixed before the hypotheses stays fixed in all of them.
 - When a "Requested declaration" line says the declaration is generated from, or is another name for, the one shown, carry out that transformation on the whole statement, including the structures on the variable line, and describe the result. Do not mention the declaration it comes from or the attribute.
+- If no "Requested declaration" line is given and the declaration name does not match the name written in the source, an attribute (such as `to_additive`, `to_dual`, `simps` or `reassoc`) generated it from the declaration shown: describe the declaration that the name refers to.
 - If the declaration is tooling with no mathematical statement (a notation, a tactic, a simproc, an attribute), say what it is for; for a notation, state what expression it stands for.
 - Add no justification, consequence, example or side remark that the declaration itself does not state.
