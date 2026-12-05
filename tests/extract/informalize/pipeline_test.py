@@ -286,6 +286,17 @@ class TestInformalizeDeclarations:
 
         assert f"/-- Stored words. -/\n{source}" in model.prompts["message"]
 
+    async def test_doc_comment_inside_an_interpolated_string(
+        self, tmp_path, previous_runs, model
+    ):
+        """Nested quotes do not expose a doc comment either."""
+        source = 'def m : String := s!"{"/-- Stored words. -/"}"'
+        rows = [make_declaration("m", source_text=source, docstring="Stored words.")]
+
+        await _informalize(tmp_path, rows, model)
+
+        assert f"/-- Stored words. -/\n{source}" in model.prompts["m"]
+
     async def test_group_mates_do_not_change_a_fingerprint(
         self, tmp_path, previous_runs, model
     ):

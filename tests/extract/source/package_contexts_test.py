@@ -354,6 +354,15 @@ private theorem p : True := trivial
 alias q := p
 @[to_additive] theorem m_one : (1 : M) = 1 := rfl
 alias zero := m_zero
+alias fromRoot := _root_.m_zero
+@[deprecated (since := "2026-01-01")] alias old := p
+structure S where
+  x : Nat
+alias injective := S.mk.injEq
+/-- Like `alias ⟨x, y⟩ := t`. -/
+alias /- both -/ ⟨going, back⟩ := t
+theorem lt : a < b := sorry
+@[to_dual gt'] alias lt' := lt
 @[to_additive my_add] theorem m_two : (2 : M) = 2 := rfl
 alias named := my_add
 alias c1 := p
@@ -406,6 +415,18 @@ def test_real_parser_resolves_aliases(tmp_path):
     # An alias of a generated constant shows the written statement and
     # says both steps.
     assert by_name["N.zero"].statement == by_name["N.m_one"].statement
+    # `_root_.m_zero` is not the `N.m_zero` of this namespace, and a
+    # constructor is not the theorem derived from it.
+    assert by_name["N.fromRoot"].note is None
+    assert "another name for `N.p`" in by_name["N.old"].note
+    assert by_name["N.injective"].note is None
+    assert "forward implication" in by_name["N.going"].note
+    assert "reverse implication" in by_name["N.back"].note
+    # A constant generated from an alias shows what the alias stands for.
+    assert by_name["N.gt'"].statement == by_name["N.lt"].statement
+    assert by_name["N.gt'"].note.endswith(
+        "`N.lt'` is another name for `N.lt`, the declaration shown."
+    )
     assert by_name["N.named"].statement == by_name["N.m_two"].statement
     assert "another name for `N.my_add`" in by_name["N.named"].note
     assert by_name["N.zero"].note.startswith(

@@ -34,7 +34,7 @@ _STRING_LITERAL = re.compile(
 )
 """A string literal, ordinary or raw (``r"…"``, ``r#"…"#``)."""
 
-_COMMENT = re.compile(r"/-(?s:.*?)-/|--[^\n]*")
+COMMENT = re.compile(r"/-(?s:.*?)-/|--[^\n]*")
 
 
 def mask_strings(text: str) -> str:
@@ -167,6 +167,16 @@ def normalize(text: str) -> str:
         position = literal.end()
     pieces.append(re.sub(r"\s+", " ", text[position:]))
     return "".join(pieces).strip()
+
+
+def _type_key(text: str) -> str:
+    """Reduce a type to what two spellings of it share.
+
+    ``omit [DecidablePred fun x ↦ p x]`` selects an instance declared as
+    ``[DecidablePred (fun x ↦ p x)]``: grouping parentheses and spacing are
+    not part of the type.
+    """
+    return re.sub(r"[()\s]+", " ", normalize(text)).strip()
 
 
 @dataclass
@@ -318,7 +328,7 @@ class ScopeTracker:
                         binder.key
                         for binder in self._binders()
                         if binder.is_instance
-                        and normalize(binder.type) == normalize(selector_type)
+                        and _type_key(binder.type) == _type_key(selector_type)
                     )
             frame.changes.append((kind, names, keys))
 
@@ -379,7 +389,7 @@ def _depth(text: str) -> int:
 
     Comments are not part of the name: ``namespace /- note -/ A.B`` opens two.
     """
-    words = _COMMENT.sub(" ", text).split()
+    words = COMMENT.sub(" ", text).split()
     return len(words[1].split(".")) if len(words) > 1 else 1
 
 

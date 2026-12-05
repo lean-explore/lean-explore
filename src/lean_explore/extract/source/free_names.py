@@ -137,9 +137,6 @@ class _Scan:
     """Whether a binder list that a predicate ended, as in ``∑ i ∈ s, …``,
     still has its comma to come."""
 
-    angle_depth: int = 0
-    """Depth inside ``⟨…⟩``, whose commas separate nothing but components."""
-
     def bind(self) -> None:
         """Bind the names read so far."""
         self.scope.update(self.introduced)
@@ -151,7 +148,6 @@ def _punctuation(
 ) -> None:
     """Handle a character that is neither a name, a bracket nor a space."""
     character = masked[position]
-    scan.angle_depth += (character == "⟨") - (character == "⟩")
     ends_binders = character in ",↦" or masked.startswith("=>", position)
     if scan.binding:
         # A comma or an arrow ends the list; so does a predicate such as `∈`,
@@ -161,10 +157,25 @@ def _punctuation(
         scan.awaiting_comma = not ends_binders
     elif character == "," and scan.awaiting_comma:
         scan.awaiting_comma = False
-    elif character == "," and scan.angle_depth <= 0:
+    elif character == ",":
         # A comma that belongs to no binder separates terms, as in
         # `(fun n => n, n)`: what the first one bound is no longer bound.
         scan.scope = set(outer)
+
+
+def _angle(scan: _Scan, inner: str) -> set[str]:
+    """Read what stands between ``⟨`` and ``⟩``.
+
+    Returns:
+        The free names of an anonymous constructor, each field of which is a
+        term of its own: in ``⟨fun n => n, n⟩`` the last ``n`` is free. After
+        binder notation it is a pattern, as in ``fun ⟨a, b⟩ => …``, which
+        binds its names and mentions none.
+    """
+    if scan.binding:
+        scan.introduced += _IDENTIFIER.findall(mask_strings(inner))
+        return set()
+    return free_names(inner, frozenset(scan.scope))
 
 
 def free_names(text: str, bound: frozenset[str] = frozenset()) -> set[str]:
@@ -209,10 +220,9 @@ def free_names(text: str, bound: frozenset[str] = frozenset()) -> set[str]:
             elif name.split(".")[0] not in scan.scope:
                 free.update((name, name.split(".")[0]))
             position = identifier.end()
-        elif scan.binding and character == "⟨":
-            # `fun ⟨a, b⟩ => …` binds the names of the pattern.
+        elif character == "⟨":
             end = _pattern_end(masked, position)
-            scan.introduced += _IDENTIFIER.findall(masked[position:end])
+            free |= _angle(scan, text[position + 1 : end])
             position = end + 1
         elif scan.binding and character == ":":
             # `∀ n : Fin n, …`: the type is read before `n` is bound.

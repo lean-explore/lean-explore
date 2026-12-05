@@ -13,7 +13,9 @@ below implements it, so the pipeline does not depend on which one is used:
 
 The two command-line providers start one process per request, with the
 tool's own instructions replaced and its tools switched off, so that the
-model only answers the prompt.
+model only answers the prompt. They are supported on macOS and Linux, where
+a cancelled request stops the tool and every program it started; on Windows
+only the tool itself is stopped.
 """
 
 import asyncio
@@ -83,7 +85,7 @@ _PERMANENT_FAILURE = re.compile(
     r"|invalid_request_error|unsupported value|permission denied|forbidden"
     r"|model\b.{0,80}\b(?:not found|not supported|does not exist|unknown)"
     r"|(?:unknown|invalid|unsupported) model|issue with the selected model"
-    r"|may not exist or you may not have access",
+    r"|may not exist or you may not have access|credit balance",
     re.IGNORECASE,
 )
 """What a command-line tool says when it rejects the credential, the model or
@@ -113,9 +115,14 @@ def check_permanent_failure(provider: str, message: str) -> None:
         ProviderConfigurationError: If the message names a rejected
             credential, model or request.
     """
-    if _TRANSIENT_FAILURE.search(message):
-        return
-    if _PERMANENT_FAILURE.search(message):
+    # The last line that says anything decides: a tool reports its retries
+    # before the error it gives up on.
+    telling = [
+        line
+        for line in message.splitlines()
+        if _TRANSIENT_FAILURE.search(line) or _PERMANENT_FAILURE.search(line)
+    ]
+    if telling and not _TRANSIENT_FAILURE.search(telling[-1]):
         raise ProviderConfigurationError(
             f"{provider} rejected the request: {message.strip()[-300:]}"
         )

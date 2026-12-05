@@ -77,6 +77,7 @@ class TestFreeNames:
         """Commas inside `⟨…⟩` separate nothing; a pattern binds its names."""
         assert free_names("∃ x, ⟨x, h x⟩ = y") == {"h", "y"}
         assert free_names("fun ⟨a, b⟩ => a + b + c") == {"c"}
+        assert free_names("⟨fun n => n, n⟩") == {"n"}
         assert free_names("fun ⟨a, b") == set()
         assert free_names("∀ p : (α × ⟨β, γ⟩), p = q") == {"α", "β", "γ", "q"}
 

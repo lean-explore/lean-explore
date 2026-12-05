@@ -70,6 +70,14 @@ class TestPermanentFailures:
         with pytest.raises(ProviderConfigurationError, match="401 Unauthorized"):
             await run_command([sys.executable, "-c", script], "")
 
+    def test_last_telling_line_decides(self):
+        """Retries reported before the final error do not excuse it."""
+        with pytest.raises(ProviderConfigurationError, match="401"):
+            check_permanent_failure("codex", "Reconnecting... 5/5\n401 Unauthorized")
+        check_permanent_failure("codex", "401 Unauthorized\nReconnecting... 1/5")
+        with pytest.raises(ProviderConfigurationError):
+            check_permanent_failure("claude", "Credit balance too low")
+
     def test_claude_model_diagnostic(self):
         """Claude's message about a model it cannot use is permanent."""
         message = (

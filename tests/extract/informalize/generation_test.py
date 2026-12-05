@@ -11,7 +11,6 @@ from lean_explore.extract.informalize import generation
 from lean_explore.extract.informalize.generation import (
     InformalizationResult,
     InformalizationRun,
-    ProviderUnavailableError,
     RunProgress,
     Target,
     process_groups,
@@ -191,130 +190,6 @@ class TestInformalize:
         assert generator.requests == [("Foo",)]
 
 
-class TestStartupCutoff:
-    """Tests for giving up on a provider that never answers."""
-
-    async def test_provider_that_never_answers_stops_early(self):
-        """After the first few unanswered groups the run gives up."""
-        generator = FailingGenerator(RuntimeError("down"))
-        run = _run(generator)
-
-        with pytest.raises(ProviderUnavailableError, match="first 4 requests"):
-            for index in range(10):
-                await run.informalize([_target(f"D{index}", index)])
-
-        assert generator.calls == generation.MAX_INITIAL_FAILURES + 1
-
-    async def test_failures_after_a_success_do_not_stop_the_run(self):
-        """Once the provider has answered, later failures are only logged."""
-        generator = FakeTextGenerator(empty_for={f"D{i}" for i in range(10)})
-        run = _run(generator)
-
-        await run.informalize([_target("Good")])
-        for index in range(10):
-            results = await run.informalize([_target(f"D{index}", index)])
-            assert results[0].informalization is None
-
-        assert (run.answered, run.unanswered) == (1, 10)
-
-    async def test_a_group_and_its_retries_count_once(self):
-        """A grouped failure with failed retries is one unanswered group."""
-        run = _run(FakeTextGenerator(empty_for={"A", "B", "C"}))
-
-        await run.informalize([_target("A", 1), _target("B", 2), _target("C", 3)])
-
-        assert (run.answered, run.unanswered) == (0, 1)
-
-    async def test_slow_success_among_fast_failures_keeps_the_run_going(self):
-        """Groups in flight are left to finish before the provider is given up on."""
-
-        class Mixed:
-            def __init__(self):
-                self.started = []
-
-            async def generate(self, prompt):
-                name = FakeTextGenerator.NAME_PATTERN.search(prompt).group(1)
-                self.started.append(name)
-                if name == "Slow":
-                    await asyncio.sleep(0.05)
-                    return "Text."
-                return None
-
-        generator = Mixed()
-        run = _run(generator, concurrent=8)
-        names = ["Slow"] + [f"F{i}" for i in range(6)]
-
-        results = await asyncio.gather(
-            *(run.informalize([_target(n, i)]) for i, n in enumerate(names))
-        )
-        later = await run.informalize([_target("After", 99)])
-
-        assert results[0][0].informalization == "Text."
-        assert later[0].informalization is None
-        assert (run.answered, run.unanswered) == (1, 7)
-
-    async def test_no_group_starts_while_the_provider_is_in_doubt(self):
-        """After the threshold, a waiting group starts only once one is answered."""
-        release = asyncio.Event()
-
-        class Gated:
-            def __init__(self):
-                self.started = []
-
-            async def generate(self, prompt):
-                name = FakeTextGenerator.NAME_PATTERN.search(prompt).group(1)
-                self.started.append(name)
-                if name == "Slow":
-                    await release.wait()
-                    return "Text."
-                return None
-
-        generator = Gated()
-        run = _run(generator, concurrent=8)
-        first = [
-            asyncio.create_task(run.informalize([_target(n, i)]))
-            for i, n in enumerate(["Slow", "F0", "F1", "F2", "F3"])
-        ]
-        await asyncio.sleep(0.01)
-        waiting = asyncio.create_task(run.informalize([_target("Next", 50)]))
-        await asyncio.sleep(0.01)
-        assert "Next" not in generator.started
-
-        release.set()
-        await asyncio.gather(*first, waiting)
-
-        assert "Next" in generator.started
-
-
-class TestFallbackOwnership:
-    """Tests for single-name retries not outliving a failed run."""
-
-    async def test_failed_retry_cancels_its_siblings(self):
-        """When one retry fails for good, the others are stopped before raising."""
-        finished = []
-
-        class Generator:
-            async def generate(self, prompt):
-                names = FakeTextGenerator.NAME_PATTERN.findall(prompt)
-                if len(names) > 1:
-                    return "{}"
-                if names[0] == "A":
-                    raise ProviderConfigurationError("bad key")
-                await asyncio.sleep(0.05)
-                finished.append(names[0])
-                return "Text."
-
-        run = _run(Generator(), concurrent=1)
-        group = [_target("A", 1), _target("B", 2), _target("C", 3)]
-
-        with pytest.raises(ProviderConfigurationError):
-            await run.informalize(group)
-        await asyncio.sleep(0.1)
-
-        assert finished == []
-        assert run._in_flight == 0
-
-
 class TestProcessGroups:
     """Tests for running the workers and storing results."""
 
@@ -414,6 +289,65 @@ class TestProcessGroups:
         await engine.dispose()
         assert stored["Good"].informalization == "Text."
         assert stored["Bad"].informalization is None
+
+    async def test_partial_group_answer_is_kept_when_a_retry_ends_the_run(
+        self, tmp_path
+    ):
+        """What a grouped answer did cover is written before the run ends."""
+
+        class Generator:
+            async def generate(self, prompt):
+                if "### Declaration name" in prompt:
+                    return '{"A": "Text."}'
+                raise ProviderConfigurationError("bad key")
+
+        engine = await create_database(
+            tmp_path / "lean_explore.db", [make_declaration("A"), make_declaration("B")]
+        )
+        stored = await load_by_name(engine)
+        group = [_target(name, stored[name].id) for name in ("A", "B")]
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            with pytest.raises(ProviderConfigurationError):
+                await process_groups(_run(Generator(), session), [group])
+
+        stored = await load_by_name(engine)
+        await engine.dispose()
+        assert stored["A"].informalization == "Text."
+
+    @pytest.mark.parametrize("write_fails", [False, True])
+    async def test_write_under_way_finishes_when_the_run_is_cancelled(
+        self, tmp_path, monkeypatch, write_fails
+    ):
+        """A provider failure elsewhere does not cut a write short."""
+        writing = asyncio.Event()
+        written = []
+
+        async def store(session, results):
+            writing.set()
+            await asyncio.sleep(0.05)
+            if write_fails:
+                raise RuntimeError("disk full")
+            written.extend(result.declaration_name for result in results)
+
+        monkeypatch.setattr(generation, "store_informalizations", store)
+
+        class Generator:
+            async def generate(self, prompt):
+                if "Declaration name: Bad" in prompt:
+                    await writing.wait()
+                    raise ProviderConfigurationError("bad key")
+                return "Text."
+
+        with pytest.raises(ProviderConfigurationError):
+            await self._process(
+                tmp_path,
+                Generator(),
+                ["Good", "Bad"],
+                concurrent=2,
+                commit_batch_size=1,
+            )
+
+        assert written == ([] if write_fails else ["Good"])
 
     async def test_failure_to_keep_does_not_hide_the_provider_failure(
         self, tmp_path, monkeypatch, caplog

@@ -48,7 +48,6 @@ from lean_explore.extract.informalize.prompt import (
 )
 from lean_explore.extract.informalize.statement import statement_text
 from lean_explore.extract.informalize.terms import TermIndex, parse_dependencies
-from lean_explore.extract.source.scope import mask_strings
 from lean_explore.models import (
     Declaration,
     InformalizationInput,
@@ -115,13 +114,13 @@ def _statement(source_text: str, docstring: str | None) -> str:
     """
     statement = statement_text(source_text)
     documentation = " ".join((docstring or "").split())
-    masked = mask_strings(statement)
-    # Only a doc comment counts: the words can also occur in the code itself,
-    # and `/-- … -/` inside a string literal is not a comment.
+    # Only a doc comment counts: the words can also occur in the code itself.
+    # A doc comment stands before the declaration, so `/-- … -/` after a
+    # quote is inside a string literal and not a comment.
     comments = [
         " ".join(comment[1].split())
         for comment in _DOC_COMMENT.finditer(statement)
-        if masked.startswith("/--", comment.start())
+        if '"' not in statement[: comment.start()]
     ]
     if documentation and not any(documentation in comment for comment in comments):
         return f"/-- {(docstring or '').strip()} -/\n{statement}"

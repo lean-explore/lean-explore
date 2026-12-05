@@ -252,13 +252,29 @@ class InformalizationRun:
                     len(missing),
                     len(group),
                 )
-                described.update(await self._retry_alone(missing))
+                try:
+                    described.update(await self._retry_alone(missing))
+                except ProviderConfigurationError:
+                    # The run is ending; what the group did get is kept.
+                    self._pending.extend(
+                        result
+                        for result in self._results(group, described)
+                        if result.informalization
+                    )
+                    raise
         finally:
             self._in_flight -= 1
         self._count(bool(described))
         for target in group:
             if target.name not in described:
                 logger.warning("No description for declaration %s", target.name)
+        return self._results(group, described)
+
+    @staticmethod
+    def _results(
+        group: Sequence[Target], described: dict[str, str]
+    ) -> list[InformalizationResult]:
+        """Pair each declaration of a group with its description, if any."""
         return [
             InformalizationResult(
                 target.id, target.name, described.get(target.name), target.fingerprint
@@ -279,20 +295,34 @@ class InformalizationRun:
             if len(self._pending) >= self.commit_batch_size:
                 await self.flush(progress)
 
+    async def _fail_write(self) -> None:
+        """Undo a failed write and stop every later one."""
+        self._write_failed = True
+        await self.session.rollback()
+
     async def flush(self, progress: RunProgress) -> None:
         """Commit the queued results.
 
         A failed write is rolled back and raised; the batch is not written
-        again.
+        again. A write that is under way when the run is cancelled, as when
+        another worker's provider fails, is left to finish.
         """
         if not self._pending:
             return
         batch, self._pending = self._pending, []
+        write = asyncio.ensure_future(store_informalizations(self.session, batch))
         try:
-            await store_informalizations(self.session, batch)
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # Cancelled from outside: the write itself goes on to its end.
+            await asyncio.wait([write])
+            if write.exception() is None:
+                self.processed += len(batch)
+            else:
+                await self._fail_write()
+            raise
         except BaseException:
-            self._write_failed = True
-            await self.session.rollback()
+            await self._fail_write()
             raise
         logger.info("Committed batch of %d updates", len(batch))
         self.processed += len(batch)

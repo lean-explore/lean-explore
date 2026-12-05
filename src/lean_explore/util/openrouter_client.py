@@ -27,6 +27,13 @@ _MODEL_REJECTED = re.compile(
     re.IGNORECASE,
 )
 
+_ACCOUNT_REFUSED = re.compile(
+    r"region|country|allowlist|allow list|not allowed|data policy|privacy"
+    r"|provider.{0,40}(?:restrict|ignored|disabled)|key.{0,40}(?:disabled|limit)",
+    re.IGNORECASE,
+)
+"""What a 403 says when it refuses the account, not the prompt."""
+
 
 def is_rejection(error: BaseException) -> bool:
     """Whether the API refused a request in a way that will repeat.
@@ -38,10 +45,22 @@ def is_rejection(error: BaseException) -> bool:
         True for a response that sending the same request again would get
         again. Such an error is raised at once instead of being retried.
     """
-    return (
-        isinstance(error, openai.APIStatusError)
-        and error.status_code in _REJECTED_STATUSES
-    )
+    if not isinstance(error, openai.APIStatusError):
+        return False
+    if error.status_code not in _REJECTED_STATUSES:
+        return False
+    # A 402 for the budget of requests in flight clears as they settle.
+    return not (error.status_code == 402 and _is_passing_limit(error))
+
+
+def _is_passing_limit(error: openai.APIStatusError) -> bool:
+    """Whether a spending-limit response says to try again."""
+    return "retry-after" in error.response.headers or "in_flight" in _details(error)
+
+
+def _details(error: openai.APIStatusError) -> str:
+    """The error's message and body as one text to search."""
+    return f"{error} {error.body}"
 
 
 def rejects_every_request(error: BaseException) -> bool:
@@ -51,17 +70,19 @@ def rejects_every_request(error: BaseException) -> bool:
         error: What a request raised.
 
     Returns:
-        True for a bad credential (401), exhausted credits (402), and a model
-        or setting that does not exist (404, or 400 saying so). A blocked
-        prompt (403) or another malformed request (400) concerns that request
-        only.
+        True for a bad credential (401), exhausted credits (402), a model or
+        setting that does not exist (404, or 400 saying so), and an account
+        that may not use the model at all (403 naming a region, a provider
+        restriction or a data policy). A blocked prompt (other 403) or
+        another malformed request (400) concerns that request only.
     """
     if not is_rejection(error):
         return False
     assert isinstance(error, openai.APIStatusError)
     if error.status_code in (401, 402, 404):
         return True
-    return error.status_code == 400 and bool(_MODEL_REJECTED.search(str(error)))
+    pattern = _ACCOUNT_REFUSED if error.status_code == 403 else _MODEL_REJECTED
+    return bool(pattern.search(_details(error)))
 
 
 class OpenRouterClient:

@@ -166,3 +166,24 @@ class TestRejections:
         assert not rejects_every_request(self._error(403))
         assert not rejects_every_request(self._error(500))
         assert not is_rejection(TimeoutError())
+
+    def test_spending_limit_for_requests_in_flight_is_retried(self):
+        """A 402 that says to come back is not a rejection."""
+        request = httpx.Request("POST", "https://x")
+        waiting = httpx.Response(402, request=request, headers={"Retry-After": "2"})
+        body = {"metadata": {"limit_source": "openrouter_in_flight_budget"}}
+        plain = httpx.Response(402, request=request)
+
+        assert not is_rejection(
+            openai.APIStatusError("no", response=waiting, body=None)
+        )
+        assert not is_rejection(openai.APIStatusError("no", response=plain, body=body))
+
+    def test_refused_account_ends_the_run(self):
+        """A 403 about the account concerns every request."""
+        assert rejects_every_request(
+            self._error(403, "Model is not available in your region")
+        )
+        assert rejects_every_request(
+            self._error(403, "No allowed providers: data policy")
+        )

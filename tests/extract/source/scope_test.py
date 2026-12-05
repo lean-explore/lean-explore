@@ -159,6 +159,14 @@ class TestScopeTracker:
         tracker.apply("variable", "variable [j : C]")
         assert tracker.snapshot("").omitted_positions == {0}
 
+    def test_omit_by_type_ignores_grouping(self):
+        """`omit [P fun x ↦ q x]` selects `[P (fun x ↦ q x)]`."""
+        tracker = ScopeTracker()
+        tracker.apply("variable", "variable [DecidablePred (fun x ↦ x ∈ I)]")
+        tracker.apply("omit", "omit [DecidablePred fun x ↦ x ∈ I]")
+
+        assert tracker.snapshot("").omitted_positions == {0}
+
     def test_omit_by_type_undoes_include_by_name(self):
         """`include i` then `omit [C]` leaves `i` neither included nor kept."""
         tracker = ScopeTracker()
