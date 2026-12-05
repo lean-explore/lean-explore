@@ -1,5 +1,6 @@
 """End-to-end tests for SearchEngine on a small real dataset."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -8,6 +9,8 @@ import pytest
 
 from lean_explore.config import Config
 from lean_explore.search.engine import SearchEngine
+from lean_explore.search.ranking import FusionSettings
+from lean_explore.search.trace import capture_search_trace, current_search_trace
 from tests.search.conftest import (
     FakeEmbeddingClient,
     FakeRerankerClient,
@@ -116,6 +119,20 @@ class TestSearchOptions:
         assert results
         assert all(result.module.startswith(prefixes) for result in results)
 
+    @pytest.mark.parametrize("rerank_top", [25, None])
+    async def test_package_filter_with_no_matches(
+        self, engine: SearchEngine, rerank_top
+    ):
+        """A filter that excludes every candidate gives no results, not an error."""
+        results = await engine.search(
+            "prime number",
+            bm25_k=20,
+            rerank_top=rerank_top,
+            packages=["NoSuchPackage"],
+        )
+
+        assert results == []
+
     async def test_no_candidates(self, engine: SearchEngine):
         """If neither index returns candidates, the result is empty."""
         with (
@@ -199,6 +216,58 @@ class TestConstruction:
             model_name="rerank-model", max_length=256
         )
 
+    def test_first_stage_settings_from_arguments(self, search_data: SearchData):
+        """Explicit fusion and nprobe settings reach the engine and indexes."""
+        fusion = FusionSettings(rrf_constant=60, semantic_weight=2.0)
+        search_engine = SearchEngine(
+            db_url=search_data.db_url,
+            data_directory=search_data.directory,
+            fusion=fusion,
+            faiss_nprobe=0,
+        )
+
+        assert search_engine.fusion is fusion
+        assert search_engine.indexes.faiss_nprobe == 0
+
+    def test_first_stage_settings_from_environment(
+        self, search_data: SearchData, monkeypatch
+    ):
+        """Without arguments the environment variables apply."""
+        monkeypatch.setenv("LEAN_EXPLORE_SEMANTIC_SHARE", "0.9")
+        monkeypatch.setenv("LEAN_EXPLORE_FAISS_NPROBE", "128")
+        search_engine = SearchEngine(
+            db_url=search_data.db_url, data_directory=search_data.directory
+        )
+
+        assert search_engine.fusion.semantic_share == 0.9
+        assert search_engine.indexes.faiss_nprobe == 128
+
+    @pytest.mark.parametrize(
+        "fusion",
+        [
+            FusionSettings(rrf_constant=60, semantic_weight=2.0),
+            FusionSettings(0, 1, 0.9),
+        ],
+    )
+    async def test_search_with_other_fusion(
+        self, search_data: SearchData, fusion: FusionSettings
+    ):
+        """Both pool options return results for a natural-language query."""
+        search_engine = SearchEngine(
+            db_url=search_data.db_url,
+            embedding_client=FakeEmbeddingClient(),
+            reranker_client=FakeRerankerClient(),
+            data_directory=search_data.directory,
+            fusion=fusion,
+            faiss_nprobe=0,
+        )
+        try:
+            results = await search_engine.search("prime number", bm25_k=20)
+        finally:
+            await search_engine.engine.dispose()
+
+        assert results
+
     def test_faiss_accessors_delegate_to_indexes(self, engine: SearchEngine):
         """Legacy FAISS accessors expose the loaded index and id map."""
         assert engine.faiss_informal_index is engine.indexes.faiss_index
@@ -213,3 +282,60 @@ class TestConstruction:
 
         assert search_engine.embedding_client is client
         assert search_engine.reranker_client is client
+
+
+@pytest.mark.parametrize("rerank_top", [0, 5])
+async def test_trace_measures_candidates_and_scores_without_changing_results(
+    engine, rerank_top
+):
+    """Tracing preserves ranking and separates the retrieved pool from output size."""
+    options = dict(limit=2, bm25_k=20, rerank_top=rerank_top)
+    baseline = await engine.search("Nat.add", **options)
+    with capture_search_trace() as trace:
+        traced = await engine.search("Nat.add", **options)
+    assert traced == baseline
+    assert trace.completed
+    assert trace.candidate_count > len(traced)
+    assert set(trace.scores) == {result.id for result in traced}
+    scores = [trace.scores[result.id] for result in traced]
+    assert scores == sorted(scores, reverse=True)
+    assert trace.retrieval_ms >= 0
+    assert trace.reranking_ms >= 0
+    assert trace.cache_hit is False
+    assert trace.score_kind == (
+        "reranker_combined" if rerank_top else "fusion_dependency_boost"
+    )
+    if not rerank_top:
+        assert trace.reranking_ms == 0
+    assert current_search_trace() is None
+
+
+async def test_concurrent_trace_scopes_do_not_share_results(engine):
+    """Each task retains only its own result scores, even when searches interleave."""
+
+    async def search(query):
+        with capture_search_trace() as trace:
+            results = await engine.search(query, bm25_k=20, limit=1)
+        return results, trace
+
+    first, second = await asyncio.gather(search("Nat.add"), search("List.map"))
+    assert first[1] is not second[1]
+    assert set(first[1].scores) == {first[0][0].id}
+    assert set(second[1].scores) == {second[0][0].id}
+    assert first[0][0].id != second[0][0].id
+
+
+async def test_trace_empty_results_and_failure_cleanup(engine):
+    """Empty successful searches differ from failures and context always resets."""
+    with capture_search_trace() as empty:
+        assert await engine.search(" ") == []
+    assert empty.completed and empty.candidate_count == 0
+    with capture_search_trace() as outer:
+        with pytest.raises(RuntimeError), capture_search_trace() as failed:
+            with patch.object(
+                engine, "_semantic_candidates", side_effect=RuntimeError("model failed")
+            ):
+                await engine.search("Nat.add", bm25_k=20)
+        assert not failed.completed
+        assert current_search_trace() is outer
+    assert current_search_trace() is None
