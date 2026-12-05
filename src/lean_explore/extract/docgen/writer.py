@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from lean_explore.extract.docgen.common import new_progress
 from lean_explore.extract.types import Declaration
 from lean_explore.models import Declaration as DBDeclaration
-from lean_explore.models import StatementContext
+from lean_explore.models import StatementContext, create_table_if_missing
 
 
 def _insert_statement(declaration: Declaration) -> Insert:
@@ -70,6 +70,10 @@ async def insert_declarations_batch(
         )
 
         async with session.begin():
+            if any(declaration.statement_context for declaration in declarations):
+                # A database made by an earlier version has no such table.
+                connection = await session.connection()
+                await connection.run_sync(create_table_if_missing, StatementContext)
             for i in range(0, len(declarations), batch_size):
                 for declaration in declarations[i : i + batch_size]:
                     result = await session.execute(_insert_statement(declaration))

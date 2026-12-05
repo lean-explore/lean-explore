@@ -17,7 +17,7 @@ from lean_explore.extract.informalize.generation import (
     process_groups,
     store_informalizations,
 )
-from lean_explore.extract.informalize.terms import TermIndex
+from lean_explore.extract.informalize.terms import Term
 from lean_explore.models import InformalizationInput
 from lean_explore.util.text_generation import ProviderConfigurationError
 from tests.extract.builders import (
@@ -40,11 +40,13 @@ def _target(name: str, identifier: int = 1, **fields) -> Target:
     )
 
 
+BASE = Term("Base", "def Base := 0")
+
+
 def _run(generator, session=None, *, commit_batch_size=1000, concurrent=4):
     return InformalizationRun(
         session=session,
         generator=generator,
-        terms=TermIndex({"Base": "def Base := 0"}, {"Base": 1}),
         max_concurrent=concurrent,
         commit_batch_size=commit_batch_size,
     )
@@ -84,16 +86,14 @@ class TestDescribe:
     async def test_group_is_one_request_with_shared_terms(self):
         """Several declarations share one prompt and one term block."""
         generator = FakeTextGenerator()
-        group = [
-            _target("Foo", 1, dependencies=("Base",)),
-            _target("Bar", 2, dependencies=("Base",)),
-        ]
+        group = [_target("Foo", 1, terms=(BASE,)), _target("Bar", 2, terms=(BASE,))]
 
         described = await _run(generator).describe(group)
 
         assert described == {"Foo": describe("Foo"), "Bar": describe("Bar")}
         assert generator.requests == [("Foo", "Bar")]
         assert generator.prompts["Foo"].count("-- Base") == 1
+        assert generator.prompts["Foo"].count("Terms it uses: Base") == 2
 
     async def test_note_is_shown_to_the_model(self):
         """A generated declaration's note reaches the prompt."""
@@ -125,28 +125,6 @@ class TestDescribe:
             await _run(generator).informalize(group)
 
         assert generator.calls == 1
-
-    async def test_provider_that_never_answers_stops_early(self):
-        """After the first few unanswered requests the run gives up."""
-        generator = FailingGenerator(RuntimeError("down"))
-        run = _run(generator)
-
-        with pytest.raises(ProviderUnavailableError, match="first 4 requests"):
-            for index in range(10):
-                await run.describe([_target(f"D{index}", index)])
-
-        assert generator.calls == generation.MAX_INITIAL_FAILURES + 1
-
-    async def test_failures_after_a_success_do_not_stop_the_run(self):
-        """Once the provider has answered, later failures are only logged."""
-        generator = FakeTextGenerator(empty_for={f"D{i}" for i in range(10)})
-        run = _run(generator)
-
-        await run.describe([_target("Good")])
-        for index in range(10):
-            assert await run.describe([_target(f"D{index}", index)]) == {}
-
-        assert (run.answered, run.unanswered) == (1, 10)
 
     async def test_requests_are_limited_and_prompts_built_inside_the_limit(self):
         """No more requests run, or prompts exist, than the limit allows."""
@@ -211,6 +189,130 @@ class TestInformalize:
 
         assert results[0].informalization is None
         assert generator.requests == [("Foo",)]
+
+
+class TestStartupCutoff:
+    """Tests for giving up on a provider that never answers."""
+
+    async def test_provider_that_never_answers_stops_early(self):
+        """After the first few unanswered groups the run gives up."""
+        generator = FailingGenerator(RuntimeError("down"))
+        run = _run(generator)
+
+        with pytest.raises(ProviderUnavailableError, match="first 4 requests"):
+            for index in range(10):
+                await run.informalize([_target(f"D{index}", index)])
+
+        assert generator.calls == generation.MAX_INITIAL_FAILURES + 1
+
+    async def test_failures_after_a_success_do_not_stop_the_run(self):
+        """Once the provider has answered, later failures are only logged."""
+        generator = FakeTextGenerator(empty_for={f"D{i}" for i in range(10)})
+        run = _run(generator)
+
+        await run.informalize([_target("Good")])
+        for index in range(10):
+            results = await run.informalize([_target(f"D{index}", index)])
+            assert results[0].informalization is None
+
+        assert (run.answered, run.unanswered) == (1, 10)
+
+    async def test_a_group_and_its_retries_count_once(self):
+        """A grouped failure with failed retries is one unanswered group."""
+        run = _run(FakeTextGenerator(empty_for={"A", "B", "C"}))
+
+        await run.informalize([_target("A", 1), _target("B", 2), _target("C", 3)])
+
+        assert (run.answered, run.unanswered) == (0, 1)
+
+    async def test_slow_success_among_fast_failures_keeps_the_run_going(self):
+        """Groups in flight are left to finish before the provider is given up on."""
+
+        class Mixed:
+            def __init__(self):
+                self.started = []
+
+            async def generate(self, prompt):
+                name = FakeTextGenerator.NAME_PATTERN.search(prompt).group(1)
+                self.started.append(name)
+                if name == "Slow":
+                    await asyncio.sleep(0.05)
+                    return "Text."
+                return None
+
+        generator = Mixed()
+        run = _run(generator, concurrent=8)
+        names = ["Slow"] + [f"F{i}" for i in range(6)]
+
+        results = await asyncio.gather(
+            *(run.informalize([_target(n, i)]) for i, n in enumerate(names))
+        )
+        later = await run.informalize([_target("After", 99)])
+
+        assert results[0][0].informalization == "Text."
+        assert later[0].informalization is None
+        assert (run.answered, run.unanswered) == (1, 7)
+
+    async def test_no_group_starts_while_the_provider_is_in_doubt(self):
+        """After the threshold, a waiting group starts only once one is answered."""
+        release = asyncio.Event()
+
+        class Gated:
+            def __init__(self):
+                self.started = []
+
+            async def generate(self, prompt):
+                name = FakeTextGenerator.NAME_PATTERN.search(prompt).group(1)
+                self.started.append(name)
+                if name == "Slow":
+                    await release.wait()
+                    return "Text."
+                return None
+
+        generator = Gated()
+        run = _run(generator, concurrent=8)
+        first = [
+            asyncio.create_task(run.informalize([_target(n, i)]))
+            for i, n in enumerate(["Slow", "F0", "F1", "F2", "F3"])
+        ]
+        await asyncio.sleep(0.01)
+        waiting = asyncio.create_task(run.informalize([_target("Next", 50)]))
+        await asyncio.sleep(0.01)
+        assert "Next" not in generator.started
+
+        release.set()
+        await asyncio.gather(*first, waiting)
+
+        assert "Next" in generator.started
+
+
+class TestFallbackOwnership:
+    """Tests for single-name retries not outliving a failed run."""
+
+    async def test_failed_retry_cancels_its_siblings(self):
+        """When one retry fails for good, the others are stopped before raising."""
+        finished = []
+
+        class Generator:
+            async def generate(self, prompt):
+                names = FakeTextGenerator.NAME_PATTERN.findall(prompt)
+                if len(names) > 1:
+                    return "{}"
+                if names[0] == "A":
+                    raise ProviderConfigurationError("bad key")
+                await asyncio.sleep(0.05)
+                finished.append(names[0])
+                return "Text."
+
+        run = _run(Generator(), concurrent=1)
+        group = [_target("A", 1), _target("B", 2), _target("C", 3)]
+
+        with pytest.raises(ProviderConfigurationError):
+            await run.informalize(group)
+        await asyncio.sleep(0.1)
+
+        assert finished == []
+        assert run._in_flight == 0
 
 
 class TestProcessGroups:
@@ -291,11 +393,13 @@ class TestProcessGroups:
     async def test_database_failure_stops_the_other_workers(
         self, tmp_path, monkeypatch
     ):
-        """Once a commit fails, no further request is sent."""
+        """Once a commit fails, nothing more is sent or written."""
         generator = FakeTextGenerator(delay=0.01)
+        attempts = []
 
         async def fail(session, results):
-            raise RuntimeError("disk full")
+            attempts.append(len(results))
+            raise RuntimeError("disk full" if len(attempts) == 1 else "second write")
 
         monkeypatch.setattr(generation, "store_informalizations", fail)
 
@@ -309,6 +413,7 @@ class TestProcessGroups:
             )
 
         assert len(generator.requests) <= 4
+        assert attempts == [1]
 
 
 async def test_store_replaces_an_earlier_fingerprint(tmp_path):

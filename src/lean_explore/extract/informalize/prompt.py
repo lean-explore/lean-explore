@@ -35,6 +35,8 @@ GROUP_FORMAT = (
     "result in bold followed by a period, then the full statement, for "
     "example: **Associativity of addition.** For all natural numbers $a$, "
     "$b$, $c$, ...\n"
+    '- The definitions under "Terms used" are shared by the request. Each '
+    "declaration lists the terms that are its own; read only those for it.\n"
     "- Output a single JSON object and nothing else. Its keys are exactly the "
     "declaration names given, each once, and each value is that declaration's "
     "paragraph as a string."
@@ -53,6 +55,9 @@ class PromptDeclaration:
     note: str | None = None
     """How the declaration differs from the statement shown, if it does."""
 
+    terms: tuple[str, ...] = ()
+    """Names of the quoted definitions that belong to this declaration."""
+
 
 PROMPT_VERSION = "1"
 """Bump when the instructions or the layout of a prompt change in a way that
@@ -68,8 +73,12 @@ def input_fingerprint(declaration: PromptDeclaration, terms: Sequence[Term]) -> 
 
     Returns:
         A digest that changes when the prompt version, the statement, the
-        note, or any quoted definition changes. An earlier description is
-        reused only while it stays the same.
+        note, or any of the declaration's own quoted definitions changes. An
+        earlier description is reused only while it stays the same. A grouped
+        request also shows the definitions of its other declarations; those
+        are marked as not belonging to this one and are not part of its
+        digest, so that a description does not depend on which declarations
+        happened to share its request.
     """
     shown = [
         PROMPT_VERSION,
@@ -87,11 +96,13 @@ def instructions() -> str:
     return INSTRUCTIONS_PATH.read_text(encoding="utf-8").strip()
 
 
-def _declaration_block(declaration: PromptDeclaration) -> str:
+def _declaration_block(declaration: PromptDeclaration, grouped: bool) -> str:
     """Write one declaration's part of a prompt."""
     lines = [f"Declaration name: {declaration.name}"]
     if declaration.note:
         lines.append(f"Requested declaration: {declaration.note}")
+    if grouped and declaration.terms:
+        lines.append(f"Terms it uses: {', '.join(declaration.terms)}")
     lines.append(f"Declaration:\n```lean\n{declaration.statement}\n```")
     return "\n".join(lines)
 
@@ -124,7 +135,7 @@ def render_prompt(
             "the Lean declaration below", "each Lean declaration below"
         )
     blocks = [
-        ("### " if grouped else "") + _declaration_block(declaration)
+        ("### " if grouped else "") + _declaration_block(declaration, grouped)
         for declaration in declarations
     ]
     return "\n\n".join(

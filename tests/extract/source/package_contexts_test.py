@@ -178,16 +178,27 @@ class TestStatementContexts:
         assert "generated from the declaration shown, by" in contexts[1].note
 
     def test_alias_shows_its_target(self, tmp_path, monkeypatch):
-        """An alias gets the statement of what it stands for."""
+        """An alias gets the statement of what the parser resolved it to."""
         target = _declaration(0, "Ns.t", "theorem", "theorem t : True := trivial", 10)
-        alias = _declaration(1, "Ns.u", "alias", "alias u := t", 40)
-        chained = _declaration(2, "Ns.w", "alias", "alias w := u", 60)
-        dangling = _declaration(3, "Ns.v", "alias", "alias v := missing", 80)
-        itself = _declaration(4, "Ns.s", "alias", "alias s := s", 100)
+        alias = _declaration(
+            1, "Ns.u", "alias", "alias u := t", 40, references=["Ns.t"]
+        )
+        chained = _declaration(
+            2, "Ns.w", "alias", "alias w := u", 60, references=["Ns.u"]
+        )
+        dangling = _declaration(
+            3, "Ns.v", "alias", "alias v := missing", 80, references=[]
+        )
+        itself = _declaration(
+            4, "Ns.s", "alias", "alias s := s", 100, references=["Ns.s"]
+        )
+        unknown = _declaration(
+            5, "Ns.x", "alias", "alias x := y", 120, references=["Other.y"]
+        )
 
         [contexts] = _contexts(
             tmp_path,
-            [("A.lean", [target, alias, chained, dangling, itself], {})],
+            [("A.lean", [target, alias, chained, dangling, itself, unknown], {})],
             monkeypatch,
         )
 
@@ -201,49 +212,52 @@ class TestStatementContexts:
         )
         assert contexts[3] == StatementContext("namespace Ns\nalias v := missing")
         assert contexts[4].note is None
+        assert contexts[5].note is None
 
     def test_paired_alias_states_its_direction(self, tmp_path, monkeypatch):
         """Each name of `alias ⟨a, b⟩` is told which implication it is."""
         target = _declaration(0, "Ns.t", "theorem", "theorem t : p ↔ q := h", 10)
-        forward = _declaration(1, "Ns.fwd", "alias", "alias ⟨fwd, rev⟩ := t", 40)
-        reverse = _declaration(2, "Ns.rev", "alias", "alias ⟨fwd, rev⟩ := t", 40)
-        only_reverse = _declaration(3, "Ns.back", "alias", "alias ⟨_, back⟩ := t", 70)
+        pair = "alias ⟨N.fwd, N.rev⟩ := t"
+        forward = _declaration(1, "Ns.N.fwd", "alias", pair, 40, references=["Ns.t"])
+        reverse = _declaration(2, "Ns.N.rev", "alias", pair, 40, references=["Ns.t"])
+        only_reverse = _declaration(
+            3, "Ns.back", "alias", "alias ⟨_, back⟩ := t", 70, references=["Ns.t"]
+        )
+        through = _declaration(
+            4, "Ns.w", "alias", "alias w := N.rev", 100, references=["Ns.N.rev"]
+        )
 
         [contexts] = _contexts(
             tmp_path,
-            [("A.lean", [target, forward, reverse, only_reverse], {})],
+            [("A.lean", [target, forward, reverse, only_reverse, through], {})],
             monkeypatch,
         )
 
         assert "the forward implication, from its left-hand side" in contexts[1].note
         assert "the reverse implication, from its right-hand side" in contexts[2].note
         assert "the reverse implication" in contexts[3].note
+        assert contexts[4] == StatementContext(
+            contexts[0].statement,
+            "`Ns.w` is one direction of the equivalence `Ns.t`, the declaration "
+            "shown: the reverse implication, from its right-hand side to its "
+            "left-hand side.",
+        )
 
-    def test_alias_target_through_open_root_and_other_files(
-        self, tmp_path, monkeypatch
-    ):
-        """A target is found through `open`, `_root_.` and in another file."""
+    def test_alias_target_in_another_file(self, tmp_path, monkeypatch):
+        """A target declared in another file of the package is found."""
         target = _declaration(0, "A.t", "theorem", "theorem t : True := trivial", 10)
-        opened = _declaration(0, "B.u", "alias", "alias u := t", 10)
-        rooted = _declaration(1, "B.r", "alias", "alias r := _root_.A.t", 30)
-        unknown = _declaration(2, "B.x", "alias", "alias x := _root_.A.none", 60)
-        selective = {
-            "namespace": "B",
-            "scope_commands": [("open", "open A"), ("open", "open C (d)")],
-        }
+        alias = _declaration(0, "B.u", "alias", "alias u := t", 10, references=["A.t"])
 
         _, contexts = _contexts(
             tmp_path,
             [
                 ("A.lean", [target], {"namespace": "A"}),
-                ("B.lean", [opened, rooted, unknown], selective),
+                ("B.lean", [alias], {"namespace": "B"}),
             ],
             monkeypatch,
         )
 
         assert "another name for `A.t`" in contexts[0].note
-        assert "another name for `A.t`" in contexts[1].note
-        assert contexts[2].note is None
 
     def test_two_declarations_of_one_name_keep_their_own_statements(
         self, tmp_path, monkeypatch
@@ -260,7 +274,9 @@ class TestStatementContexts:
         public = _declaration(
             0, "N.dup", "theorem", "theorem dup : False → False := id", 10
         )
-        alias = _declaration(1, "N.same", "alias", "alias same := dup", 60)
+        alias = _declaration(
+            1, "N.same", "alias", "alias same := dup", 60, references=["N.dup"]
+        )
 
         first, second = _contexts(
             tmp_path,
@@ -302,7 +318,14 @@ theorem uses_h : b = a := h.symm
 omit [Mul α] i in
 theorem bare : (a : α) = a := rfl
 
+theorem both : a = b ↔ b = a := eq_comm
+
+open Nat in
 alias other := uses_h
+
+alias ⟨Pair.fwd, Pair.rev⟩ := both
+
+alias again := Pair.rev
 
 @[to_additive addInst]
 instance : Inhabited Nat := ⟨0⟩
@@ -316,7 +339,9 @@ def test_real_parser_resolves_scope(tmp_path):
     parser = pytest.importorskip("lean_source_parser")
     path = tmp_path / "Demo.lean"
     path.write_text(SOURCE, encoding="utf-8")
-    parsed = parser.parse_files([str(path)], root=str(tmp_path), text=True)
+    parsed = parser.parse_files(
+        [str(path)], root=str(tmp_path), text=True, references=True
+    )
 
     [contexts] = statement_contexts(parser, [path], parsed)
     by_name = {
@@ -338,6 +363,12 @@ def test_real_parser_resolves_scope(tmp_path):
     )
     assert by_name["Demo.other"].statement == by_name["Demo.uses_h"].statement
     assert "another name for `Demo.uses_h`" in by_name["Demo.other"].note
+    assert "forward implication" in by_name["Demo.Pair.fwd"].note
+    assert "reverse implication" in by_name["Demo.Pair.rev"].note
+    assert by_name["Demo.again"].statement == by_name["Demo.both"].statement
+    assert (
+        "`Demo.both`, the declaration shown: the reverse" in by_name["Demo.again"].note
+    )
     assert by_name["Demo.addInst"].statement == (
         "namespace Demo\n@[to_additive addInst]\ninstance : Inhabited Nat := ⟨0⟩"
     )

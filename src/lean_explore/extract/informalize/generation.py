@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from lean_explore.extract.informalize.grouping import parse_group_answer
 from lean_explore.extract.informalize.prompt import PromptDeclaration, render_prompt
-from lean_explore.extract.informalize.terms import TermIndex
+from lean_explore.extract.informalize.terms import Term
 from lean_explore.extract.progress import create_progress
 from lean_explore.models import Declaration, InformalizationInput
 from lean_explore.util.text_generation import (
@@ -57,8 +57,8 @@ class Target:
     note: str | None = None
     """How the declaration differs from the statement shown, if it does."""
 
-    dependencies: tuple[str, ...] = ()
-    """Names the statement refers to."""
+    terms: tuple[Term, ...] = ()
+    """Definitions of the terms the statement uses."""
 
     fingerprint: str = ""
     """Digest of what the model is shown; see ``prompt.input_fingerprint``."""
@@ -71,7 +71,8 @@ class Target:
     @property
     def shown(self) -> PromptDeclaration:
         """The declaration as a prompt presents it."""
-        return PromptDeclaration(self.name, self.statement, self.note)
+        names = tuple(term.name for term in self.terms)
+        return PromptDeclaration(self.name, self.statement, self.note, names)
 
 
 @dataclass
@@ -138,28 +139,42 @@ class InformalizationRun:
 
     session: AsyncSession
     generator: TextGenerator
-    terms: TermIndex
     max_concurrent: int
     commit_batch_size: int
     answered: int = 0
     unanswered: int = 0
     processed: int = 0
     _pending: list[InformalizationResult] = field(default_factory=list)
+    _in_flight: int = 0
+    _write_failed: bool = False
     _semaphore: asyncio.Semaphore = field(init=False)
     _store_lock: asyncio.Lock = field(init=False)
+    _open: asyncio.Event = field(init=False)
 
     def __post_init__(self) -> None:
         """Create the limits that depend on the settings."""
         self._semaphore = asyncio.Semaphore(self.max_concurrent)
         self._store_lock = asyncio.Lock()
+        self._open = asyncio.Event()
+        self._open.set()
 
     def _count(self, answered: bool) -> None:
-        """Track answers, and stop a run whose provider never answers."""
+        """Track group outcomes, and stop a run whose provider never answers.
+
+        Once more groups than ``MAX_INITIAL_FAILURES`` have failed with none
+        answered, no new group starts. The groups already in flight are left
+        to finish: if one of them is answered the run goes on, and if none is
+        the run ends.
+        """
         if answered:
             self.answered += 1
+            self._open.set()
             return
         self.unanswered += 1
-        if not self.answered and self.unanswered > MAX_INITIAL_FAILURES:
+        if self.answered or self.unanswered <= MAX_INITIAL_FAILURES:
+            return
+        self._open.clear()
+        if not self._in_flight:
             raise ProviderUnavailableError(
                 f"The first {self.unanswered} requests got no usable answer; "
                 "check the provider, the model name and the credentials"
@@ -178,13 +193,12 @@ class InformalizationRun:
         Raises:
             ProviderConfigurationError: If the provider rejects the request
                 for a reason that no retry can fix, such as a bad credential.
-            ProviderUnavailableError: If the run's first requests all failed.
         """
         answer = None
         async with self._semaphore:
+            shared = {term.name: term for target in group for term in target.terms}
             prompt = render_prompt(
-                [target.shown for target in group],
-                self.terms.terms_for(target.dependencies for target in group),
+                [target.shown for target in group], list(shared.values())
             )
             try:
                 answer = await self.generator.generate(prompt)
@@ -193,13 +207,24 @@ class InformalizationRun:
             except Exception as error:  # One bad request must not end the run.
                 logger.warning("Request for %s failed: %s", group[0].name, error)
         if len(group) > 1:
-            described = parse_group_answer(answer, [target.name for target in group])
-        else:
-            described = (
-                {group[0].name: answer.strip()} if answer and answer.strip() else {}
-            )
-        self._count(bool(described))
-        return described
+            return parse_group_answer(answer, [target.name for target in group])
+        return {group[0].name: answer.strip()} if answer and answer.strip() else {}
+
+    async def _retry_alone(self, missing: Sequence[Target]) -> dict[str, str]:
+        """Ask for each declaration on its own.
+
+        If one request fails for good, the others are cancelled and awaited
+        before the failure is passed on, so none outlives the run.
+        """
+        tasks = [asyncio.create_task(self.describe([target])) for target in missing]
+        try:
+            answers = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        return {name: text for answer in answers for name, text in answer.items()}
 
     async def informalize(self, group: Sequence[Target]) -> list[InformalizationResult]:
         """Describe a group, asking again alone for what the answer left out.
@@ -210,17 +235,27 @@ class InformalizationRun:
         Returns:
             One result per declaration, with no informalization for a
             declaration that could not be described.
+
+        Raises:
+            ProviderConfigurationError: If the provider rejects the request
+                for a reason that no retry can fix.
+            ProviderUnavailableError: If the run's first groups all failed.
         """
-        described = await self.describe(group)
-        missing = [target for target in group if target.name not in described]
-        if missing and len(group) > 1:
-            logger.info(
-                "%d of %d declarations missing from a grouped answer; retrying",
-                len(missing),
-                len(group),
-            )
-            for retried in await asyncio.gather(*(self.describe([t]) for t in missing)):
-                described.update(retried)
+        await self._open.wait()
+        self._in_flight += 1
+        try:
+            described = await self.describe(group)
+            missing = [target for target in group if target.name not in described]
+            if missing and len(group) > 1:
+                logger.info(
+                    "%d of %d declarations missing from a grouped answer; retrying",
+                    len(missing),
+                    len(group),
+                )
+                described.update(await self._retry_alone(missing))
+        finally:
+            self._in_flight -= 1
+        self._count(bool(described))
         for target in group:
             if target.name not in described:
                 logger.warning("No description for declaration %s", target.name)
@@ -236,19 +271,31 @@ class InformalizationRun:
     ) -> None:
         """Queue a group's results and commit when a batch is full."""
         async with self._store_lock:
+            if self._write_failed:
+                # Another worker's write failed; the run is ending.
+                return
             self._pending.extend(r for r in results if r.informalization)
             progress.advance(len(results))
             if len(self._pending) >= self.commit_batch_size:
                 await self.flush(progress)
 
     async def flush(self, progress: RunProgress) -> None:
-        """Commit the queued results."""
+        """Commit the queued results.
+
+        A failed write is rolled back and raised; the batch is not written
+        again.
+        """
         if not self._pending:
             return
-        await store_informalizations(self.session, self._pending)
-        logger.info("Committed batch of %d updates", len(self._pending))
-        self.processed += len(self._pending)
-        self._pending.clear()
+        batch, self._pending = self._pending, []
+        try:
+            await store_informalizations(self.session, batch)
+        except BaseException:
+            self._write_failed = True
+            await self.session.rollback()
+            raise
+        logger.info("Committed batch of %d updates", len(batch))
+        self.processed += len(batch)
         progress.reset_batch()
 
 
@@ -276,9 +323,8 @@ async def _process_groups(
             worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
         raise
-    finally:
-        async with run._store_lock:
-            await run.flush(progress)
+    async with run._store_lock:
+        await run.flush(progress)
 
 
 async def process_groups(

@@ -19,6 +19,7 @@ and sent to the model several per request (see ``generation``).
 """
 
 import logging
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -48,10 +49,10 @@ from lean_explore.extract.informalize.prompt import (
 from lean_explore.extract.informalize.statement import statement_text
 from lean_explore.extract.informalize.terms import TermIndex, parse_dependencies
 from lean_explore.models import (
-    Base,
     Declaration,
     InformalizationInput,
     StatementContext,
+    create_table_if_missing,
 )
 from lean_explore.util.text_generation import TextGenerator, create_text_generator
 
@@ -69,6 +70,8 @@ DEFAULT_GROUP_SIZE = 8
 Eight to sixteen measured as accurate as one per request with a model that
 follows the output format, at a fraction of the cost.
 """
+
+_DOC_COMMENT = re.compile(r"/--(.*?)-/", re.DOTALL)
 
 Contexts = dict[str, tuple[str, str | None]]
 """Statement context and note of each declaration that has one, by name."""
@@ -99,8 +102,7 @@ async def _load_statement_contexts(session: AsyncSession) -> Contexts:
 async def _ensure_fingerprint_table(session: AsyncSession) -> None:
     """Create the fingerprint table in a database made before it existed."""
     connection = await session.connection()
-    table = Base.metadata.tables[InformalizationInput.__tablename__]
-    await connection.run_sync(lambda sync: table.create(sync, checkfirst=True))
+    await connection.run_sync(create_table_if_missing, InformalizationInput)
     await session.commit()
 
 
@@ -111,9 +113,11 @@ def _statement(source_text: str, docstring: str | None) -> str:
     docstring that doc-gen4 reports from elsewhere.
     """
     statement = statement_text(source_text)
-    documentation = (docstring or "").strip()
-    if documentation and documentation not in statement:
-        return f"/-- {documentation} -/\n{statement}"
+    documentation = " ".join((docstring or "").split())
+    comments = [" ".join(text.split()) for text in _DOC_COMMENT.findall(statement)]
+    # Only a doc comment counts: the words can also occur in the code itself.
+    if documentation and not any(documentation in comment for comment in comments):
+        return f"/-- {(docstring or '').strip()} -/\n{statement}"
     return statement
 
 
@@ -122,11 +126,9 @@ def _target(row: DeclarationRow, contexts: Contexts, terms: TermIndex) -> Target
     identifier, name, module, source_text, docstring, dependencies = row
     context, note = contexts.get(name, (None, None))
     statement = context or _statement(source_text, docstring)
-    names = tuple(parse_dependencies(dependencies))
-    fingerprint = input_fingerprint(
-        PromptDeclaration(name, statement, note), terms.terms_for([names])
-    )
-    return Target(identifier, name, module, statement, note, names, fingerprint)
+    quoted = tuple(terms.terms_for([parse_dependencies(dependencies)]))
+    fingerprint = input_fingerprint(PromptDeclaration(name, statement, note), quoted)
+    return Target(identifier, name, module, statement, note, quoted, fingerprint)
 
 
 async def _load_term_index(session: AsyncSession, contexts: Contexts) -> TermIndex:
@@ -292,7 +294,6 @@ async def _generate_phase(
     session: AsyncSession,
     remaining: list[Target],
     generator: TextGenerator,
-    terms: TermIndex,
     *,
     group_size: int,
     max_concurrent: int,
@@ -304,7 +305,6 @@ async def _generate_phase(
         session: Async database session for the search database.
         remaining: Declarations that still need informalization.
         generator: Model that answers the requests.
-        terms: Definitions that prompts can quote.
         group_size: Largest number of declarations in one request.
         max_concurrent: Maximum number of concurrent requests.
         commit_batch_size: Number of updates to batch before committing.
@@ -313,7 +313,6 @@ async def _generate_phase(
     run = InformalizationRun(
         session=session,
         generator=generator,
-        terms=terms,
         max_concurrent=max_concurrent,
         commit_batch_size=commit_batch_size,
     )
@@ -327,19 +326,17 @@ async def _generate_phase(
     )
 
 
-async def _load_targets(
-    session: AsyncSession, limit: int | None
-) -> tuple[list[Target], TermIndex | None]:
+async def _load_targets(session: AsyncSession, limit: int | None) -> list[Target]:
     """Find the declarations to describe and what the model is shown for each."""
     rows = await _get_rows_to_process(session, limit)
     logger.info("Found %d declarations needing informalization", len(rows))
     if not rows:
         logger.info("No declarations to process")
-        return [], None
+        return []
     contexts = await _load_statement_contexts(session)
     logger.info("Loaded %d statement contexts", len(contexts))
     terms = await _load_term_index(session, contexts)
-    return [_target(row, contexts, terms) for row in rows], terms
+    return [_target(row, contexts, terms) for row in rows]
 
 
 # --- Public API ---
@@ -392,8 +389,8 @@ async def informalize_declarations(
     cache = _load_cache_from_databases(discover_database_files())
 
     async with AsyncSession(search_db_engine, expire_on_commit=False) as session:
-        targets, terms = await _load_targets(session, limit)
-        if terms is None:
+        targets = await _load_targets(session, limit)
+        if not targets:
             return
         await _ensure_fingerprint_table(session)
         remaining = await _apply_cache_phase(session, targets, cache, commit_batch_size)
@@ -404,7 +401,6 @@ async def informalize_declarations(
                 session,
                 remaining,
                 generator,
-                terms,
                 group_size=group_size,
                 max_concurrent=max_concurrent,
                 commit_batch_size=commit_batch_size,

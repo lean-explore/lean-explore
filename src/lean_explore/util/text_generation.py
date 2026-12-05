@@ -19,15 +19,15 @@ model only answers the prompt.
 import asyncio
 import json
 import logging
+import re
 import shutil
 import tempfile
 from collections.abc import Sequence
 from typing import Any, Protocol
 
-import openai
 from tenacity import RetryError
 
-from lean_explore.util.openrouter_client import OpenRouterClient
+from lean_explore.util.openrouter_client import PERMANENT_API_ERRORS, OpenRouterClient
 
 logger = logging.getLogger(__name__)
 
@@ -72,18 +72,36 @@ halves the tokens Codex sends on top of the prompt.
 
 _REQUEST_TIMEOUT_SECONDS = 600
 
-_PERMANENT_API_ERRORS = (
-    openai.AuthenticationError,
-    openai.PermissionDeniedError,
-    openai.NotFoundError,
+_PERMANENT_FAILURE = re.compile(
+    r"unauthori[sz]ed|authenticat|not logged in|log ?in required|/login|api key"
+    r"|invalid_request_error|unsupported value|permission denied|forbidden"
+    r"|model\b.{0,80}\b(?:not found|not supported|does not exist|unknown)"
+    r"|(?:unknown|invalid|unsupported) model",
+    re.IGNORECASE,
 )
-"""API errors that sending the request again cannot fix: a bad or missing
-credential, an account that may not use the model, a model that does not
-exist."""
+"""What a command-line tool says when it rejects the credential, the model or
+the request itself, which no retry can fix."""
 
 
 class ProviderConfigurationError(RuntimeError):
     """The provider rejected a request for a reason no retry can fix."""
+
+
+def check_permanent_failure(provider: str, message: str) -> None:
+    """Raise when a tool's error message describes a failure that will repeat.
+
+    Args:
+        provider: Name of the provider, for the error.
+        message: What the tool reported.
+
+    Raises:
+        ProviderConfigurationError: If the message names a rejected
+            credential, model or request.
+    """
+    if _PERMANENT_FAILURE.search(message):
+        raise ProviderConfigurationError(
+            f"{provider} rejected the request: {message.strip()[-300:]}"
+        )
 
 
 class TextGenerator(Protocol):
@@ -143,13 +161,13 @@ class OpenRouterGenerator:
                 temperature=self.temperature,
                 **options,
             )
-        except (RetryError, *_PERMANENT_API_ERRORS) as error:
+        except (RetryError, *PERMANENT_API_ERRORS) as error:
             cause = (
                 error.last_attempt.exception()
                 if isinstance(error, RetryError)
                 else error
             )
-            if isinstance(cause, _PERMANENT_API_ERRORS):
+            if isinstance(cause, PERMANENT_API_ERRORS):
                 raise ProviderConfigurationError(
                     f"OpenRouter rejected the request for {self.model}: {cause}"
                 ) from cause
@@ -172,6 +190,10 @@ async def run_command(command: Sequence[str], prompt: str) -> str | None:
     Returns:
         What the program wrote to standard output, or None if it failed or
         ran out of time.
+
+    Raises:
+        ProviderConfigurationError: If the program fails with a message that
+            names a rejected credential, model or request.
     """
     with tempfile.TemporaryDirectory() as directory:
         process = await asyncio.create_subprocess_exec(
@@ -195,11 +217,14 @@ async def run_command(command: Sequence[str], prompt: str) -> str | None:
             if process.returncode is None:
                 process.kill()
                 await process.wait()
+    text = output.decode("utf-8", "replace")
     if process.returncode != 0:
-        tail = errors.decode("utf-8", "replace").strip()[-300:]
+        # Codex reports a rejected request on standard output, as events.
+        tail = (errors.decode("utf-8", "replace").strip() or text.strip())[-600:]
+        check_permanent_failure(command[0], tail)
         logger.warning("%s exited with %s: %s", command[0], process.returncode, tail)
         return None
-    return output.decode("utf-8", "replace")
+    return text
 
 
 def _require_program(program: str, provider: str) -> None:
@@ -265,6 +290,10 @@ def parse_codex_events(output: str) -> str | None:
 
     Returns:
         The text of the last agent message, or None if there is none.
+
+    Raises:
+        ProviderConfigurationError: If the stream reports that the request
+            was rejected for a reason that will repeat.
     """
     answer = None
     for line in output.splitlines():
@@ -275,6 +304,9 @@ def parse_codex_events(output: str) -> str | None:
         except json.JSONDecodeError:
             continue
         item = event.get("item") or {}
+        if event.get("type") in ("error", "turn.failed"):
+            failure = event.get("message") or event.get("error") or ""
+            check_permanent_failure("codex", json.dumps(failure))
         if (
             event.get("type") == "item.completed"
             and item.get("type") == "agent_message"
@@ -338,12 +370,19 @@ def parse_claude_result(output: str) -> str | None:
     Returns:
         The ``result`` text, or None if the run reported an error or printed
         something else.
+
+    Raises:
+        ProviderConfigurationError: If the run reports an error that will
+            repeat, such as a missing sign-in.
     """
     try:
         result = json.loads(output)
     except json.JSONDecodeError:
         return None
-    if not isinstance(result, dict) or result.get("is_error"):
+    if not isinstance(result, dict):
+        return None
+    if result.get("is_error"):
+        check_permanent_failure("claude", str(result.get("result") or ""))
         return None
     answer = result.get("result")
     return answer.strip() if isinstance(answer, str) and answer.strip() else None

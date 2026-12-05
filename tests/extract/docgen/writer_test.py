@@ -3,6 +3,7 @@
 import json
 
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from lean_explore.extract.docgen.writer import insert_declarations_batch
 from lean_explore.extract.types import Declaration
@@ -26,6 +27,21 @@ async def _stored(session) -> list[DBDeclaration]:
     """Return all stored declarations ordered by id."""
     result = await session.execute(select(DBDeclaration).order_by(DBDeclaration.id))
     return list(result.scalars().all())
+
+
+async def test_database_made_before_statement_contexts(tmp_path):
+    """A declarations-only database gets the context table on first use."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'old.db'}")
+    async with engine.begin() as connection:
+        await connection.run_sync(DBDeclaration.__table__.create)
+    row = _declaration(0).model_copy(update={"statement_context": "variable (a : Nat)"})
+
+    async with AsyncSession(engine) as session:
+        assert await insert_declarations_batch(session, [row, _declaration(1)]) == 2
+    async with AsyncSession(engine) as session:
+        result = await session.execute(select(StatementContext.name))
+        assert result.scalars().all() == ["Test.Declaration0"]
+    await engine.dispose()
 
 
 class TestInsertDeclarationsBatch:

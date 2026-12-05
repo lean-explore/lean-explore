@@ -18,6 +18,7 @@ from lean_explore.util.text_generation import (
     CodexGenerator,
     OpenRouterGenerator,
     ProviderConfigurationError,
+    check_permanent_failure,
     create_text_generator,
     parse_claude_result,
     parse_codex_events,
@@ -166,6 +167,61 @@ class TestRunCommand:
 
         assert await run_command([sys.executable, "-c", script], "") is None
         assert "timed out" in caplog.text
+
+
+class TestPermanentFailures:
+    """Tests for telling a failure that will repeat from one that may pass."""
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "401 Unauthorized",
+            "Not logged in. Please run /login",
+            "Invalid API key",
+            '{"type":"invalid_request_error","message":"..."}',
+            "Unsupported value: 'minimal' is not supported with this model",
+            "The model `gpt-9` does not exist or you do not have access to it",
+            "unknown model: foo",
+        ],
+    )
+    def test_rejections_are_configuration_errors(self, message):
+        """A rejected credential, model or request ends the run."""
+        with pytest.raises(ProviderConfigurationError, match="codex rejected"):
+            check_permanent_failure("codex", message)
+
+    @pytest.mark.parametrize(
+        "message", ["", "stream disconnected", "rate limit reached", "timeout"]
+    )
+    def test_other_failures_are_not(self, message):
+        """A failure that may pass on another try raises nothing."""
+        check_permanent_failure("codex", message)
+
+    async def test_command_that_fails_with_a_rejection(self):
+        """A tool that exits with a rejection on either stream is permanent."""
+        for stream in ("stderr", "stdout"):
+            script = f"import sys; sys.{stream}.write('Not logged in'); sys.exit(1)"
+
+            with pytest.raises(ProviderConfigurationError, match="Not logged in"):
+                await run_command([sys.executable, "-c", script], "")
+
+    def test_codex_error_event(self):
+        """A rejection reported in the event stream is permanent."""
+        output = json.dumps(
+            {"type": "error", "message": "Unsupported value: 'minimal'"}
+        )
+
+        with pytest.raises(ProviderConfigurationError, match="Unsupported value"):
+            parse_codex_events(output)
+        assert (
+            parse_codex_events('{"type":"turn.failed","error":{"message":"x"}}') is None
+        )
+
+    def test_claude_error_result(self):
+        """A Claude run that reports a missing sign-in is permanent."""
+        output = json.dumps({"is_error": True, "result": "Please run /login"})
+
+        with pytest.raises(ProviderConfigurationError, match="/login"):
+            parse_claude_result(output)
 
 
 async def test_cancelling_a_request_stops_the_program(tmp_path):

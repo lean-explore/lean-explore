@@ -6,9 +6,24 @@ types for easy integration.
 
 import os
 
+import openai
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import (
+    retry,
+    retry_if_not_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
+
+PERMANENT_API_ERRORS = (
+    openai.AuthenticationError,
+    openai.PermissionDeniedError,
+    openai.NotFoundError,
+)
+"""Errors that sending the request again cannot fix: a bad or missing
+credential, an account that may not use the model, a model that does not
+exist. They are raised at once instead of being retried."""
 
 
 class OpenRouterClient:
@@ -31,6 +46,7 @@ class OpenRouterClient:
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
+        retry=retry_if_not_exception_type(PERMANENT_API_ERRORS),
     )
     async def generate(
         self,

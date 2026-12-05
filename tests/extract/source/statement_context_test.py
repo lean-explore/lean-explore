@@ -1,23 +1,22 @@
 """Tests for writing a declaration's statement with the scope it uses."""
 
+from lean_explore.extract.source.free_names import free_names, mentioned_names
 from lean_explore.extract.source.generated_notes import generated_note
 from lean_explore.extract.source.scope import ScopeSnapshot, parse_binders
 from lean_explore.extract.source.statement_context import (
-    locally_bound_names,
-    mentioned_names,
     resolved_statement,
     used_binders,
 )
 
 
-def _scope(variables: str, *, included=(), omitted=(), omitted_instances=(), **more):
+def _scope(variables: str, *, included=(), omitted=(), omitted_positions=(), **more):
     return ScopeSnapshot(
         namespace=more.get("namespace", ""),
         opens=list(more.get("opens", ())),
         binders=parse_binders(variables),
         included=frozenset(included),
         omitted=frozenset(omitted),
-        omitted_instances=frozenset(omitted_instances),
+        omitted_positions=frozenset(omitted_positions),
     )
 
 
@@ -33,12 +32,47 @@ def test_mentioned_names_include_the_variable_a_field_is_read_from():
     assert "hidden" not in mentioned_names('f "hidden" y')
 
 
-def test_locally_bound_names():
-    """Binder notation binds names; a type ascription binds none."""
-    text = "∀ i j, f i = g j ∧ ∃ (k : ι) {l m : κ}, (n : Nat) = k ∧ ∑ x ∈ s, fun y ↦ y"
+class TestFreeNames:
+    """Tests for the names a term mentions without binding them."""
 
-    assert locally_bound_names(text) == {"i", "j", "k", "l", "m", "x", "y"}
-    assert locally_bound_names("∀ (, x") == set()
+    def test_binder_notation_binds_to_the_end_of_its_region(self):
+        """Names after `∀`, `∃`, `∑`, `fun` are bound from there on."""
+        text = "∀ i j, f i = g j ∧ ∃ (k : ι) {l m : κ}, k = l ∧ ∑ x ∈ s, fun y ↦ y x"
+
+        assert free_names(text) == {"f", "g", "ι", "κ", "s"}
+
+    def test_binding_does_not_escape_its_brackets(self):
+        """In `n = n ∧ (∀ n : Nat, n = n)` the first two `n` are free."""
+        assert free_names("n = n ∧ (∀ n : Nat, n = n)") == {"n", "Nat"}
+
+    def test_binder_type_is_read_before_the_name_is_bound(self):
+        """`∀ (n : Fin n), …` and `∀ n : Fin n, …` mention the outer `n`."""
+        assert free_names("∀ (n : Fin n), n = n") == {"Fin", "n"}
+        assert free_names("∀ n : Fin n, n = m") == {"Fin", "n", "m"}
+        assert free_names("∃ k : Fin m") == {"Fin", "m"}
+
+    def test_type_ascription_binds_nothing(self):
+        """`(n : Nat)` outside binder notation is a term."""
+        assert free_names("(n : Nat) = n") == {"n", "Nat"}
+
+    def test_set_builder_binds_its_variable(self):
+        """`{x : α | p x}` and `{y | q y z}` bind `x` and `y`."""
+        assert free_names("{x : α | p x} = {y | q y z}") == {"α", "p", "q", "z"}
+        assert free_names("{a, b} ∪ {c || d}") == {"a", "b", "c", "d"}
+
+    def test_already_bound_names_and_fields(self):
+        """Outer bindings hide a name and fields read from it."""
+        assert free_names("e.symm x + y.1", frozenset({"e"})) == {"x", "y.1", "y"}
+
+    def test_brackets_inside_a_binder_type_and_a_set_builder(self):
+        """Commas and bars inside brackets do not end a type or start a set."""
+        assert free_names("∀ n : Fin (f n, g), n = m") == {"Fin", "f", "n", "g", "m"}
+        assert free_names("{x : (α | β) | p (x | y)}") == {"α", "β", "p", "y"}
+
+    def test_unclosed_bracket_and_strings(self):
+        """Malformed input ends quietly; strings hold no names."""
+        assert free_names("f (a") == {"f", "a"}
+        assert free_names('g "∀ x, y" w') == {"g", "w"}
 
 
 class TestUsedBinders:
@@ -94,6 +128,13 @@ class TestUsedBinders:
             "{ι : Type*} (f : ι → Nat)"
         )
 
+    def test_free_occurrence_beside_a_bound_one_still_counts(self):
+        """`n = n ∧ (∀ n : Nat, n = n)` uses the section's `n`."""
+        assert _used("(n : Nat)", "theorem t : n = n ∧ (∀ n : Nat, n = n)") == (
+            "(n : Nat)"
+        )
+        assert _used("(n : Nat)", "theorem t : ∀ (n : Fin n), n = n") == "(n : Nat)"
+
     def test_named_instance_mentioned_by_name(self):
         """Mentioning `val` pulls in what its type needs."""
         used = _used(
@@ -121,7 +162,7 @@ class TestUsedBinders:
         assert _used(variables, signature, omitted={"i"}) == (
             "{α : Type*} [Fintype  α] (x : α)"
         )
-        assert _used(variables, signature, omitted_instances={"Fintype α"}) == (
+        assert _used(variables, signature, omitted_positions={2}) == (
             "{α : Type*} [i : Inhabited α] (x : α)"
         )
 

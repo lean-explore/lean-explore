@@ -259,6 +259,45 @@ class TestInformalizeDeclarations:
         assert "/-- Inherited words. -/\ndef Apart := 0" in model.prompts["Apart"]
         assert model.prompts["Inline"].count("Written here.") == 1
 
+    async def test_docstring_that_also_occurs_in_the_code_is_still_shown(
+        self, tmp_path, previous_runs, model
+    ):
+        """Only a doc comment counts as the docstring being present."""
+        rows = [
+            make_declaration(
+                "zero", source_text="def zero : Nat := 0", docstring="zero"
+            )
+        ]
+
+        await _informalize(tmp_path, rows, model)
+
+        assert "/-- zero -/\ndef zero : Nat := 0" in model.prompts["zero"]
+
+    async def test_group_mates_do_not_change_a_fingerprint(
+        self, tmp_path, previous_runs, model
+    ):
+        """A declaration is reused whatever else shares its request."""
+        data_directory, _ = previous_runs
+        await self._earlier_run(
+            data_directory / "v1",
+            [
+                make_declaration("UserTerm", source_text="def UserTerm := 1"),
+                make_declaration("A"),
+                make_declaration("B", dependencies=["UserTerm"]),
+            ],
+            FakeTextGenerator(),
+        )
+        rows = [
+            make_declaration("UserTerm", source_text="def UserTerm := 2"),
+            make_declaration("A"),
+            make_declaration("B", dependencies=["UserTerm"]),
+        ]
+
+        await _informalize(tmp_path, rows, model)
+
+        assert model.order == ["UserTerm", "B"]
+        assert "Terms it uses: UserTerm" in model.prompts["B"]
+
     async def test_embeddings_are_not_loaded(self, tmp_path, previous_runs, model):
         """Neither the run nor the cache scan reads the embedding column."""
         data_directory, _ = previous_runs

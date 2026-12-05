@@ -8,6 +8,7 @@ from lean_explore.extract.source.scope import (
     binder_groups,
     mask_strings,
     merge_binders,
+    normalize,
     parse_binders,
     scopes_at_declarations,
     split_binder,
@@ -127,7 +128,7 @@ class TestScopeTracker:
         assert _rendered(inner.binders) == "{α : Type*} [Group α]"
         assert inner.included == {"h", "x"}
         assert inner.omitted == {"y"}
-        assert inner.omitted_instances == {"Fintype α"}
+        assert inner.omitted_positions == frozenset()
 
         tracker.pop()
         outer = tracker.snapshot("")
@@ -144,6 +145,31 @@ class TestScopeTracker:
 
         assert snapshot.included == {"h"}
         assert snapshot.omitted == {"k"}
+
+    def test_instances_are_omitted_by_type_or_by_name(self):
+        """`omit [T]` selects by type, `omit [i : T]` and `omit i` by name."""
+        tracker = ScopeTracker()
+        tracker.apply(
+            "variable", "variable [i : Inhabited α] [Fintype  α] [j : Nonempty α]"
+        )
+        tracker.apply("omit", "omit [Fintype α] [j : Nonempty α]")
+
+        snapshot = tracker.snapshot("")
+
+        assert snapshot.omitted_positions == {1, 2}
+        assert snapshot.omitted == {"j"}
+
+    def test_include_restores_an_instance_omitted_by_type(self):
+        """`omit [Nonempty Nat]` then `include i` leaves `i` in."""
+        tracker = ScopeTracker()
+        tracker.apply("variable", "variable [i : Nonempty Nat]")
+        tracker.apply("omit", "omit [Nonempty Nat]")
+        tracker.apply("include", "include i")
+
+        snapshot = tracker.snapshot("")
+
+        assert snapshot.omitted_positions == frozenset()
+        assert snapshot.included == {"i"}
 
     def test_pop_at_the_top_level_is_ignored(self):
         """An unmatched `end` does not remove the file's own frame."""
@@ -186,6 +212,44 @@ class TestWrappers:
         assert scopes["u"].opens == []
         assert list(scopes) == ["t", "u"]
 
+    def test_wrapped_scope_command_ends_with_its_wrapper(self):
+        """`include n in open Nat` leaves neither `n` included nor Nat open."""
+        scopes = _scopes_by_name(
+            [
+                ("variable", "variable (n : Nat)"),
+                ("other", "include n in"),
+                ("open", "open Nat"),
+                ("declaration", "theorem t : True"),
+                ("other", "include n in"),
+                ("section", "section"),
+                ("declaration", "theorem u : True"),
+            ]
+        )
+
+        assert scopes["t"].included == frozenset()
+        assert scopes["t"].opens == []
+        assert scopes["u"].included == frozenset()
+
+    def test_dotted_namespace_opens_and_closes_two_scopes(self):
+        """`namespace A.B … end A.B` leaves nothing of either in force."""
+        scopes = _scopes_by_name(
+            [
+                ("namespace", "namespace A.B"),
+                ("variable", "variable (a : Nat)"),
+                ("declaration", "theorem t : True"),
+                ("end", "end A.B"),
+                ("declaration", "theorem u : True"),
+                ("namespace", "namespace C.D"),
+                ("variable", "variable (c : Nat)"),
+                ("end", "end D"),
+                ("declaration", "theorem v : True"),
+            ]
+        )
+
+        assert _rendered(scopes["t"].binders) == "(a : Nat)"
+        assert scopes["u"].binders == []
+        assert scopes["v"].binders == []
+
     def test_wrapper_before_mutual_covers_the_block_and_end_closes_it(self):
         """`include h in mutual … end` applies to both members only."""
         scopes = _scopes_by_name(
@@ -207,6 +271,12 @@ class TestWrappers:
         assert scopes["c"].included == frozenset()
         assert _rendered(scopes["c"].binders) == "(h : True) (k : True)"
         assert scopes["d"].binders == []
+
+
+def test_normalize_keeps_whitespace_inside_strings():
+    """Two types that differ only inside a string literal stay different."""
+    assert normalize('  Mark   "a  b"\n  x ') == 'Mark "a  b" x'
+    assert normalize('Mark "a  b"') != normalize('Mark "a b"')
 
 
 def test_brackets_inside_strings_are_not_brackets():

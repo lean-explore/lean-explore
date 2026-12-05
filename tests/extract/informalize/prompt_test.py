@@ -12,7 +12,9 @@ from lean_explore.extract.informalize.prompt import (
 from lean_explore.extract.informalize.terms import Term
 
 FOO = PromptDeclaration("Foo", "variable [Group G]\ntheorem Foo : True")
-BAR = PromptDeclaration("Bar", "def Bar := 0", note="`Bar` is generated from `Foo`.")
+BAR = PromptDeclaration(
+    "Bar", "def Bar := 0", note="`Bar` is generated from `Foo`.", terms=("Group",)
+)
 TERM = Term("Group", "class Group (G : Type) where")
 
 
@@ -40,6 +42,11 @@ def test_grouped_prompt_asks_for_a_json_object():
     assert "### Declaration name: Foo\n" in prompt
     assert "### Declaration name: Bar\n" in prompt
     assert prompt.count("-- Group") == 1
+    assert prompt.count("Terms it uses:") == 1
+    assert (
+        "Requested declaration: `Bar` is generated from `Foo`.\n"
+        "Terms it uses: Group\nDeclaration:"
+    ) in prompt
 
 
 def test_note_is_written_between_name_and_declaration():
@@ -51,6 +58,7 @@ def test_note_is_written_between_name_and_declaration():
         "Requested declaration: `Bar` is generated from `Foo`.\n"
         "Declaration:\n```lean\ndef Bar := 0\n```"
     ) in prompt
+    assert "Terms it uses" not in prompt
 
 
 def test_no_terms_is_stated():

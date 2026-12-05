@@ -105,28 +105,34 @@ extraction database. Search does not read it.
 
 Declarations of one module are asked for together, `--informalize-group-size`
 per request in file order, so that the instructions and the term definitions
-are sent once. The model answers with a JSON object from declaration name to
+are sent once. Each declaration lists which of the quoted definitions are its
+own. The model answers with a JSON object from declaration name to
 description. A name that is missing from the answer is asked for again on its
 own. A run in which the model describes nothing fails, since that means the
 provider is not working.
 
+The step fills in declarations that have no description. It never replaces a
+description already in the database it is run on.
+
 Each description is stored with a fingerprint of what the model was shown
-for it: the statement, its note, and the term definitions quoted
-(`informalization_inputs` table). A description is reused from an earlier
-extraction when the declaration's name and that fingerprint are both
-unchanged. Editing a proof keeps the description; changing the statement, a
-`variable` line it uses, or a definition it quotes regenerates it.
+for it: the statement, its note, and the definitions of its own terms
+(`informalization_inputs` table). When a new extraction is informalized, a
+description is copied from an earlier extraction database if the
+declaration's name and that fingerprint are both unchanged. Editing a proof
+keeps the description; changing the statement, a `variable` line it uses, or
+a definition it quotes means it is generated again.
 
 Descriptions made before fingerprints were recorded carry no record of their
-inputs and are not reused, so the first run after this change describes every
-declaration again. Raising `PROMPT_VERSION` in `extract/informalize/prompt.py`
-has the same effect and is the way to regenerate after changing the
-instructions.
+inputs and are not copied, so the first new extraction after this change
+describes every declaration again. Raising `PROMPT_VERSION` in
+`extract/informalize/prompt.py` has the same effect for later extractions and
+is the way to regenerate after changing the instructions.
 
 A request that fails is logged and its declarations are left without a
-description for the next run to pick up. A credential or model that the
-provider rejects ends the run at once, and so does a provider that answers
-none of the first few requests.
+description for the next run to pick up. A credential, model or request that
+the provider rejects ends the run at once, with any provider. A provider that
+answers none of the first few groups ends it too, once the groups already in
+flight have finished.
 
 ### Providers
 

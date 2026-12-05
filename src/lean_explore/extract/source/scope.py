@@ -145,8 +145,14 @@ def parse_binders(text: str) -> list[Binder]:
 
 
 def normalize(text: str) -> str:
-    """Collapse runs of whitespace, to compare two ways of writing a type."""
-    return " ".join(text.split())
+    """Collapse runs of whitespace, to compare two ways of writing a type.
+
+    Whitespace inside a string literal is part of the type and is kept.
+    """
+    pieces = re.split(f"({_STRING_LITERAL.pattern})", text)
+    for position in range(0, len(pieces), 2):
+        pieces[position] = re.sub(r"\s+", " ", pieces[position])
+    return "".join(pieces).strip()
 
 
 @dataclass
@@ -157,7 +163,8 @@ class ScopeFrame:
     opens: list[str] = field(default_factory=list)
     changes: list[tuple[str, list[str], list[str]]] = field(default_factory=list)
     """``include`` and ``omit`` commands in source order: the command, the
-    variable names it lists and the instance types it lists in brackets."""
+    variable names it lists (bare, or as the name of a bracketed binder) and
+    the instance types it lists in brackets, normalised."""
 
 
 @dataclass
@@ -173,8 +180,9 @@ class ScopeSnapshot:
     omitted: frozenset[str]
     """Variables, and named instances, that ``omit`` removes."""
 
-    omitted_instances: frozenset[str] = frozenset()
-    """Types of the instances that ``omit [...]`` removes, normalised."""
+    omitted_positions: frozenset[int] = frozenset()
+    """Positions in ``binders`` of the instances that ``omit [...]`` removes
+    by their type."""
 
 
 def merge_binders(declared: list[Binder]) -> list[Binder]:
@@ -264,13 +272,15 @@ class ScopeTracker:
         elif kind == "open":
             frame.opens.append(normalize(text))
         elif kind in ("include", "omit"):
-            # `omit [Fintype α]` selects an instance by its type.
-            instances = [
-                normalize(inner)
-                for bracket, inner in binder_groups(body)
-                if bracket == "["
-            ]
             names = re.sub(r"\[[^\]]*\]", " ", mask_strings(body)).split()
+            instances = []
+            # `omit [Fintype α]` selects an instance by its type, and
+            # `omit [i : Fintype α]` by its name as well.
+            for bracket, inner in binder_groups(body):
+                if bracket == "[":
+                    selector_names, selector_type = split_binder(inner)
+                    names.extend(selector_names)
+                    instances.append(normalize(selector_type))
             frame.changes.append((kind, names, instances))
 
     def snapshot(self, namespace: str) -> ScopeSnapshot:
@@ -283,26 +293,36 @@ class ScopeTracker:
             The merged variables, opens, includes and omits of every frame.
         """
         frames = self._frames
+        binders = merge_binders([b for frame in frames for b in frame.binders])
         included: set[str] = set()
         omitted: set[str] = set()
-        omitted_instances: set[str] = set()
+        omitted_positions: set[int] = set()
         # The latest command about a variable decides, as in Lean.
         for frame in frames:
             for kind, names, instances in frame.changes:
                 if kind == "include":
                     included.update(names)
                     omitted.difference_update(names)
-                else:
-                    omitted.update(names)
-                    included.difference_update(names)
-                    omitted_instances.update(instances)
+                    omitted_positions -= {
+                        position
+                        for position, binder in enumerate(binders)
+                        if set(binder.names) & set(names)
+                    }
+                    continue
+                omitted.update(names)
+                included.difference_update(names)
+                omitted_positions.update(
+                    position
+                    for position, binder in enumerate(binders)
+                    if binder.is_instance and normalize(binder.type) in instances
+                )
         return ScopeSnapshot(
             namespace=namespace,
             opens=[opened for frame in frames for opened in frame.opens],
-            binders=merge_binders([b for frame in frames for b in frame.binders]),
+            binders=binders,
             included=frozenset(included),
             omitted=frozenset(omitted),
-            omitted_instances=frozenset(omitted_instances),
+            omitted_positions=frozenset(omitted_positions),
         )
 
 
@@ -315,6 +335,12 @@ def _command_kind(command: dict[str, Any], text: str) -> str:
     if command["kind"] == "other" and words and words[0] in ("include", "omit"):
         return words[0]
     return command["kind"]
+
+
+def _depth(text: str) -> int:
+    """Count the scopes a ``namespace`` or ``end`` command opens or closes."""
+    words = text.split()
+    return len(words[1].split(".")) if len(words) > 1 else 1
 
 
 def scopes_at_declarations(
@@ -332,7 +358,10 @@ def scopes_at_declarations(
         ``in`` applies to the command it wraps only: the next declaration, or
         every declaration of the ``mutual`` block that follows. Other
         commands ending in ``in``, such as ``set_option … in``, wrap the same
-        declaration and are passed over.
+        declaration and are passed over. A scope command that is itself
+        wrapped, as ``open Nat`` in ``include n in open Nat``, ends with its
+        wrapper and changes nothing. ``namespace A.B`` opens two scopes and
+        ``end A.B`` closes two.
     """
     tracker = ScopeTracker()
     scopes: dict[int, ScopeSnapshot] = {}
@@ -343,17 +372,23 @@ def scopes_at_declarations(
         kind = _command_kind(command, text)
         wraps_next = bool(_TRAILING_IN.search(text))
         if kind in _FRAME_COMMANDS:
-            tracker.push()
+            for _ in range(_depth(text)):
+                tracker.push()
             # `include h in mutual … end` covers the whole block.
-            for pending_kind, pending_text in pending:
-                tracker.apply(pending_kind, pending_text)
+            if kind == "mutual":
+                for pending_kind, pending_text in pending:
+                    tracker.apply(pending_kind, pending_text)
             pending = []
         elif kind == "end":
-            tracker.pop()
+            for _ in range(_depth(text)):
+                tracker.pop()
         elif kind in _SCOPED_COMMANDS and wraps_next:
             pending.append((kind, text[:-2].rstrip()))
         elif kind in _SCOPED_COMMANDS:
-            tracker.apply(kind, text)
+            # Wrapped by `… in`, the command ends with its wrapper.
+            if not pending:
+                tracker.apply(kind, text)
+            pending = []
         elif not wraps_next:
             scopes[start] = _snapshot_with(tracker, pending, command["namespace"])
             pending = []

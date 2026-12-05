@@ -6,8 +6,9 @@ Uses SQLAlchemy 2.0 syntax with SQLite for storage and FAISS for vector search.
 
 import struct
 
-from sqlalchemy import Integer, LargeBinary, Text
+from sqlalchemy import Connection, Integer, LargeBinary, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.schema import CreateTable
 from sqlalchemy.types import TypeDecorator
 
 
@@ -39,6 +40,20 @@ class Base(DeclarativeBase):
     """Base class for SQLAlchemy declarative models."""
 
     pass
+
+
+def create_table_if_missing(connection: Connection, model: type[Base]) -> None:
+    """Create a model's table in a database made before the table existed.
+
+    The statement is a single ``CREATE TABLE IF NOT EXISTS``, so two
+    processes preparing one database cannot fail on each other.
+
+    Args:
+        connection: Connection to the database.
+        model: The ORM model whose table is needed.
+    """
+    table = Base.metadata.tables[model.__tablename__]
+    connection.execute(CreateTable(table, if_not_exists=True))
 
 
 class StatementContext(Base):
