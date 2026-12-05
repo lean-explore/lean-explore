@@ -23,6 +23,7 @@ class TestPermanentFailures:
             "401 Unauthorized",
             "Not logged in. Please run /login",
             "Invalid API key",
+            "Authentication required · Sign in again to continue",
             '{"type":"invalid_request_error","message":"..."}',
             "Unsupported value: 'minimal' is not supported with this model",
             "The model `gpt-9` does not exist or you do not have access to it",

@@ -35,6 +35,9 @@ _ACCOUNT_REFUSED = re.compile(
 )
 """What a 403 says when it refuses the account, not the prompt."""
 
+_BUDGET_EXHAUSTED = re.compile(r"budget|limit_source|spending limit", re.IGNORECASE)
+"""What a 403 says when a key's or a workspace's budget is used up."""
+
 _PROMPT_REFUSED = re.compile(
     r"content.?policy|moderation|guardrail|flagged|\bprompt\b", re.IGNORECASE
 )
@@ -88,7 +91,10 @@ def rejects_every_request(error: BaseException) -> bool:
         return True
     details = _details(error)
     if error.status_code == 403:
-        # A refusal that names the prompt or its content is about that prompt.
+        # An exhausted budget blocks every request until it resets. Otherwise
+        # a refusal that names the prompt or its content is about that prompt.
+        if _BUDGET_EXHAUSTED.search(details):
+            return True
         return not _PROMPT_REFUSED.search(details) and bool(
             _ACCOUNT_REFUSED.search(details)
         )

@@ -82,6 +82,7 @@ _REQUEST_TIMEOUT_SECONDS = 600
 
 _PERMANENT_FAILURE = re.compile(
     r"unauthori[sz]ed|\b401\b|authentication_error|authentication failed"
+    r"|authentication required"
     r"|token has expired|unauthenticated|not authenticated|not logged in"
     r"|log ?in required|/login|api key"
     r"|invalid_request_error|unsupported value|permission denied|forbidden"

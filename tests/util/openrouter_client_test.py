@@ -191,6 +191,18 @@ class TestRejections:
         )
         assert not rejects_every_request(blocked)
 
+    def test_exhausted_budget_ends_the_run(self):
+        """A guardrail budget that is used up blocks every request."""
+        request = httpx.Request("POST", "https://x")
+        body = {"metadata": {"limit_source": "workspace_default_key"}}
+        error = openai.APIStatusError(
+            "Guardrail budget exceeded",
+            response=httpx.Response(403, request=request),
+            body=body,
+        )
+
+        assert rejects_every_request(error)
+
     def test_refused_account_ends_the_run(self):
         """A 403 about the account concerns every request."""
         assert rejects_every_request(
