@@ -2,6 +2,7 @@
 
 import pytest
 
+from lean_explore.extract.source import scope
 from lean_explore.extract.source.scope import (
     Binder,
     ScopeTracker,
@@ -167,13 +168,24 @@ class TestScopeTracker:
 
         assert tracker.snapshot("").omitted_positions == {0}
 
-    def test_omit_prefers_the_type_as_written(self):
-        """Grouping is ignored only when no instance has the type as written."""
+    def test_omit_keeps_grouping_that_matters(self):
+        """Only parentheses that group nothing are ignored."""
         tracker = ScopeTracker()
         tracker.apply("variable", "variable [Tag (1 + (2 * 3))] [Tag ((1 + 2) * 3)]")
         tracker.apply("omit", "omit [Tag (1 + (2 * 3))]")
-
         assert tracker.snapshot("").omitted_positions == {0}
+
+        tracker = ScopeTracker()
+        tracker.apply(
+            "variable", "variable [base : Inhabited α] [extra : Inhabited (α)]"
+        )
+        tracker.apply("omit", "omit [Inhabited α]")
+        assert tracker.snapshot("").omitted_positions == {0, 1}
+
+    def test_type_with_a_stray_parenthesis_is_left_as_written(self):
+        """An unbalanced type is compared as it stands."""
+        assert scope._type_key("Tag  x)") == "Tag x)"
+        assert scope._type_key("P (fun x ↦ (q) x)") == "P fun x ↦ q x"
 
     def test_omit_by_type_undoes_include_by_name(self):
         """`include i` then `omit [C]` leaves `i` neither included nor kept."""

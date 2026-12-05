@@ -85,6 +85,16 @@ class TestPermanentFailures:
             "HTTP 503 Service Unavailable\nAuthentication service gave no response.",
         )
 
+    def test_server_failure_before_the_final_rejection(self):
+        """A 503 in an earlier retry line does not excuse the last line."""
+        message = (
+            "Reconnecting... 1/5 (HTTP 503 Service Unavailable)\n"
+            "Reconnecting... 5/5\n401 Unauthorized"
+        )
+
+        with pytest.raises(ProviderConfigurationError, match="401"):
+            check_permanent_failure("codex", message)
+
     def test_claude_model_diagnostic(self):
         """Claude's message about a model it cannot use is permanent."""
         message = (

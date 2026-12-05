@@ -81,7 +81,8 @@ halves the tokens Codex sends on top of the prompt.
 _REQUEST_TIMEOUT_SECONDS = 600
 
 _PERMANENT_FAILURE = re.compile(
-    r"unauthori[sz]ed|authenticat|not logged in|log ?in required|/login|api key"
+    r"unauthori[sz]ed|authentication (?:failed|error|required)|unauthenticated"
+    r"|not authenticated|not logged in|log ?in required|/login|api key"
     r"|invalid_request_error|unsupported value|permission denied|forbidden"
     r"|model\b.{0,80}\b(?:not found|not supported|does not exist|unknown)"
     r"|(?:unknown|invalid|unsupported) model|issue with the selected model"
@@ -119,14 +120,16 @@ def check_permanent_failure(provider: str, message: str) -> None:
     """
     # The last line that says anything decides: a tool reports its retries
     # before the error it gives up on.
-    if _SERVER_FAILURE.search(message):
-        return
+    patterns = (_SERVER_FAILURE, _RETRY_NOTICE, _PERMANENT_FAILURE)
     telling = [
         line
         for line in message.splitlines()
-        if _RETRY_NOTICE.search(line) or _PERMANENT_FAILURE.search(line)
+        if any(pattern.search(line) for pattern in patterns)
     ]
-    if telling and not _RETRY_NOTICE.search(telling[-1]):
+    passing = telling and (
+        _SERVER_FAILURE.search(telling[-1]) or _RETRY_NOTICE.search(telling[-1])
+    )
+    if telling and not passing:
         raise ProviderConfigurationError(
             f"{provider} rejected the request: {message.strip()[-300:]}"
         )

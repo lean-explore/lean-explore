@@ -29,7 +29,9 @@ _MODEL_REJECTED = re.compile(
 
 _ACCOUNT_REFUSED = re.compile(
     r"region|country|allowlist|allow list|data policy|privacy"
-    r"|provider.{0,40}(?:restrict|ignored|disabled)|key.{0,40}(?:disabled|limit)",
+    r"|provider.{0,40}(?:restrict|ignored|disabled)|key.{0,40}(?:disabled|limit)"
+    r"|(?:key|account|organi[sz]ation)\b.{0,60}not allowed"
+    r"|not allowed to (?:access|use)",
     re.IGNORECASE,
 )
 """What a 403 says when it refuses the account, not the prompt."""

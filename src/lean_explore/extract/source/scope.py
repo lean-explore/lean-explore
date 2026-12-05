@@ -17,6 +17,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from lean_explore.extract.source.comments import blank_comments
+
 OPENING = "([{⦃"
 CLOSING = ")]}⦄"
 
@@ -33,8 +35,6 @@ _STRING_LITERAL = re.compile(
     r'''r(?P<hashes>#*)"(?s:.*?)"(?P=hashes)|"(?:\\.|[^"\\])*"'''
 )
 """A string literal, ordinary or raw (``r"…"``, ``r#"…"#``)."""
-
-COMMENT = re.compile(r"/-(?s:.*?)-/|--[^\n]*")
 
 
 def mask_strings(text: str) -> str:
@@ -169,14 +169,38 @@ def normalize(text: str) -> str:
     return "".join(pieces).strip()
 
 
+_ATOM_IN_PARENTHESES = re.compile(r"\(([^\s()]+)\)")
+
+_BINDER_NOTATION_START = re.compile(r"\s*(?:fun\b|λ|∀|∃)")
+
+
+def _trailing_group(text: str) -> int | None:
+    """Find the ``(`` of a parenthesised group that ends the text."""
+    depth = 0
+    for index in range(len(text) - 1, -1, -1):
+        depth += (text[index] == ")") - (text[index] == "(")
+        if depth == 0:
+            return index if index < len(text) - 1 else None
+    return None
+
+
 def _type_key(text: str) -> str:
     """Reduce a type to what two spellings of it share.
 
-    ``omit [DecidablePred fun x ↦ p x]`` selects an instance declared as
-    ``[DecidablePred (fun x ↦ p x)]``: grouping parentheses and spacing are
-    not part of the type.
+    Parentheses that group nothing are dropped: around a single name, as in
+    ``Inhabited (α)``, and around a final argument that binder notation
+    opens, as in ``DecidablePred (fun x ↦ p x)``, which Lean also reads
+    without them. Other parentheses are part of the type.
     """
-    return re.sub(r"[()\s]+", " ", normalize(text)).strip()
+    key = normalize(text)
+    previous = None
+    while key != previous:
+        previous = key
+        key = _ATOM_IN_PARENTHESES.sub(r"\1", key)
+        opening = _trailing_group(key) if key.endswith(")") else None
+        if opening is not None and _BINDER_NOTATION_START.match(key, opening + 1):
+            key = f"{key[:opening]}{key[opening + 1 : -1]}"
+    return normalize(key)
 
 
 @dataclass
@@ -324,18 +348,12 @@ class ScopeTracker:
                 else:
                     # `omit [Fintype α]` selects by type among the instances
                     # declared so far; a later one of that type is untouched.
-                    instances = [b for b in self._binders() if b.is_instance]
-                    # The type as written, or failing that the same type
-                    # written with other grouping.
-                    for key in (normalize, _type_key):
-                        chosen = [
-                            binder.key
-                            for binder in instances
-                            if key(binder.type) == key(selector_type)
-                        ]
-                        if chosen:
-                            keys.update(chosen)
-                            break
+                    keys.update(
+                        binder.key
+                        for binder in self._binders()
+                        if binder.is_instance
+                        and _type_key(binder.type) == _type_key(selector_type)
+                    )
             frame.changes.append((kind, names, keys))
 
     def snapshot(self, namespace: str) -> ScopeSnapshot:
@@ -395,7 +413,7 @@ def _depth(text: str) -> int:
 
     Comments are not part of the name: ``namespace /- note -/ A.B`` opens two.
     """
-    words = COMMENT.sub(" ", text).split()
+    words = blank_comments(text).split()
     return len(words[1].split(".")) if len(words) > 1 else 1
 
 

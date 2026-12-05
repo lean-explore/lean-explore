@@ -193,3 +193,6 @@ class TestRejections:
         assert rejects_every_request(
             self._error(403, "No allowed providers: data policy")
         )
+        assert rejects_every_request(
+            self._error(403, "This API key is not allowed to access this model")
+        )

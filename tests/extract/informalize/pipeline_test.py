@@ -299,6 +299,28 @@ class TestInformalizeDeclarations:
 
         assert model.prompts["x"].count("Stored words.") == 1
 
+    @pytest.mark.parametrize(
+        ("source", "copies"),
+        [
+            ("/- Formerly a theorem. -/ /-- Stored words. -/ def x : Nat := 0", 1),
+            (
+                "@[simp, ext (a := b) [x]] /-- Stored words. -/ def x := 0",
+                1,
+            ),
+            ('initialize x : IO.Ref String ← IO.mkRef "/-- Stored words. -/"', 2),
+            ("def x := 0 /-- Stored words. -/ def y := 1", 2),
+        ],
+    )
+    async def test_which_doc_comment_is_the_declarations(
+        self, tmp_path, previous_runs, model, source, copies
+    ):
+        """Comments and attributes may come first; code may not."""
+        rows = [make_declaration("x", source_text=source, docstring="Stored words.")]
+
+        await _informalize(tmp_path, rows, model)
+
+        assert model.prompts["x"].count("Stored words.") == copies
+
     async def test_doc_comment_inside_an_interpolated_string(
         self, tmp_path, previous_runs, model
     ):

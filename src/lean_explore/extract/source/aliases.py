@@ -11,7 +11,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from lean_explore.extract.source.scope import COMMENT, ScopeSnapshot
+from lean_explore.extract.source.comments import blank_comments
+from lean_explore.extract.source.scope import ScopeSnapshot
 
 _ALIAS_TARGET = re.compile(
     r"\balias\s+(?:⟨[^⟩]*⟩|\S+)\s*:=\s*(?P<root>_root_\.)?"
@@ -62,22 +63,6 @@ def alias_note(name: str, target: str, reverse: bool | None) -> str:
     )
 
 
-_INNERMOST_COMMENT = re.compile(r"/-(?:(?!/-|-/)(?s:.))*-/")
-
-
-def _without_comments(text: str) -> str:
-    """Blank out comments, keeping every offset.
-
-    Block comments nest, so they are blanked from the inside out.
-    """
-    count = 1
-    while count:
-        text, count = _INNERMOST_COMMENT.subn(
-            lambda comment: " " * len(comment[0]), text
-        )
-    return COMMENT.sub(lambda comment: " " * len(comment[0]), text)
-
-
 def _pair_direction(declaration: dict[str, Any]) -> bool | None:
     """Say which implication a name of ``alias ⟨a, b⟩ := t`` is.
 
@@ -92,7 +77,7 @@ def _pair_direction(declaration: dict[str, Any]) -> bool | None:
     """
     text = declaration.get("text") or ""
     offset = declaration["selection"][0] - declaration["range"][0]
-    before_name = _without_comments(text)[
+    before_name = blank_comments(text)[
         : len(text.encode("utf-8")[:offset].decode("utf-8", "ignore"))
     ]
     pairs = list(_ALIAS_PAIR.finditer(before_name))
@@ -117,7 +102,7 @@ def _resolve(written: Written, lookup: Lookup) -> Written | None:
     innermost first, or at the root when it is written with ``_root_``.
     """
     declaration = written.declaration
-    match = _ALIAS_TARGET.search(_without_comments(declaration.get("text") or ""))
+    match = _ALIAS_TARGET.search(blank_comments(declaration.get("text") or ""))
     if match is None:
         return None
     target, rooted = match["target"], bool(match["root"])

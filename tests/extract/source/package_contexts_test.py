@@ -364,6 +364,11 @@ alias /- both -/ ⟨going, back⟩ := t
 alias ⟨/- outer /- inner -/ , -/ f, r⟩ := t
 theorem «a b» : True := trivial
 alias copy := «a b»
+alias ⟨
+  -- The forward direction uses `/-` openers.
+  ahead,
+  -- The reverse direction uses `-/` closers.
+  behind⟩ := t
 theorem lt : a < b := sorry
 @[to_dual gt'] alias lt' := lt
 @[to_additive my_add] theorem m_two : (2 : M) = 2 := rfl
@@ -426,6 +431,8 @@ def test_real_parser_resolves_aliases(tmp_path):
     assert "forward implication" in by_name["N.going"].note
     assert "reverse implication" in by_name["N.back"].note
     assert "forward implication" in by_name["N.f"].note
+    assert "forward implication" in by_name["N.ahead"].note
+    assert "reverse implication" in by_name["N.behind"].note
     assert "another name for `N.«a b»`" in by_name["N.copy"].note
     # A constant generated from an alias shows what the alias stands for.
     assert by_name["N.gt'"].statement == by_name["N.lt"].statement

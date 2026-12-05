@@ -48,6 +48,8 @@ from lean_explore.extract.informalize.prompt import (
 )
 from lean_explore.extract.informalize.statement import statement_text
 from lean_explore.extract.informalize.terms import TermIndex, parse_dependencies
+from lean_explore.extract.source.comments import blank_comments, comment_spans
+from lean_explore.extract.source.scope import mask_strings
 from lean_explore.models import (
     Declaration,
     InformalizationInput,
@@ -71,12 +73,7 @@ Eight to sixteen measured as accurate as one per request with a model that
 follows the output format, at a fraction of the cost.
 """
 
-_DOC_COMMENT = re.compile(r"/--(.*?)-/", re.DOTALL)
-
-_DECLARATION_KEYWORD = re.compile(
-    r"\b(?:def|theorem|lemma|instance|abbrev|structure|class|inductive|axiom"
-    r"|opaque|alias|example)\b"
-)
+_INNERMOST_BRACKETS = re.compile(r"\[[^\[\]]*\]")
 
 Contexts = dict[str, tuple[str, str | None]]
 """Statement context and note of each declaration that has one, by name."""
@@ -111,6 +108,28 @@ async def _ensure_fingerprint_table(session: AsyncSession) -> None:
     await session.commit()
 
 
+def _own_doc_comment(statement: str) -> str:
+    """Find the doc comment that documents a declaration.
+
+    Args:
+        statement: The declaration's source.
+
+    Returns:
+        The first doc comment, if only attributes and other comments stand
+        before it; otherwise nothing. ``/-- … -/`` inside a string literal or
+        after the declaration has begun is not its doc comment.
+    """
+    code = mask_strings(blank_comments(statement))
+    for start, end in comment_spans(statement):
+        if not statement.startswith("/--", start):
+            continue
+        before = code[:start]
+        while _INNERMOST_BRACKETS.search(before):
+            before = _INNERMOST_BRACKETS.sub("", before)
+        return statement[start + 3 : end - 2] if not before.strip("@ \n\t") else ""
+    return ""
+
+
 def _statement(source_text: str, docstring: str | None) -> str:
     """Write what is shown for a declaration without a statement context.
 
@@ -119,15 +138,10 @@ def _statement(source_text: str, docstring: str | None) -> str:
     """
     statement = statement_text(source_text)
     documentation = " ".join((docstring or "").split())
-    # Only a doc comment counts: the words can also occur in the code itself.
-    # A doc comment stands before the declaration it documents, so
-    # `/-- … -/` after the declaration has begun is inside a string literal.
-    comments = [
-        " ".join(comment[1].split())
-        for comment in _DOC_COMMENT.finditer(statement)
-        if not _DECLARATION_KEYWORD.search(statement[: comment.start()])
-    ]
-    if documentation and not any(documentation in comment for comment in comments):
+    # Only the declaration's doc comment counts: the words can also occur in
+    # the code itself.
+    comment = " ".join(_own_doc_comment(statement).split())
+    if documentation and documentation not in comment:
         return f"/-- {(docstring or '').strip()} -/\n{statement}"
     return statement
 
