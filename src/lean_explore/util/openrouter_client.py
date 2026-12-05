@@ -28,7 +28,7 @@ _MODEL_REJECTED = re.compile(
 )
 
 _ACCOUNT_REFUSED = re.compile(
-    r"region|country|allowlist|allow list|not allowed|data policy|privacy"
+    r"region|country|allowlist|allow list|data policy|privacy"
     r"|provider.{0,40}(?:restrict|ignored|disabled)|key.{0,40}(?:disabled|limit)",
     re.IGNORECASE,
 )

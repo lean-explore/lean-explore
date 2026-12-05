@@ -23,18 +23,21 @@ inside the statement (``∀ i``, ``fun i ↦``, ``∑ i ∈ s``) is not a mentio
 the section variable of the same name within the region that binds it.
 """
 
-import re
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from lean_explore.extract.source.aliases import (
+    Lookup,
+    Written,
+    alias_note,
+    alias_target,
+)
 from lean_explore.extract.source.free_names import free_names, mentioned_names
 from lean_explore.extract.source.generated_notes import generated_note
 from lean_explore.extract.source.scope import (
     CLOSING,
-    COMMENT,
     OPENING,
     Binder,
     ScopeSnapshot,
@@ -49,15 +52,6 @@ _PROVED_KINDS = frozenset({"theorem", "lemma"})
 
 _MAX_STATEMENT_CHARACTERS = 6000
 """A longer definition body is cut; the model is told so by the ellipsis."""
-
-_ALIAS_TARGET = re.compile(
-    r"\balias\s+(?:⟨[^⟩]*⟩|\S+)\s*:=\s*(?P<root>_root_\.)?(?P<target>[^\s⟩)]+)"
-)
-"""The right-hand side of an alias command. An attribute before the command
-may hold a ``:=`` of its own, as ``@[deprecated (since := "…")]`` does."""
-
-_ALIAS_PAIR = re.compile(r"\balias\s+⟨")
-"""The start of ``alias ⟨forward, reverse⟩ := target``."""
 
 
 @dataclass(frozen=True)
@@ -243,136 +237,9 @@ def _scope_for(
     return ScopeSnapshot("", [], [], frozenset(), frozenset())
 
 
-@dataclass(frozen=True)
-class _Written:
-    """A declaration the source states itself, with where it stands."""
-
-    declaration: dict[str, Any]
-    scope: ScopeSnapshot
-    statement: str
-    note: str | None = None
-    """For a generated constant, which stands here with its parent's
-    statement: how it differs from that statement."""
-
-    file: int = 0
-    """Position of the file it is declared in, whose private declarations
-    its own references may name."""
-
-
-def _alias_note(name: str, target: str, reverse: bool | None) -> str:
-    """Explain an alias of another declaration.
-
-    Args:
-        name: The alias.
-        target: The declaration it stands for.
-        reverse: For a name that ``alias ⟨a, b⟩ := t`` introduces, whether it
-            is the reverse implication; None for a plain alias.
-    """
-    if reverse is None:
-        return f"`{name}` is another name for `{target}`, the declaration shown."
-    direction = (
-        "the reverse implication, from its right-hand side to its left-hand side"
-        if reverse
-        else "the forward implication, from its left-hand side to its right-hand side"
-    )
-    return (
-        f"`{name}` is one direction of the equivalence `{target}`, the "
-        f"declaration shown: {direction}."
-    )
-
-
-def _without_comments(text: str) -> str:
-    """Blank out comments, keeping every offset."""
-    return COMMENT.sub(lambda comment: " " * len(comment[0]), text)
-
-
-def _pair_direction(declaration: dict[str, Any]) -> bool | None:
-    """Say which implication a name of ``alias ⟨a, b⟩ := t`` is.
-
-    The parser reports one declaration per name, each with the place its own
-    name is written. Names are told apart by that place and not by their
-    spelling, which namespaces and ``_root_`` change. Comments, which may
-    quote another alias, are not read.
-
-    Returns:
-        True for the reverse implication, False for the forward one, and None
-        for an alias that is not written with a pair.
-    """
-    text = declaration.get("text") or ""
-    offset = declaration["selection"][0] - declaration["range"][0]
-    before_name = _without_comments(text)[
-        : len(text.encode("utf-8")[:offset].decode("utf-8", "ignore"))
-    ]
-    pairs = list(_ALIAS_PAIR.finditer(before_name))
-    if not pairs:
-        return None
-    return "," in before_name[pairs[-1].end() :]
-
-
-Lookup = Callable[[int, str], "_Written | None"]
-"""Finds the declaration that a name resolved in a given file refers to."""
-
-
-def _resolve(written: _Written, lookup: Lookup) -> _Written | None:
-    """Find the declaration that the right-hand side of an alias names.
-
-    The parser resolves the right-hand side by Lean's lookup rules, but it
-    reports every name the command mentions: for ``alias a := S.mk.injEq`` it
-    also reports ``S.mk``. Only a reference that is the whole right-hand side
-    is the target. The parser does not resolve a name that an attribute
-    derives, such as the ``add_zero`` that a bare ``@[to_additive]`` makes of
-    ``mul_one``; such a target is looked for in the alias's namespaces,
-    innermost first, or at the root when it is written with ``_root_``.
-    """
-    declaration = written.declaration
-    match = _ALIAS_TARGET.search(_without_comments(declaration.get("text") or ""))
-    if match is None:
-        return None
-    target, rooted = match["target"], bool(match["root"])
-    for reference in declaration.get("references") or []:
-        whole = reference == target or (not rooted and reference.endswith(f".{target}"))
-        entry = lookup(written.file, reference) if whole else None
-        if entry is not None:
-            return entry
-    namespace = written.scope.namespace
-    parts = namespace.split(".") if namespace and not rooted else []
-    for depth in range(len(parts), -1, -1):
-        entry = lookup(written.file, ".".join([*parts[:depth], target]))
-        if entry is not None and entry.note is not None:
-            return entry
-    return None
-
-
-def _alias_target(
-    written: _Written, lookup: Lookup
-) -> tuple[_Written | None, bool | None]:
-    """Find the declaration an alias stands for, following alias chains.
-
-    Each step is resolved in the file of the alias it starts from, so a
-    private declaration is found only from its own file.
-
-    Returns:
-        The final target, and the direction that a paired alias anywhere on
-        the chain selects (see ``_pair_direction``).
-    """
-    target = None
-    reverse = None
-    current = written
-    seen = {id(written)}
-    while current.declaration["kind"] == "alias" and current.note is None:
-        found = _resolve(current, lookup)
-        if found is None or id(found) in seen:
-            break
-        if reverse is None:
-            reverse = _pair_direction(current.declaration)
-        seen.add(id(found))
-        target = current = found
-    return target, reverse
-
-
 def _file_written(
     parser: ModuleType, path: Path, declarations: list[dict[str, Any]], file: int
-) -> dict[int, _Written]:
+) -> dict[int, Written]:
     """Resolve the statement of each declaration written in one file.
 
     Returns:
@@ -387,21 +254,21 @@ def _file_written(
     for declaration in declarations:
         if not declaration["generated"]:
             scope = _scope_for(scopes, declaration)
-            written[declaration["index"]] = _Written(
+            written[declaration["index"]] = Written(
                 declaration, scope, resolved_statement(declaration, scope), None, file
             )
     return written
 
 
 def _named(
-    declarations: list[dict[str, Any]], written: dict[int, _Written]
-) -> dict[str, _Written]:
+    declarations: list[dict[str, Any]], written: dict[int, Written]
+) -> dict[str, Written]:
     """Index a file's named declarations, the first of each name.
 
     A generated constant stands with the statement of the declaration it is
     generated from and a note saying how it differs.
     """
-    named: dict[str, _Written] = {}
+    named: dict[str, Written] = {}
     for declaration in declarations:
         name = declaration["name"]
         if not name:
@@ -414,7 +281,7 @@ def _named(
             note = generated_note(
                 name, declaration["origin"], parent.declaration["name"]
             )
-            entry = _Written(
+            entry = Written(
                 declaration, parent.scope, parent.statement, note, parent.file
             )
             named.setdefault(name, entry)
@@ -422,7 +289,7 @@ def _named(
 
 
 def _context(
-    declaration: dict[str, Any], written: dict[int, _Written], lookup: Lookup
+    declaration: dict[str, Any], written: dict[int, Written], lookup: Lookup
 ) -> StatementContext | None:
     """Write the statement context of one named declaration."""
     name = declaration["name"]
@@ -433,7 +300,7 @@ def _context(
         note = generated_note(name, declaration["origin"], parent.declaration["name"])
         # `@[to_dual b] alias a := t`: the parent is an alias, and what it
         # states is the statement of `t`.
-        stated, _ = _alias_target(parent, lookup)
+        stated, _ = alias_target(parent, lookup)
         if stated is None:
             return StatementContext(parent.statement, note)
         return StatementContext(
@@ -442,10 +309,10 @@ def _context(
             f"`{stated.declaration['name']}`, the declaration shown.",
         )
     own = written[declaration["index"]]
-    target, reverse = _alias_target(own, lookup)
+    target, reverse = alias_target(own, lookup)
     if target is None:
         return StatementContext(own.statement)
-    note = _alias_note(name, target.declaration["name"], reverse)
+    note = alias_note(name, target.declaration["name"], reverse)
     if target.note:
         # The target is itself generated: say both steps.
         note = f"{note} {target.note}"
@@ -478,14 +345,14 @@ def statement_contexts(
         _named(declarations, in_file)
         for declarations, in_file in zip(parsed, written, strict=True)
     ]
-    public: dict[str, _Written] = {}
+    public: dict[str, Written] = {}
     for names in named:
         for name, entry in names.items():
             # A private declaration cannot be an alias target in another file.
             if "private" not in (entry.declaration.get("modifiers") or ()):
                 public.setdefault(name, entry)
 
-    def lookup(file: int, name: str) -> _Written | None:
+    def lookup(file: int, name: str) -> Written | None:
         return named[file].get(name) or public.get(name)
 
     contexts = []

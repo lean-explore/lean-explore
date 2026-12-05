@@ -349,6 +349,42 @@ class TestProcessGroups:
 
         assert written == ([] if write_fails else ["Good"])
 
+    async def test_cancelled_run_returns_after_its_write(self, tmp_path, monkeypatch):
+        """Cancelling the run, even twice, does not leave a write behind."""
+        writing = asyncio.Event()
+        finished = []
+
+        async def store(session, results):
+            writing.set()
+            await asyncio.sleep(0.05)
+            finished.append(len(results))
+
+        class Generator:
+            async def generate(self, prompt):
+                if "Declaration name: Slow" in prompt:
+                    await asyncio.sleep(1)
+                return "Text."
+
+        monkeypatch.setattr(generation, "store_informalizations", store)
+        run = asyncio.create_task(
+            self._process(
+                tmp_path,
+                Generator(),
+                ["Good", "Slow"],
+                concurrent=2,
+                commit_batch_size=1,
+            )
+        )
+        await writing.wait()
+        run.cancel()
+        await asyncio.sleep(0)
+        run.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await run
+
+        assert finished == [1]
+
     async def test_failure_to_keep_does_not_hide_the_provider_failure(
         self, tmp_path, monkeypatch, caplog
     ):

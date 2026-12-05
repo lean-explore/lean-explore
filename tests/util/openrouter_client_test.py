@@ -179,6 +179,12 @@ class TestRejections:
         )
         assert not is_rejection(openai.APIStatusError("no", response=plain, body=body))
 
+    def test_refused_prompt_concerns_that_prompt(self):
+        """A content-policy 403 is about one prompt."""
+        refused = self._error(403, "This prompt is not allowed by the content policy")
+
+        assert not rejects_every_request(refused)
+
     def test_refused_account_ends_the_run(self):
         """A 403 about the account concerns every request."""
         assert rejects_every_request(

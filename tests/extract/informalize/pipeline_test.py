@@ -286,6 +286,19 @@ class TestInformalizeDeclarations:
 
         assert f"/-- Stored words. -/\n{source}" in model.prompts["message"]
 
+    async def test_doc_comment_after_an_attribute_with_a_string(
+        self, tmp_path, previous_runs, model
+    ):
+        """A quote in an attribute before the doc comment changes nothing."""
+        source = (
+            '@[deprecated (since := "2026-01-01")]\n/-- Stored words. -/\ndef x := 0'
+        )
+        rows = [make_declaration("x", source_text=source, docstring="Stored words.")]
+
+        await _informalize(tmp_path, rows, model)
+
+        assert model.prompts["x"].count("Stored words.") == 1
+
     async def test_doc_comment_inside_an_interpolated_string(
         self, tmp_path, previous_runs, model
     ):

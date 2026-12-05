@@ -73,6 +73,11 @@ follows the output format, at a fraction of the cost.
 
 _DOC_COMMENT = re.compile(r"/--(.*?)-/", re.DOTALL)
 
+_DECLARATION_KEYWORD = re.compile(
+    r"\b(?:def|theorem|lemma|instance|abbrev|structure|class|inductive|axiom"
+    r"|opaque|alias|example)\b"
+)
+
 Contexts = dict[str, tuple[str, str | None]]
 """Statement context and note of each declaration that has one, by name."""
 
@@ -115,12 +120,12 @@ def _statement(source_text: str, docstring: str | None) -> str:
     statement = statement_text(source_text)
     documentation = " ".join((docstring or "").split())
     # Only a doc comment counts: the words can also occur in the code itself.
-    # A doc comment stands before the declaration, so `/-- … -/` after a
-    # quote is inside a string literal and not a comment.
+    # A doc comment stands before the declaration it documents, so
+    # `/-- … -/` after the declaration has begun is inside a string literal.
     comments = [
         " ".join(comment[1].split())
         for comment in _DOC_COMMENT.finditer(statement)
-        if '"' not in statement[: comment.start()]
+        if not _DECLARATION_KEYWORD.search(statement[: comment.start()])
     ]
     if documentation and not any(documentation in comment for comment in comments):
         return f"/-- {(docstring or '').strip()} -/\n{statement}"

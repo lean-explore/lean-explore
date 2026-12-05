@@ -91,13 +91,15 @@ _PERMANENT_FAILURE = re.compile(
 """What a command-line tool says when it rejects the credential, the model or
 the request itself, which no retry can fix."""
 
-_TRANSIENT_FAILURE = re.compile(
-    r"\b5\d\d\b|temporar|unavailable|time[d ]? ?out|rate.?limit|overloaded"
-    r"|reconnect|try again|retry",
+_SERVER_FAILURE = re.compile(
+    r"\b5\d\d\b|temporar|unavailable|time[d ]? ?out|rate.?limit|overloaded",
     re.IGNORECASE,
 )
 """What marks a failure as passing, whatever else the message mentions: a
 server error, a timeout, a rate limit."""
+
+_RETRY_NOTICE = re.compile(r"reconnect|try again|retry", re.IGNORECASE)
+"""What a tool prints while it is still trying."""
 
 
 class ProviderConfigurationError(RuntimeError):
@@ -117,12 +119,14 @@ def check_permanent_failure(provider: str, message: str) -> None:
     """
     # The last line that says anything decides: a tool reports its retries
     # before the error it gives up on.
+    if _SERVER_FAILURE.search(message):
+        return
     telling = [
         line
         for line in message.splitlines()
-        if _TRANSIENT_FAILURE.search(line) or _PERMANENT_FAILURE.search(line)
+        if _RETRY_NOTICE.search(line) or _PERMANENT_FAILURE.search(line)
     ]
-    if telling and not _TRANSIENT_FAILURE.search(telling[-1]):
+    if telling and not _RETRY_NOTICE.search(telling[-1]):
         raise ProviderConfigurationError(
             f"{provider} rejected the request: {message.strip()[-300:]}"
         )

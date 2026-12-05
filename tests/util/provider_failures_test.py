@@ -78,6 +78,13 @@ class TestPermanentFailures:
         with pytest.raises(ProviderConfigurationError):
             check_permanent_failure("claude", "Credit balance too low")
 
+    def test_server_failure_on_another_line(self):
+        """A server error is passing whatever the lines after it mention."""
+        check_permanent_failure(
+            "codex",
+            "HTTP 503 Service Unavailable\nAuthentication service gave no response.",
+        )
+
     def test_claude_model_diagnostic(self):
         """Claude's message about a model it cannot use is permanent."""
         message = (

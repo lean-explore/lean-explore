@@ -11,6 +11,7 @@ prepared than can be sent, and a failure in one worker stops the others.
 """
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
@@ -314,8 +315,12 @@ class InformalizationRun:
         try:
             await asyncio.shield(write)
         except asyncio.CancelledError:
-            # Cancelled from outside: the write itself goes on to its end.
-            await asyncio.wait([write])
+            # Cancelled from outside: the write itself goes on to its end,
+            # and the run does not return before it has, however often the
+            # run is cancelled meanwhile.
+            while not write.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait([write])
             if write.exception() is None:
                 self.processed += len(batch)
             else:

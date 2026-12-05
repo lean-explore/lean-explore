@@ -324,12 +324,18 @@ class ScopeTracker:
                 else:
                     # `omit [Fintype α]` selects by type among the instances
                     # declared so far; a later one of that type is untouched.
-                    keys.update(
-                        binder.key
-                        for binder in self._binders()
-                        if binder.is_instance
-                        and _type_key(binder.type) == _type_key(selector_type)
-                    )
+                    instances = [b for b in self._binders() if b.is_instance]
+                    # The type as written, or failing that the same type
+                    # written with other grouping.
+                    for key in (normalize, _type_key):
+                        chosen = [
+                            binder.key
+                            for binder in instances
+                            if key(binder.type) == key(selector_type)
+                        ]
+                        if chosen:
+                            keys.update(chosen)
+                            break
             frame.changes.append((kind, names, keys))
 
     def snapshot(self, namespace: str) -> ScopeSnapshot:

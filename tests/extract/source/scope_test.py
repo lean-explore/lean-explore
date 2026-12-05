@@ -167,6 +167,14 @@ class TestScopeTracker:
 
         assert tracker.snapshot("").omitted_positions == {0}
 
+    def test_omit_prefers_the_type_as_written(self):
+        """Grouping is ignored only when no instance has the type as written."""
+        tracker = ScopeTracker()
+        tracker.apply("variable", "variable [Tag (1 + (2 * 3))] [Tag ((1 + 2) * 3)]")
+        tracker.apply("omit", "omit [Tag (1 + (2 * 3))]")
+
+        assert tracker.snapshot("").omitted_positions == {0}
+
     def test_omit_by_type_undoes_include_by_name(self):
         """`include i` then `omit [C]` leaves `i` neither included nor kept."""
         tracker = ScopeTracker()
