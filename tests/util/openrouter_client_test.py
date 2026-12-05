@@ -202,6 +202,27 @@ class TestRejections:
         )
 
         assert rejects_every_request(error)
+        nested = openai.APIStatusError(
+            "no",
+            response=httpx.Response(403, request=request),
+            body={"error": {"metadata": {"limit_source": "api_key"}}},
+        )
+        assert rejects_every_request(nested)
+
+    def test_refusal_that_quotes_the_word_budget(self):
+        """What a refusal quotes from the prompt decides nothing."""
+        request = httpx.Request("POST", "https://x")
+        body = {"metadata": {"flagged_input": "our budget", "label": "Budget"}}
+        error = openai.APIStatusError(
+            "Input was flagged by moderation",
+            response=httpx.Response(403, request=request),
+            body=body,
+        )
+
+        assert not rejects_every_request(error)
+        assert not rejects_every_request(
+            self._error(403, "Filter: Confidential Budget")
+        )
 
     def test_refused_account_ends_the_run(self):
         """A 403 about the account concerns every request."""

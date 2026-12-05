@@ -35,9 +35,6 @@ _ACCOUNT_REFUSED = re.compile(
 )
 """What a 403 says when it refuses the account, not the prompt."""
 
-_BUDGET_EXHAUSTED = re.compile(r"budget|limit_source|spending limit", re.IGNORECASE)
-"""What a 403 says when a key's or a workspace's budget is used up."""
-
 _PROMPT_REFUSED = re.compile(
     r"content.?policy|moderation|guardrail|flagged|\bprompt\b", re.IGNORECASE
 )
@@ -63,7 +60,23 @@ def is_rejection(error: BaseException) -> bool:
 
 def _is_passing_limit(error: openai.APIStatusError) -> bool:
     """Whether a spending-limit response says to try again."""
-    return "retry-after" in error.response.headers or "in_flight" in _details(error)
+    return "retry-after" in error.response.headers or "in_flight" in _limit_source(
+        error
+    )
+
+
+def _limit_source(error: openai.APIStatusError) -> str:
+    """Name the budget that a response says is used up, if it names one.
+
+    OpenRouter reports it in ``error.metadata.limit_source``. Only that field
+    is read: the text of a refusal may quote the prompt, which can say
+    anything.
+    """
+    body = error.body if isinstance(error.body, dict) else {}
+    inner = body.get("error")
+    metadata = (inner if isinstance(inner, dict) else body).get("metadata")
+    source = metadata.get("limit_source") if isinstance(metadata, dict) else None
+    return source if isinstance(source, str) else ""
 
 
 def _details(error: openai.APIStatusError) -> str:
@@ -93,7 +106,7 @@ def rejects_every_request(error: BaseException) -> bool:
     if error.status_code == 403:
         # An exhausted budget blocks every request until it resets. Otherwise
         # a refusal that names the prompt or its content is about that prompt.
-        if _BUDGET_EXHAUSTED.search(details):
+        if _limit_source(error):
             return True
         return not _PROMPT_REFUSED.search(details) and bool(
             _ACCOUNT_REFUSED.search(details)
