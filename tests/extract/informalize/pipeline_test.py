@@ -273,6 +273,19 @@ class TestInformalizeDeclarations:
 
         assert "/-- zero -/\ndef zero : Nat := 0" in model.prompts["zero"]
 
+    async def test_doc_comment_inside_a_string_is_not_one(
+        self, tmp_path, previous_runs, model
+    ):
+        """A string that looks like a doc comment does not hide the docstring."""
+        source = 'def message : String := "/-- Stored words. -/"'
+        rows = [
+            make_declaration("message", source_text=source, docstring="Stored words.")
+        ]
+
+        await _informalize(tmp_path, rows, model)
+
+        assert f"/-- Stored words. -/\n{source}" in model.prompts["message"]
+
     async def test_group_mates_do_not_change_a_fingerprint(
         self, tmp_path, previous_runs, model
     ):

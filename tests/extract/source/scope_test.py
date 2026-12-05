@@ -146,6 +146,31 @@ class TestScopeTracker:
         assert snapshot.included == {"h"}
         assert snapshot.omitted == {"k"}
 
+    def test_omit_selects_among_the_instances_declared_so_far(self):
+        """One of two instances of a type, and none declared afterwards."""
+        tracker = ScopeTracker()
+        tracker.apply("variable", "variable [i : C] [j : C]")
+        tracker.apply("omit", "omit [i : C]")
+        assert tracker.snapshot("").omitted_positions == {0}
+
+        tracker = ScopeTracker()
+        tracker.apply("variable", "variable [i : C]")
+        tracker.apply("omit", "omit [C]")
+        tracker.apply("variable", "variable [j : C]")
+        assert tracker.snapshot("").omitted_positions == {0}
+
+    def test_omit_by_type_undoes_include_by_name(self):
+        """`include i` then `omit [C]` leaves `i` neither included nor kept."""
+        tracker = ScopeTracker()
+        tracker.apply("variable", "variable [i : C]")
+        tracker.apply("include", "include i")
+        tracker.apply("omit", "omit [C]")
+
+        snapshot = tracker.snapshot("")
+
+        assert snapshot.included == frozenset()
+        assert snapshot.omitted_positions == {0}
+
     def test_instances_are_omitted_by_type_or_by_name(self):
         """`omit [T]` selects by type, `omit [i : T]` and `omit i` by name."""
         tracker = ScopeTracker()
@@ -212,6 +237,33 @@ class TestWrappers:
         assert scopes["u"].opens == []
         assert list(scopes) == ["t", "u"]
 
+    def test_scope_command_wrapped_by_an_option_changes_nothing(self):
+        """`set_option … in open Nat` opens nothing for what follows."""
+        scopes = _scopes_by_name(
+            [
+                ("set_option", "set_option maxHeartbeats 100 in"),
+                ("open", "open Nat"),
+                ("declaration", "theorem after : True := trivial"),
+            ]
+        )
+
+        assert scopes["after"].opens == []
+
+    def test_comment_in_a_namespace_command(self):
+        """`namespace /- note -/ A.B` opens two scopes, as `end A.B` closes."""
+        scopes = _scopes_by_name(
+            [
+                ("variable", "variable (m : Nat)"),
+                ("section", "section"),
+                ("variable", "variable (k : Nat)"),
+                ("namespace", "namespace /- note -/ A.B"),
+                ("end", "end A.B"),
+                ("declaration", "theorem inside : True := trivial"),
+            ]
+        )
+
+        assert _rendered(scopes["inside"].binders) == "(m : Nat) (k : Nat)"
+
     def test_wrapped_scope_command_ends_with_its_wrapper(self):
         """`include n in open Nat` leaves neither `n` included nor Nat open."""
         scopes = _scopes_by_name(
@@ -271,6 +323,12 @@ class TestWrappers:
         assert scopes["c"].included == frozenset()
         assert _rendered(scopes["c"].binders) == "(h : True) (k : True)"
         assert scopes["d"].binders == []
+
+
+def test_raw_strings_are_strings():
+    """A raw string may hold quotes; its contents are kept and masked whole."""
+    assert normalize('M  r#"a  "b"#   x') == 'M r#"a  "b"# x'
+    assert mask_strings('f r#"( " ["# (x)') == 'f "        " (x)'
 
 
 def test_normalize_keeps_whitespace_inside_strings():

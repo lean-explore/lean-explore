@@ -19,15 +19,21 @@ model only answers the prompt.
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
+import signal
 import tempfile
 from collections.abc import Sequence
 from typing import Any, Protocol
 
 from tenacity import RetryError
 
-from lean_explore.util.openrouter_client import PERMANENT_API_ERRORS, OpenRouterClient
+from lean_explore.util.openrouter_client import (
+    OpenRouterClient,
+    is_rejection,
+    rejects_every_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,11 +82,20 @@ _PERMANENT_FAILURE = re.compile(
     r"unauthori[sz]ed|authenticat|not logged in|log ?in required|/login|api key"
     r"|invalid_request_error|unsupported value|permission denied|forbidden"
     r"|model\b.{0,80}\b(?:not found|not supported|does not exist|unknown)"
-    r"|(?:unknown|invalid|unsupported) model",
+    r"|(?:unknown|invalid|unsupported) model|issue with the selected model"
+    r"|may not exist or you may not have access",
     re.IGNORECASE,
 )
 """What a command-line tool says when it rejects the credential, the model or
 the request itself, which no retry can fix."""
+
+_TRANSIENT_FAILURE = re.compile(
+    r"\b5\d\d\b|temporar|unavailable|time[d ]? ?out|rate.?limit|overloaded"
+    r"|reconnect|try again|retry",
+    re.IGNORECASE,
+)
+"""What marks a failure as passing, whatever else the message mentions: a
+server error, a timeout, a rate limit."""
 
 
 class ProviderConfigurationError(RuntimeError):
@@ -98,6 +113,8 @@ def check_permanent_failure(provider: str, message: str) -> None:
         ProviderConfigurationError: If the message names a rejected
             credential, model or request.
     """
+    if _TRANSIENT_FAILURE.search(message):
+        return
     if _PERMANENT_FAILURE.search(message):
         raise ProviderConfigurationError(
             f"{provider} rejected the request: {message.strip()[-300:]}"
@@ -147,9 +164,13 @@ class OpenRouterGenerator:
     async def generate(self, prompt: str) -> str | None:
         """Answer a prompt with one chat completion.
 
+        Returns:
+            The answer, or None if there is none or OpenRouter refused this
+            prompt, as a guardrail does.
+
         Raises:
-            ProviderConfigurationError: If OpenRouter rejects the credential
-                or the model.
+            ProviderConfigurationError: If OpenRouter rejects the credential,
+                the account's credits or the model.
         """
         options: dict[str, Any] = {}
         if self.reasoning_effort is not None:
@@ -161,16 +182,19 @@ class OpenRouterGenerator:
                 temperature=self.temperature,
                 **options,
             )
-        except (RetryError, *PERMANENT_API_ERRORS) as error:
+        except Exception as error:
             cause = (
                 error.last_attempt.exception()
                 if isinstance(error, RetryError)
                 else error
             )
-            if isinstance(cause, PERMANENT_API_ERRORS):
+            if cause is not None and rejects_every_request(cause):
                 raise ProviderConfigurationError(
                     f"OpenRouter rejected the request for {self.model}: {cause}"
                 ) from cause
+            if cause is not None and is_rejection(cause):
+                logger.warning("OpenRouter refused one request: %s", cause)
+                return None
             raise
         if response.choices and response.choices[0].message.content:
             return response.choices[0].message.content.strip()
@@ -202,6 +226,9 @@ async def run_command(command: Sequence[str], prompt: str) -> str | None:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            # Its own process group, so that the programs it starts, which
+            # hold the same pipes, can be stopped with it.
+            start_new_session=os.name == "posix",
         )
         try:
             output, errors = await asyncio.wait_for(
@@ -214,17 +241,34 @@ async def run_command(command: Sequence[str], prompt: str) -> str | None:
         finally:
             # Also reached when the request is cancelled, as on Ctrl-C: the
             # tool must not outlive the run.
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
+            await _stop(process)
     text = output.decode("utf-8", "replace")
     if process.returncode != 0:
-        # Codex reports a rejected request on standard output, as events.
-        tail = (errors.decode("utf-8", "replace").strip() or text.strip())[-600:]
-        check_permanent_failure(command[0], tail)
-        logger.warning("%s exited with %s: %s", command[0], process.returncode, tail)
+        # Codex reports a rejected request on standard output, as events,
+        # while standard error may hold an unrelated line.
+        tails = [errors.decode("utf-8", "replace").strip()[-600:], text.strip()[-600:]]
+        for tail in tails:
+            check_permanent_failure(command[0], tail)
+        logger.warning(
+            "%s exited with %s: %s",
+            command[0],
+            process.returncode,
+            tails[0] or tails[1],
+        )
         return None
     return text
+
+
+async def _stop(process: asyncio.subprocess.Process) -> None:
+    """Stop a tool and every program it started, then collect it."""
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    elif process.returncode is None:  # pragma: no cover - not POSIX
+        process.kill()
+    await process.wait()
 
 
 def _require_program(program: str, provider: str) -> None:
@@ -296,6 +340,7 @@ def parse_codex_events(output: str) -> str | None:
             was rejected for a reason that will repeat.
     """
     answer = None
+    failures = []
     for line in output.splitlines():
         if not line.startswith("{"):
             continue
@@ -305,14 +350,18 @@ def parse_codex_events(output: str) -> str | None:
             continue
         item = event.get("item") or {}
         if event.get("type") in ("error", "turn.failed"):
-            failure = event.get("message") or event.get("error") or ""
-            check_permanent_failure("codex", json.dumps(failure))
+            failures.append(event.get("message") or event.get("error") or "")
         if (
             event.get("type") == "item.completed"
             and item.get("type") == "agent_message"
         ):
             answer = item.get("text")
-    return answer.strip() if isinstance(answer, str) and answer.strip() else None
+    if isinstance(answer, str) and answer.strip():
+        # An error the tool recovered from, such as a reconnect, is no failure.
+        return answer.strip()
+    for failure in failures:
+        check_permanent_failure("codex", json.dumps(failure))
+    return None
 
 
 class ClaudeGenerator:

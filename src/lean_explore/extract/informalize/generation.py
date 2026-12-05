@@ -307,6 +307,21 @@ async def _work(
         await run.record(await run.informalize(group), progress)
 
 
+async def _keep_finished(run: InformalizationRun, progress: RunProgress) -> None:
+    """Write the descriptions already made when a run ends on a failure.
+
+    Nothing is written after a failed write, and a failure here does not
+    replace the one that ended the run.
+    """
+    if run._write_failed:
+        return
+    try:
+        async with run._store_lock:
+            await run.flush(progress)
+    except Exception:
+        logger.exception("Could not save the descriptions made before the failure")
+
+
 async def _process_groups(
     run: InformalizationRun, groups: Sequence[Sequence[Target]], progress: RunProgress
 ) -> None:
@@ -322,6 +337,7 @@ async def _process_groups(
         for worker in workers:
             worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
+        await _keep_finished(run, progress)
         raise
     async with run._store_lock:
         await run.flush(progress)

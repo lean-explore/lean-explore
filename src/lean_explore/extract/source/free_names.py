@@ -8,6 +8,7 @@ Lean code commonly uses.
 """
 
 import re
+from dataclasses import dataclass, field
 
 from lean_explore.extract.source.scope import (
     CLOSING,
@@ -54,15 +55,26 @@ def _closing(masked: str, position: int) -> int:
     return len(masked)
 
 
-def _until_comma(masked: str, position: int) -> int:
-    """Find the next comma outside brackets, or the end of the text."""
+def _binder_type_end(masked: str, position: int) -> int:
+    """Find where a binder's type ends: a comma or an arrow outside brackets."""
     depth = 0
     for index in range(position, len(masked)):
-        if masked[index] in OPENING:
+        character = masked[index]
+        if character in OPENING or character == "⟨":
             depth += 1
-        elif masked[index] in CLOSING:
+        elif character in CLOSING or character == "⟩":
             depth -= 1
-        elif masked[index] == "," and depth == 0:
+        elif depth == 0 and (character in ",↦" or masked.startswith("=>", index)):
+            return index
+    return len(masked)
+
+
+def _pattern_end(masked: str, position: int) -> int:
+    """Find the ``⟩`` that closes the ``⟨`` at a position."""
+    depth = 0
+    for index in range(position, len(masked)):
+        depth += (masked[index] == "⟨") - (masked[index] == "⟩")
+        if depth == 0:
             return index
     return len(masked)
 
@@ -108,14 +120,62 @@ def _group(inner: str, bracket: str, binding: bool, scope: set[str]) -> set[str]
     return free_names(inner, frozenset(scope)) if built is None else built
 
 
+@dataclass
+class _Scan:
+    """Where a scan of one bracketed region stands."""
+
+    scope: set[str]
+    """Names bound at this point."""
+
+    introduced: list[str] = field(default_factory=list)
+    """Names of the binder list being read, not yet bound."""
+
+    binding: bool = False
+    """Whether a binder list is being read."""
+
+    awaiting_comma: bool = False
+    """Whether a binder list that a predicate ended, as in ``∑ i ∈ s, …``,
+    still has its comma to come."""
+
+    angle_depth: int = 0
+    """Depth inside ``⟨…⟩``, whose commas separate nothing but components."""
+
+    def bind(self) -> None:
+        """Bind the names read so far."""
+        self.scope.update(self.introduced)
+        self.introduced = []
+
+
+def _punctuation(
+    scan: _Scan, masked: str, position: int, outer: frozenset[str]
+) -> None:
+    """Handle a character that is neither a name, a bracket nor a space."""
+    character = masked[position]
+    scan.angle_depth += (character == "⟨") - (character == "⟩")
+    ends_binders = character in ",↦" or masked.startswith("=>", position)
+    if scan.binding:
+        # A comma or an arrow ends the list; so does a predicate such as `∈`,
+        # whose comma is still to come.
+        scan.bind()
+        scan.binding = False
+        scan.awaiting_comma = not ends_binders
+    elif character == "," and scan.awaiting_comma:
+        scan.awaiting_comma = False
+    elif character == "," and scan.angle_depth <= 0:
+        # A comma that belongs to no binder separates terms, as in
+        # `(fun n => n, n)`: what the first one bound is no longer bound.
+        scan.scope = set(outer)
+
+
 def free_names(text: str, bound: frozenset[str] = frozenset()) -> set[str]:
     """Collect the names a term mentions without binding them itself.
 
     Binder notation (``∀``, ``∃``, ``fun``, ``∑`` and the like) and
     set-builder notation bind names from where they are introduced to the end
-    of the bracketed region they stand in, so in
-    ``n = n ∧ (∀ n : Nat, n = n)`` the first two ``n`` are free and the last
-    two are not. A binder's own type is read before its name is bound, so
+    of the term they stand in: the bracketed region, or the next comma that
+    separates terms. So in ``n = n ∧ (∀ n : Nat, n = n)`` the first two ``n``
+    are free and the last two are not, and in ``(fun n => n, n)`` the last
+    one is free. A binder's own type is read before its name is bound, so
     ``∀ (n : Fin n), …`` mentions the outer ``n``. A type ascription such as
     ``(n : Nat)`` binds nothing.
 
@@ -128,9 +188,7 @@ def free_names(text: str, bound: frozenset[str] = frozenset()) -> set[str]:
     """
     masked = mask_strings(text)
     free: set[str] = set()
-    scope = set(bound)
-    introduced: list[str] = []
-    binding = False
+    scan = _Scan(set(bound))
     position = 0
     while position < len(masked):
         character = masked[position]
@@ -138,28 +196,32 @@ def free_names(text: str, bound: frozenset[str] = frozenset()) -> set[str]:
         identifier = None if keyword else _IDENTIFIER.match(masked, position)
         if character in OPENING:
             end = _closing(masked, position)
-            free |= _group(text[position + 1 : end], character, binding, scope)
+            inner = text[position + 1 : end]
+            free |= _group(inner, character, scan.binding, scan.scope)
             position = end + 1
         elif keyword:
-            binding = True
+            scan.binding = True
             position = keyword.end()
         elif identifier:
             name = identifier[0].rstrip(".")
-            if binding:
-                introduced.append(name)
-            elif name.split(".")[0] not in scope:
+            if scan.binding:
+                scan.introduced.append(name)
+            elif name.split(".")[0] not in scan.scope:
                 free.update((name, name.split(".")[0]))
             position = identifier.end()
-        elif binding and character == ":":
+        elif scan.binding and character == "⟨":
+            # `fun ⟨a, b⟩ => …` binds the names of the pattern.
+            end = _pattern_end(masked, position)
+            scan.introduced += _IDENTIFIER.findall(masked[position:end])
+            position = end + 1
+        elif scan.binding and character == ":":
             # `∀ n : Fin n, …`: the type is read before `n` is bound.
-            end = _until_comma(masked, position + 1)
-            free |= free_names(text[position + 1 : end], frozenset(scope))
+            end = _binder_type_end(masked, position + 1)
+            free |= free_names(text[position + 1 : end], frozenset(scan.scope))
+            scan.bind()
             position = end
         else:
-            if binding and not character.isspace():
-                # A comma, an arrow or a predicate such as `∈` ends the list.
-                scope.update(introduced)
-                introduced = []
-                binding = False
+            if not character.isspace():
+                _punctuation(scan, masked, position, bound)
             position += 1
     return free

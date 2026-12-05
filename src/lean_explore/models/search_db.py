@@ -8,7 +8,7 @@ import struct
 
 from sqlalchemy import Connection, Integer, LargeBinary, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from sqlalchemy.schema import CreateTable
+from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlalchemy.types import TypeDecorator
 
 
@@ -54,6 +54,21 @@ def create_table_if_missing(connection: Connection, model: type[Base]) -> None:
     """
     table = Base.metadata.tables[model.__tablename__]
     connection.execute(CreateTable(table, if_not_exists=True))
+
+
+def create_schema(connection: Connection) -> None:
+    """Create every table and index that the database does not have yet.
+
+    Each statement is ``CREATE … IF NOT EXISTS``, so two processes preparing
+    one database cannot fail on each other.
+
+    Args:
+        connection: Connection to the database.
+    """
+    for table in Base.metadata.sorted_tables:
+        connection.execute(CreateTable(table, if_not_exists=True))
+        for index in sorted(table.indexes, key=lambda index: index.name or ""):
+            connection.execute(CreateIndex(index, if_not_exists=True))
 
 
 class StatementContext(Base):

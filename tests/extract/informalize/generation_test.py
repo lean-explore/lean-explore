@@ -390,6 +390,55 @@ class TestProcessGroups:
         assert processed == 7
         assert generator.max_active == 3
 
+    async def test_descriptions_made_before_a_provider_failure_are_kept(self, tmp_path):
+        """A run that the provider ends still writes what it had described."""
+
+        class Generator:
+            async def generate(self, prompt):
+                if "Declaration name: Bad" in prompt:
+                    raise ProviderConfigurationError("bad key")
+                return "Text."
+
+        engine = await create_database(
+            tmp_path / "lean_explore.db",
+            [make_declaration("Good"), make_declaration("Bad")],
+        )
+        stored = await load_by_name(engine)
+        groups = [[_target(name, stored[name].id)] for name in ("Good", "Bad")]
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            run = _run(Generator(), session, concurrent=1, commit_batch_size=20)
+            with pytest.raises(ProviderConfigurationError):
+                await process_groups(run, groups)
+
+        stored = await load_by_name(engine)
+        await engine.dispose()
+        assert stored["Good"].informalization == "Text."
+        assert stored["Bad"].informalization is None
+
+    async def test_failure_to_keep_does_not_hide_the_provider_failure(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        """The error that ended the run is the one raised."""
+        caplog.set_level("ERROR")
+
+        class Generator:
+            async def generate(self, prompt):
+                if "Declaration name: D1" in prompt:
+                    raise ProviderConfigurationError("bad key")
+                return "Text."
+
+        async def fail(session, results):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(generation, "store_informalizations", fail)
+
+        with pytest.raises(ProviderConfigurationError):
+            await self._process(
+                tmp_path, Generator(), ["D0", "D1"], concurrent=1, commit_batch_size=20
+            )
+
+        assert "Could not save" in caplog.text
+
     async def test_database_failure_stops_the_other_workers(
         self, tmp_path, monkeypatch
     ):

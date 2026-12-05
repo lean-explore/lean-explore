@@ -4,6 +4,7 @@ from lean_explore.extract.source.free_names import free_names, mentioned_names
 from lean_explore.extract.source.generated_notes import generated_note
 from lean_explore.extract.source.scope import ScopeSnapshot, parse_binders
 from lean_explore.extract.source.statement_context import (
+    _statement_mentions,
     resolved_statement,
     used_binders,
 )
@@ -63,6 +64,27 @@ class TestFreeNames:
     def test_already_bound_names_and_fields(self):
         """Outer bindings hide a name and fields read from it."""
         assert free_names("e.symm x + y.1", frozenset({"e"})) == {"x", "y.1", "y"}
+
+    def test_binding_ends_with_the_term(self):
+        """A comma that separates terms ends what the first one bound."""
+        assert free_names("(fun n => n, n)") == {"n"}
+        assert free_names("fun x : Nat => x") == {"Nat"}
+        assert free_names("fun x : Nat ↦ x + y") == {"Nat", "y"}
+        assert free_names("∑ i ∈ s, f i") == {"s", "f"}
+        assert free_names("∀ x y, ∃ z, x = y ∧ z = w") == {"w"}
+
+    def test_anonymous_constructors_and_patterns(self):
+        """Commas inside `⟨…⟩` separate nothing; a pattern binds its names."""
+        assert free_names("∃ x, ⟨x, h x⟩ = y") == {"h", "y"}
+        assert free_names("fun ⟨a, b⟩ => a + b + c") == {"c"}
+        assert free_names("fun ⟨a, b") == set()
+        assert free_names("∀ p : (α × ⟨β, γ⟩), p = q") == {"α", "β", "γ", "q"}
+
+    def test_type_and_body_are_separate_terms(self):
+        """A name the type binds is not bound in the body of a definition."""
+        mentions = _statement_mentions("def f : ∀ n : Nat, Nat", ":= fun _ => n")
+
+        assert "n" in mentions
 
     def test_brackets_inside_a_binder_type_and_a_set_builder(self):
         """Commas and bars inside brackets do not end a type or start a set."""

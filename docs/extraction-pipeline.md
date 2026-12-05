@@ -129,10 +129,12 @@ describes every declaration again. Raising `PROMPT_VERSION` in
 is the way to regenerate after changing the instructions.
 
 A request that fails is logged and its declarations are left without a
-description for the next run to pick up. A credential, model or request that
-the provider rejects ends the run at once, with any provider. A provider that
-answers none of the first few groups ends it too, once the groups already in
-flight have finished.
+description for the next run to pick up; that includes a single prompt the
+provider refuses, as a guardrail does. A rejected credential, exhausted
+credits, or a model or setting the provider does not have ends the run at
+once, with any provider. A provider that answers none of the first few groups
+ends it too, once the groups already in flight have finished. Descriptions
+made before a run ends this way are still written.
 
 ### Providers
 

@@ -5,25 +5,63 @@ types for easy integration.
 """
 
 import os
+import re
 
 import openai
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 from tenacity import (
     retry,
-    retry_if_not_exception_type,
+    retry_if_exception,
     stop_after_attempt,
     wait_exponential,
 )
 
-PERMANENT_API_ERRORS = (
-    openai.AuthenticationError,
-    openai.PermissionDeniedError,
-    openai.NotFoundError,
+_REJECTED_STATUSES = frozenset({400, 401, 402, 403, 404})
+"""Responses that the same request will get again: a malformed request, a
+bad credential, no credits, a blocked prompt, a model that does not exist."""
+
+_MODEL_REJECTED = re.compile(
+    r"not a valid model|model\b.{0,80}\b(?:not found|does not exist)"
+    r"|no endpoints found|unsupported value|not supported",
+    re.IGNORECASE,
 )
-"""Errors that sending the request again cannot fix: a bad or missing
-credential, an account that may not use the model, a model that does not
-exist. They are raised at once instead of being retried."""
+
+
+def is_rejection(error: BaseException) -> bool:
+    """Whether the API refused a request in a way that will repeat.
+
+    Args:
+        error: What a request raised.
+
+    Returns:
+        True for a response that sending the same request again would get
+        again. Such an error is raised at once instead of being retried.
+    """
+    return (
+        isinstance(error, openai.APIStatusError)
+        and error.status_code in _REJECTED_STATUSES
+    )
+
+
+def rejects_every_request(error: BaseException) -> bool:
+    """Whether a rejection is about the account or the model, not one prompt.
+
+    Args:
+        error: What a request raised.
+
+    Returns:
+        True for a bad credential (401), exhausted credits (402), and a model
+        or setting that does not exist (404, or 400 saying so). A blocked
+        prompt (403) or another malformed request (400) concerns that request
+        only.
+    """
+    if not is_rejection(error):
+        return False
+    assert isinstance(error, openai.APIStatusError)
+    if error.status_code in (401, 402, 404):
+        return True
+    return error.status_code == 400 and bool(_MODEL_REJECTED.search(str(error)))
 
 
 class OpenRouterClient:
@@ -46,7 +84,7 @@ class OpenRouterClient:
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=10),
-        retry=retry_if_not_exception_type(PERMANENT_API_ERRORS),
+        retry=retry_if_exception(lambda error: not is_rejection(error)),
     )
     async def generate(
         self,

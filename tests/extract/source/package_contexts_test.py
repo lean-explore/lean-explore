@@ -21,7 +21,10 @@ class FakeParser:
 
 
 def _declaration(index, name, kind, text, start, **fields):
+    written = text.find((name or "").split(".")[-1])
+    own_name = start + len(text[: max(written, 0)].encode("utf-8"))
     return {
+        "selection": [own_name, 0, 0, own_name, 0, 0],
         "index": index,
         "name": name,
         "kind": kind,
@@ -214,6 +217,14 @@ class TestStatementContexts:
         assert contexts[4].note is None
         assert contexts[5].note is None
 
+    def test_alias_without_a_target_keeps_its_own_source(self, tmp_path, monkeypatch):
+        """An alias the parser reports no target for, and that names none."""
+        bare = _declaration(0, "Ns.x", "alias", "alias x", 10, references=[])
+
+        [contexts] = _contexts(tmp_path, [("A.lean", [bare], {})], monkeypatch)
+
+        assert contexts[0].note is None
+
     def test_paired_alias_states_its_direction(self, tmp_path, monkeypatch):
         """Each name of `alias ⟨a, b⟩` is told which implication it is."""
         target = _declaration(0, "Ns.t", "theorem", "theorem t : p ↔ q := h", 10)
@@ -332,6 +343,77 @@ instance : Inhabited Nat := ⟨0⟩
 
 end Demo
 """
+
+
+ALIASES = """theorem t : a ↔ b := sorry
+namespace N
+alias ⟨rev, Fwd.rev⟩ := t
+alias w := Fwd.rev
+alias ⟨_, _root_.RC.rev⟩ := t
+private theorem p : True := trivial
+alias q := p
+@[to_additive] theorem m_one : (1 : M) = 1 := rfl
+alias zero := m_zero
+@[to_additive my_add] theorem m_two : (2 : M) = 2 := rfl
+alias named := my_add
+alias c1 := p
+alias c2 := c1
+alias c3 := c2
+alias c4 := c3
+alias c5 := c4
+alias c6 := c5
+alias c7 := c6
+alias c8 := c7
+alias c9 := c8
+end N
+section
+variable (m : Nat)
+include m
+namespace /- note -/ A.B
+end A.B
+set_option maxHeartbeats 100 in
+open Nat
+theorem keeps : True := trivial
+end
+"""
+
+
+def test_real_parser_resolves_aliases(tmp_path):
+    """With the bindings: alias directions, targets and chains."""
+    parser = pytest.importorskip("lean_source_parser")
+    path = tmp_path / "Aliases.lean"
+    path.write_text(ALIASES, encoding="utf-8")
+    parsed = parser.parse_files(
+        [str(path)], root=str(tmp_path), text=True, references=True
+    )
+
+    [contexts] = statement_contexts(parser, [path], parsed)
+    by_name = {
+        d["name"]: contexts[d["index"]] for d in parsed[0] if d["index"] in contexts
+    }
+
+    # A name that ends like both members is told apart by where it stands.
+    assert "forward implication" in by_name["N.rev"].note
+    assert "reverse implication" in by_name["N.Fwd.rev"].note
+    assert "reverse implication" in by_name["N.w"].note
+    assert "reverse implication" in by_name["RC.rev"].note
+    # A private target in the same file, and a long chain down to it.
+    assert by_name["N.q"].statement == "namespace N\ntheorem p : True"
+    assert by_name["N.c9"] == StatementContext(
+        "namespace N\ntheorem p : True",
+        "`N.c9` is another name for `N.p`, the declaration shown.",
+    )
+    # An alias of a generated constant shows the written statement and
+    # says both steps.
+    assert by_name["N.zero"].statement == by_name["N.m_one"].statement
+    assert by_name["N.named"].statement == by_name["N.m_two"].statement
+    assert "another name for `N.my_add`" in by_name["N.named"].note
+    assert by_name["N.zero"].note.startswith(
+        "`N.zero` is another name for `N.m_zero`, the declaration shown. "
+        "`N.m_zero` is not written in the source."
+    )
+    # A comment in `namespace … A.B` and an `open` wrapped by `set_option … in`.
+    assert by_name["keeps"].statement == ("variable (m : Nat)\ntheorem keeps : True")
 
 
 def test_real_parser_resolves_scope(tmp_path):

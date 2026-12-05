@@ -23,7 +23,7 @@ from lean_explore.extract.settings import (
     InformalizeSettings,
     PipelineSteps,
 )
-from lean_explore.models import Base
+from lean_explore.models import create_schema
 from lean_explore.util.logging import setup_logging
 
 logger = logging.getLogger(__name__)
@@ -111,7 +111,7 @@ async def _create_database_schema(engine: AsyncEngine) -> None:
     """
     logger.info("Creating database schema...")
     async with engine.begin() as connection:
-        await connection.run_sync(Base.metadata.create_all)
+        await connection.run_sync(create_schema)
     logger.info("Database schema created successfully")
 
 

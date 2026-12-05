@@ -12,6 +12,7 @@ binder groups, which is how Mathlib and most Lean code write it. Brackets
 inside string literals are not brackets.
 """
 
+import itertools
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,7 +29,12 @@ _FRAME_COMMANDS = ("namespace", "section", "mutual")
 _TRAILING_IN = re.compile(r"\sin$")
 """``include h in`` applies to the next declaration only."""
 
-_STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"')
+_STRING_LITERAL = re.compile(
+    r'''r(?P<hashes>#*)"(?s:.*?)"(?P=hashes)|"(?:\\.|[^"\\])*"'''
+)
+"""A string literal, ordinary or raw (``r"…"``, ``r#"…"#``)."""
+
+_COMMENT = re.compile(r"/-(?s:.*?)-/|--[^\n]*")
 
 
 def mask_strings(text: str) -> str:
@@ -59,6 +65,10 @@ class Binder:
     names: list[str]
     type: str
     bracket: str
+    key: int = field(default_factory=itertools.count().__next__)
+    """Identity of the declaration this binder comes from. It survives the
+    copies that merging makes, so ``omit`` can name one binder among several
+    of the same type."""
 
     @property
     def is_instance(self) -> bool:
@@ -149,9 +159,13 @@ def normalize(text: str) -> str:
 
     Whitespace inside a string literal is part of the type and is kept.
     """
-    pieces = re.split(f"({_STRING_LITERAL.pattern})", text)
-    for position in range(0, len(pieces), 2):
-        pieces[position] = re.sub(r"\s+", " ", pieces[position])
+    pieces = []
+    position = 0
+    for literal in _STRING_LITERAL.finditer(text):
+        pieces.append(re.sub(r"\s+", " ", text[position : literal.start()]))
+        pieces.append(literal[0])
+        position = literal.end()
+    pieces.append(re.sub(r"\s+", " ", text[position:]))
     return "".join(pieces).strip()
 
 
@@ -161,10 +175,10 @@ class ScopeFrame:
 
     binders: list[Binder] = field(default_factory=list)
     opens: list[str] = field(default_factory=list)
-    changes: list[tuple[str, list[str], list[str]]] = field(default_factory=list)
+    changes: list[tuple[str, list[str], set[int]]] = field(default_factory=list)
     """``include`` and ``omit`` commands in source order: the command, the
-    variable names it lists (bare, or as the name of a bracketed binder) and
-    the instance types it lists in brackets, normalised."""
+    variable names it lists, and the keys of the instances that an ``omit``
+    selects by type among the binders in force at that command."""
 
 
 @dataclass
@@ -200,13 +214,18 @@ def merge_binders(declared: list[Binder]) -> list[Binder]:
     merged: list[Binder] = []
     for binder in declared:
         if binder.is_instance:
-            merged.append(Binder(list(binder.names), binder.type, binder.bracket))
+            merged.append(_copy(binder))
         elif binder.type:
             _drop_names(merged, set(binder.names))
-            merged.append(Binder(list(binder.names), binder.type, binder.bracket))
+            merged.append(_copy(binder))
         else:
             _rebracket(merged, binder)
     return merged
+
+
+def _copy(binder: Binder) -> Binder:
+    """Copy a binder, keeping its identity."""
+    return Binder(list(binder.names), binder.type, binder.bracket, binder.key)
 
 
 def _drop_names(merged: list[Binder], names: set[str]) -> None:
@@ -233,13 +252,15 @@ def _rebracket(merged: list[Binder], update: Binder) -> None:
         kept = [name for name in existing.names if name not in update.names]
         if kept:
             existing.names = kept
-            merged.insert(position, Binder(moved, existing.type, update.bracket))
+            merged.insert(
+                position, Binder(moved, existing.type, update.bracket, existing.key)
+            )
             position += 1
         else:
             existing.bracket = update.bracket
     fresh = [name for name in update.names if name not in known]
     if fresh:
-        merged.append(Binder(fresh, "", update.bracket))
+        merged.append(Binder(fresh, "", update.bracket, update.key))
 
 
 class ScopeTracker:
@@ -258,6 +279,10 @@ class ScopeTracker:
         if len(self._frames) > 1:
             self._frames.pop()
 
+    def _binders(self) -> list[Binder]:
+        """The variables in force, with redeclarations resolved."""
+        return merge_binders([b for frame in self._frames for b in frame.binders])
+
     def apply(self, kind: str, text: str) -> None:
         """Apply one scope command to the innermost frame.
 
@@ -273,15 +298,29 @@ class ScopeTracker:
             frame.opens.append(normalize(text))
         elif kind in ("include", "omit"):
             names = re.sub(r"\[[^\]]*\]", " ", mask_strings(body)).split()
-            instances = []
-            # `omit [Fintype α]` selects an instance by its type, and
-            # `omit [i : Fintype α]` by its name as well.
-            for bracket, inner in binder_groups(body):
-                if bracket == "[":
-                    selector_names, selector_type = split_binder(inner)
+            keys: set[int] = set()
+            selectors = [i for bracket, i in binder_groups(body) if bracket == "["]
+            for inner in selectors:
+                selector_names, selector_type = split_binder(inner)
+                if selector_names:
+                    # `omit [i : Fintype α]` names one instance.
                     names.extend(selector_names)
-                    instances.append(normalize(selector_type))
-            frame.changes.append((kind, names, instances))
+                    keys.update(
+                        binder.key
+                        for binder in self._binders()
+                        if binder.is_instance
+                        and set(binder.names) & set(selector_names)
+                    )
+                else:
+                    # `omit [Fintype α]` selects by type among the instances
+                    # declared so far; a later one of that type is untouched.
+                    keys.update(
+                        binder.key
+                        for binder in self._binders()
+                        if binder.is_instance
+                        and normalize(binder.type) == normalize(selector_type)
+                    )
+            frame.changes.append((kind, names, keys))
 
     def snapshot(self, namespace: str) -> ScopeSnapshot:
         """Record the scope in force.
@@ -293,36 +332,34 @@ class ScopeTracker:
             The merged variables, opens, includes and omits of every frame.
         """
         frames = self._frames
-        binders = merge_binders([b for frame in frames for b in frame.binders])
+        binders = self._binders()
+        named = {name: binder.key for binder in binders for name in binder.names}
         included: set[str] = set()
         omitted: set[str] = set()
-        omitted_positions: set[int] = set()
+        omitted_keys: set[int] = set()
         # The latest command about a variable decides, as in Lean.
         for frame in frames:
-            for kind, names, instances in frame.changes:
+            for kind, names, keys in frame.changes:
                 if kind == "include":
                     included.update(names)
                     omitted.difference_update(names)
-                    omitted_positions -= {
-                        position
-                        for position, binder in enumerate(binders)
-                        if set(binder.names) & set(names)
-                    }
+                    omitted_keys -= {named[name] for name in names if name in named}
                     continue
                 omitted.update(names)
+                omitted_keys |= keys
                 included.difference_update(names)
-                omitted_positions.update(
-                    position
-                    for position, binder in enumerate(binders)
-                    if binder.is_instance and normalize(binder.type) in instances
-                )
+                included -= {name for name, key in named.items() if key in keys}
         return ScopeSnapshot(
             namespace=namespace,
             opens=[opened for frame in frames for opened in frame.opens],
             binders=binders,
             included=frozenset(included),
             omitted=frozenset(omitted),
-            omitted_positions=frozenset(omitted_positions),
+            omitted_positions=frozenset(
+                position
+                for position, binder in enumerate(binders)
+                if binder.key in omitted_keys
+            ),
         )
 
 
@@ -338,8 +375,11 @@ def _command_kind(command: dict[str, Any], text: str) -> str:
 
 
 def _depth(text: str) -> int:
-    """Count the scopes a ``namespace`` or ``end`` command opens or closes."""
-    words = text.split()
+    """Count the scopes a ``namespace`` or ``end`` command opens or closes.
+
+    Comments are not part of the name: ``namespace /- note -/ A.B`` opens two.
+    """
+    words = _COMMENT.sub(" ", text).split()
     return len(words[1].split(".")) if len(words) > 1 else 1
 
 
@@ -359,13 +399,15 @@ def scopes_at_declarations(
         every declaration of the ``mutual`` block that follows. Other
         commands ending in ``in``, such as ``set_option … in``, wrap the same
         declaration and are passed over. A scope command that is itself
-        wrapped, as ``open Nat`` in ``include n in open Nat``, ends with its
-        wrapper and changes nothing. ``namespace A.B`` opens two scopes and
-        ``end A.B`` closes two.
+        wrapped by any of them, as ``open Nat`` in ``include n in open Nat``
+        or ``set_option … in open Nat``, ends with its wrapper and changes
+        nothing. ``namespace A.B`` opens two scopes and ``end A.B`` closes
+        two.
     """
     tracker = ScopeTracker()
     scopes: dict[int, ScopeSnapshot] = {}
     pending: list[tuple[str, str]] = []
+    wrapped = False
     for command in commands:
         start, end = command["range"][0], command["range"][3]
         text = source[start:end].decode("utf-8", "replace").rstrip()
@@ -378,20 +420,23 @@ def scopes_at_declarations(
             if kind == "mutual":
                 for pending_kind, pending_text in pending:
                     tracker.apply(pending_kind, pending_text)
-            pending = []
+            pending, wrapped = [], False
         elif kind == "end":
             for _ in range(_depth(text)):
                 tracker.pop()
         elif kind in _SCOPED_COMMANDS and wraps_next:
             pending.append((kind, text[:-2].rstrip()))
+            wrapped = True
         elif kind in _SCOPED_COMMANDS:
             # Wrapped by `… in`, the command ends with its wrapper.
-            if not pending:
+            if not wrapped:
                 tracker.apply(kind, text)
-            pending = []
-        elif not wraps_next:
+            pending, wrapped = [], False
+        elif wraps_next:
+            wrapped = True
+        else:
             scopes[start] = _snapshot_with(tracker, pending, command["namespace"])
-            pending = []
+            pending, wrapped = [], False
     return scopes
 
 

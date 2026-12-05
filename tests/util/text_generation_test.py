@@ -18,7 +18,6 @@ from lean_explore.util.text_generation import (
     CodexGenerator,
     OpenRouterGenerator,
     ProviderConfigurationError,
-    check_permanent_failure,
     create_text_generator,
     parse_claude_result,
     parse_codex_events,
@@ -111,6 +110,33 @@ class TestOpenRouterGenerator:
         with pytest.raises(ProviderConfigurationError, match="some/model"):
             await generator.generate("Prompt.")
 
+    @pytest.mark.parametrize(
+        ("status", "message", "ends_run"),
+        [
+            (402, "Insufficient credits", True),
+            (404, "No endpoints found for some/model", True),
+            (400, "some/model is not a valid model ID", True),
+            (403, "Blocked by a guardrail", False),
+            (400, "This prompt is too long", False),
+        ],
+    )
+    async def test_rejections_by_status(self, status, message, ends_run):
+        """The account or the model ends the run; one refused prompt does not."""
+        response = httpx.Response(status, request=httpx.Request("POST", "https://x"))
+        rejected = openai.APIStatusError(message, response=response, body=None)
+
+        class RejectingClient:
+            async def generate(self, **request):
+                raise rejected
+
+        generator = OpenRouterGenerator("some/model", client=RejectingClient())
+
+        if ends_run:
+            with pytest.raises(ProviderConfigurationError, match="some/model"):
+                await generator.generate("Prompt.")
+        else:
+            assert await generator.generate("Prompt.") is None
+
     async def test_other_errors_are_passed_on(self):
         """A failure that may pass on another try keeps its own type."""
 
@@ -169,59 +195,29 @@ class TestRunCommand:
         assert "timed out" in caplog.text
 
 
-class TestPermanentFailures:
-    """Tests for telling a failure that will repeat from one that may pass."""
-
-    @pytest.mark.parametrize(
-        "message",
-        [
-            "401 Unauthorized",
-            "Not logged in. Please run /login",
-            "Invalid API key",
-            '{"type":"invalid_request_error","message":"..."}',
-            "Unsupported value: 'minimal' is not supported with this model",
-            "The model `gpt-9` does not exist or you do not have access to it",
-            "unknown model: foo",
-        ],
+async def test_cancelling_a_request_stops_what_the_program_started(tmp_path):
+    """A program the tool started, holding its pipes, is stopped with it."""
+    marker = tmp_path / "pid"
+    child = (
+        "import os, time; "
+        f"open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
     )
-    def test_rejections_are_configuration_errors(self, message):
-        """A rejected credential, model or request ends the run."""
-        with pytest.raises(ProviderConfigurationError, match="codex rejected"):
-            check_permanent_failure("codex", message)
-
-    @pytest.mark.parametrize(
-        "message", ["", "stream disconnected", "rate limit reached", "timeout"]
+    script = (
+        "import subprocess, sys, time; "
+        f"subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(60)"
     )
-    def test_other_failures_are_not(self, message):
-        """A failure that may pass on another try raises nothing."""
-        check_permanent_failure("codex", message)
+    task = asyncio.create_task(run_command([sys.executable, "-c", script], ""))
+    while not marker.exists() or not marker.read_text():
+        await asyncio.sleep(0.01)
+    process_id = int(marker.read_text())
 
-    async def test_command_that_fails_with_a_rejection(self):
-        """A tool that exits with a rejection on either stream is permanent."""
-        for stream in ("stderr", "stdout"):
-            script = f"import sys; sys.{stream}.write('Not logged in'); sys.exit(1)"
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
+    await asyncio.sleep(0.05)
 
-            with pytest.raises(ProviderConfigurationError, match="Not logged in"):
-                await run_command([sys.executable, "-c", script], "")
-
-    def test_codex_error_event(self):
-        """A rejection reported in the event stream is permanent."""
-        output = json.dumps(
-            {"type": "error", "message": "Unsupported value: 'minimal'"}
-        )
-
-        with pytest.raises(ProviderConfigurationError, match="Unsupported value"):
-            parse_codex_events(output)
-        assert (
-            parse_codex_events('{"type":"turn.failed","error":{"message":"x"}}') is None
-        )
-
-    def test_claude_error_result(self):
-        """A Claude run that reports a missing sign-in is permanent."""
-        output = json.dumps({"is_error": True, "result": "Please run /login"})
-
-        with pytest.raises(ProviderConfigurationError, match="/login"):
-            parse_claude_result(output)
+    with pytest.raises(ProcessLookupError):
+        os.kill(process_id, 0)
 
 
 async def test_cancelling_a_request_stops_the_program(tmp_path):

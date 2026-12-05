@@ -7,9 +7,15 @@ OpenRouter API using OpenAI SDK types.
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+import openai
 import pytest
 
-from lean_explore.util.openrouter_client import OpenRouterClient
+from lean_explore.util.openrouter_client import (
+    OpenRouterClient,
+    is_rejection,
+    rejects_every_request,
+)
 
 
 class TestOpenRouterClientInit:
@@ -126,3 +132,37 @@ class TestOpenRouterClientIntegration:
         assert response is not None
         assert len(response.choices) > 0
         assert "hello" in response.choices[0].message.content.lower()
+
+
+class TestRejections:
+    """Tests for responses that the same request would get again."""
+
+    @staticmethod
+    def _error(status: int, message: str = "no"):
+        response = httpx.Response(status, request=httpx.Request("POST", "https://x"))
+        return openai.APIStatusError(message, response=response, body=None)
+
+    @pytest.mark.parametrize("status", [400, 401, 402, 403, 404])
+    async def test_rejection_is_not_retried(self, status):
+        """A refused request is sent once."""
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "key"}):
+            client = OpenRouterClient()
+        create = AsyncMock(side_effect=self._error(status))
+        client.client = MagicMock()
+        client.client.chat.completions.create = create
+
+        with pytest.raises(openai.APIStatusError):
+            await client.generate(model="m", messages=[])
+
+        assert create.await_count == 1
+
+    def test_which_rejections_concern_every_request(self):
+        """The credential, the credits and the model; not one prompt."""
+        assert rejects_every_request(self._error(401))
+        assert rejects_every_request(self._error(402))
+        assert rejects_every_request(self._error(404))
+        assert rejects_every_request(self._error(400, "x is not a valid model ID"))
+        assert not rejects_every_request(self._error(400, "prompt too long"))
+        assert not rejects_every_request(self._error(403))
+        assert not rejects_every_request(self._error(500))
+        assert not is_rejection(TimeoutError())
