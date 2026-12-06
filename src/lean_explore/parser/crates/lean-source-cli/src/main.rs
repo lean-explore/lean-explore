@@ -25,6 +25,9 @@ options:
                  resolved against the other files
   --translation-ranges-at-name
                  record to_additive/to_dual ranges at the written name (newer Mathlib)
+  --instance-names
+                 derive the names of anonymous instances from their types; slower, as
+                 every name in the project and its context is resolved
   --mmap         map files into memory instead of reading them
   --stats        parse only; print file, byte, declaration counts and timings to stderr
   -o FILE        write to FILE instead of standard output
@@ -40,6 +43,7 @@ struct Opts {
     text: bool,
     commands: bool,
     name_ranges: bool,
+    instance_names: bool,
     no_project: bool,
     mmap: bool,
     stats: bool,
@@ -55,6 +59,7 @@ fn args() -> Result<Opts, String> {
         text: false,
         commands: false,
         name_ranges: false,
+        instance_names: false,
         no_project: false,
         mmap: false,
         stats: false,
@@ -78,6 +83,7 @@ fn args() -> Result<Opts, String> {
             "--text" => o.text = true,
             "--commands" => o.commands = true,
             "--translation-ranges-at-name" => o.name_ranges = true,
+            "--instance-names" => o.instance_names = true,
             "--no-project" => o.no_project = true,
             "--mmap" => o.mmap = true,
             "--stats" => o.stats = true,
@@ -92,6 +98,9 @@ fn args() -> Result<Opts, String> {
     }
     if o.no_project && !o.context.is_empty() {
         return Err("--context cannot be combined with --no-project".into());
+    }
+    if o.no_project && o.instance_names {
+        return Err("--instance-names cannot be combined with --no-project".into());
     }
     Ok(o)
 }
@@ -195,6 +204,45 @@ fn needs_context(data: &[u8]) -> bool {
         || memchr::memmem::find(data, b"to_dual").is_some()
 }
 
+/// A context file's module name: its whole path with dots, which ends with the name that
+/// imports use.
+fn full_module(path: &Path) -> String {
+    let path = path.with_extension("");
+    let parts = path.components().filter_map(|c| match c {
+        std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+        _ => None,
+    });
+    parts.collect::<Vec<_>>().join(".")
+}
+
+/// The names of the anonymous instances of every file, per file.
+fn instance_names(
+    jobs: &[Job],
+    parsed: &[(Data, lean_source::Parsed)],
+    context: &[(String, &[u8], &lean_source::Parsed)],
+) -> Vec<Vec<lean_source::refs::InstanceName>> {
+    use lean_source::refs::{Project, SourceFile};
+    let files: Vec<SourceFile> = jobs
+        .iter()
+        .zip(parsed)
+        .map(|(j, (data, parsed))| SourceFile {
+            module: &j.module,
+            source: data,
+            parsed,
+        })
+        .collect();
+    let context: Vec<SourceFile> = context
+        .iter()
+        .map(|(module, source, parsed)| SourceFile {
+            module,
+            source,
+            parsed,
+        })
+        .collect();
+    let known: [&str; 0] = [];
+    Project::with_context(&files, &context, &known, false).instance_names()
+}
+
 fn main() {
     let o = match args() {
         Ok(o) => o,
@@ -233,10 +281,14 @@ fn main() {
     let t_walk = t0.elapsed();
     let opts = JsonOptions { text: o.text };
     let t1 = Instant::now();
-    let context_first: Vec<Option<(usize, lean_source::Parsed)>> = context_jobs
+    let context_first: Vec<Option<(usize, lean_source::Parsed, Option<Data>)>> = context_jobs
         .par_iter()
         .map(|j| match read(&j.path, o.mmap) {
-            Ok(data) => Some((data.len(), lean_source::parse(&data))),
+            Ok(data) => Some((
+                data.len(),
+                lean_source::parse(&data),
+                o.instance_names.then_some(data),
+            )),
             Err(e) => {
                 eprintln!("lean-source: {}: {e}", j.path.display());
                 None
@@ -268,6 +320,7 @@ fn main() {
     // With several files, the names that to_additive and to_dual generate depend on the rest of
     // the project; files that use them are read again with that context.
     let needs_project = jobs.len() > 1
+        || o.instance_names
         || !context_jobs.is_empty()
         || first
             .iter()
@@ -283,7 +336,10 @@ fn main() {
             o.name_ranges,
         )
     });
-    drop(context_first);
+    let context_kept = match o.instance_names {
+        true => context_first,
+        false => Vec::new(),
+    };
     let stdout = std::io::stdout();
     let mut writer: Option<Box<dyn Write>> = if o.stats {
         None
@@ -301,6 +357,38 @@ fn main() {
     };
     let mut bytes = 0;
     let mut decls = 0;
+    if o.instance_names {
+        let parsed: Vec<(Data, lean_source::Parsed)> = first
+            .par_iter_mut()
+            .map(|first| {
+                let (data, parsed) = first.take().expect("all source files were read");
+                let parsed = match &ctx {
+                    Some(ctx) => lean_source::parse_in(&data, ctx),
+                    None => parsed,
+                };
+                (data, parsed)
+            })
+            .collect();
+        let context: Vec<(String, &[u8], &lean_source::Parsed)> = context_jobs
+            .iter()
+            .zip(context_kept.iter().flatten())
+            .filter_map(|(j, (_, parsed, data))| {
+                Some((full_module(&j.path), &**data.as_ref()?, parsed))
+            })
+            .collect();
+        let named = instance_names(&jobs, &parsed, &context);
+        for ((j, (data, mut parsed)), names) in jobs.iter().zip(parsed).zip(named) {
+            lean_source::refs::apply_instance_names(&mut parsed, &names);
+            bytes += data.len();
+            decls += parsed.decls.len();
+            if let Some(writer) = &mut writer {
+                let mut out = String::new();
+                write_decls(&mut out, &j.file, &j.module, &data, &parsed, opts);
+                writer.write_all(out.as_bytes()).expect("write failed");
+            }
+        }
+        first.clear();
+    }
     // Preserve file order while limiting serialized output to one batch. Large projects no
     // longer need a second, corpus-sized allocation for JSON before the first write.
     for (batch_jobs, batch_first) in jobs.chunks(1024).zip(first.chunks_mut(1024)) {

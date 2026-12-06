@@ -16,14 +16,18 @@
 //! declarations, structure fields and `.mk` constructors: they shadow other candidates, so
 //! leaving them out here would resolve the identifier to the wrong declaration.
 
+mod elab;
+mod instances;
 pub mod names;
 pub mod notation;
 pub mod scopes;
+mod term;
 pub mod tokens;
 pub mod walk;
 
 use crate::keywords::Modifier;
 use crate::scan::{CommandKind, Decl, DeclKind, Parsed, Span, StructureInfo};
+pub use instances::{InstanceName, apply_instance_names};
 use names::{BoundOpen, NameTable, Position, Use, enclosing_namespaces};
 use notation::{
     Atoms, Before, Fired, Notation, NotationTable, Part, Reach, Written, read_notations,
