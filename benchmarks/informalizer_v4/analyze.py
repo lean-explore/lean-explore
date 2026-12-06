@@ -12,7 +12,7 @@ counts it as wrong and futility as faithful (see ``error_counts``).
 """
 
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -193,19 +193,53 @@ def audit_summary(
 
 
 def adjusted_upper(
-    wrong: int, n: int, unflagged: int, audit: Mapping[str, Any], confidence: float
+    wrong: int,
+    n: int,
+    unflagged: tuple[int, int],
+    audit: Mapping[str, Any],
+    confidence: float,
 ) -> float | None:
     """Upper bound on the wrong rate that allows for first-pass misses.
 
-    Adds the bound on the observed wrong rate to the share of unflagged
-    descriptions times the bound on the first pass's miss rate, each at half
-    the error allowance, so the sum holds at the stated confidence.
+    Take the reviewer's verdict as the truth, and let ``T`` mark a wrong
+    description. Every flagged description and every audited unflagged one
+    is reviewed, so the arm's wrong rate splits into what the run sees and
+    what it cannot see::
+
+        P(T) = P(T and reviewed) + P(unflagged and not audited) * q
+
+    where ``q = P(T | unflagged)`` is the first pass's miss rate; the audit
+    is drawn at random, so ``q`` is also the miss rate among unaudited
+    unflagged descriptions. Over the ``n`` judged declarations of the main
+    sample, ``w`` are wrong, ``u`` unflagged and ``a`` of those audited; the
+    audit found ``m`` wrong among ``A`` audited descriptions. Then::
+
+        upper = UB(w, n) + (u - a) / n * UB(m, A)
+
+    with both exact bounds at confidence ``1 - (1 - c) / 2``, so they hold
+    together at ``c`` (Bonferroni). ``u``, ``a`` and ``n`` all count the main
+    sample of this arm only, so ``(u - a) / n`` is a share of the same
+    declarations; it is a plug-in estimate of ``P(unflagged and not
+    audited)``. The audit pools every arm, which assumes the first pass
+    misses at the same rate in each.
+
+    Args:
+        wrong: ``w``.
+        n: ``n``.
+        unflagged: ``(u, a)``.
+        audit: The pooled audit, with ``audited`` (``A``) and
+            ``wrong_found`` (``m``).
+        confidence: ``c``.
+
+    Returns:
+        The bound, or None without judged declarations or an audit.
     """
     if not n or not audit.get("audited"):
         return None
     split = 1 - (1 - confidence) / 2
     missed = upper_bound(audit["wrong_found"], audit["audited"], split)
-    return upper_bound(wrong, n, split) + unflagged / n * missed
+    share = (unflagged[0] - unflagged[1]) / n
+    return upper_bound(wrong, n, split) + share * missed
 
 
 def arm_cost(
@@ -249,28 +283,36 @@ def grading_cost(run_root: Path, prices: Prices) -> dict[str, Any]:
     return result
 
 
-def _unflagged(
-    assignments: Sequence[Mapping[str, Any]], outcomes: Mapping[str, Mapping[str, Any]]
-) -> dict[str, int]:
-    """Unflagged graded descriptions of each arm."""
-    counts: Counter[str] = Counter()
+def unflagged_counts(
+    assignments: Sequence[Mapping[str, Any]],
+    outcomes: Mapping[str, Mapping[str, Any]],
+    main: Collection[str],
+) -> dict[str, tuple[int, int]]:
+    """Unflagged descriptions of each arm's main sample, and how many were audited.
+
+    Supplement declarations are left out: the rate they adjust is over the
+    main sample only.
+    """
+    counts: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     for row in assignments:
         outcome = outcomes.get(row["item"]) if row["item"] else None
         if (
             outcome
             and not row.get("gold")
+            and row["name"] in main
             and outcome["first_pass"]
             and not outcome["flagged"]
         ):
-            counts[row["arm"]] += 1
-    return dict(counts)
+            counts[row["arm"]][0] += 1
+            counts[row["arm"]][1] += bool(outcome["audited"])
+    return {arm: (unflagged, audited) for arm, (unflagged, audited) in counts.items()}
 
 
 def arm_result(
     context: Context,
     summary: Mapping[str, Any],
     verdicts: Mapping[str, str],
-    unflagged: int,
+    unflagged: tuple[int, int],
 ) -> dict[str, Any]:
     """Everything reported about one arm."""
     sample, confidence = context.sample, context.tiers.confidence
@@ -376,9 +418,11 @@ def analyze(
     estimate_path = run_root / ESTIMATE_FILE
     estimate = read_json(estimate_path)["generation"] if estimate_path.exists() else {}
     context = Context(run_root, sample, tiers, prices, audit, estimate)
-    unflagged = _unflagged(assignments, outcomes)
+    unflagged = unflagged_counts(assignments, outcomes, set(sample.graded))
     arms = {
-        arm: arm_result(context, summary, table.get(arm, {}), unflagged.get(arm, 0))
+        arm: arm_result(
+            context, summary, table.get(arm, {}), unflagged.get(arm, (0, 0))
+        )
         for arm, summary in sorted(summaries.items())
     }
     analysis = {

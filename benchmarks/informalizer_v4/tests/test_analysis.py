@@ -4,7 +4,11 @@ from typing import Any
 
 import pytest
 
-from benchmarks.informalizer_v4.analyze import stopping_status
+from benchmarks.informalizer_v4.analyze import (
+    adjusted_upper,
+    stopping_status,
+    unflagged_counts,
+)
 from benchmarks.informalizer_v4.breakdowns import (
     error_counts,
     input_breakdown,
@@ -227,6 +231,34 @@ def test_weighted_futility_counts_undescribed_not_unresolved() -> None:
         assert estimate is not None
         statuses.append(weighted_status(rows, estimate, strict))
     assert statuses[0] == "not ruled out" and statuses[1].startswith("futile")
+
+
+def test_upper_with_misses_counts_unaudited_unflagged_main_items() -> None:
+    """Hand-computed: 0 wrong of 100; 80 unflagged, 4 audited; 0 missed of 40."""
+    names = [f"m{i}" for i in range(100)] + [f"s{i}" for i in range(50)]
+    assignments: list[dict[str, Any]] = [
+        {"arm": "a", "name": n, "item": f"i{n}"} for n in names
+    ]
+    assignments.append({"arm": "a", "name": "m0", "item": "gold", "gold": True})
+    outcomes = {
+        f"i{n}": {
+            "first_pass": "faithful",
+            "flagged": n in {f"m{i}" for i in range(20)},
+            "audited": n in {"m20", "m21", "m22", "m23", "s0", "s1"},
+        }
+        for n in names
+    }
+    outcomes["gold"] = {"first_pass": "faithful", "flagged": False, "audited": False}
+    counts = unflagged_counts(assignments, outcomes, set(names[:100]))
+    assert counts == {"a": (80, 4)}
+    audit = {"audited": 40, "wrong_found": 0}
+    # UB(0, 100; 0.975) = 1 - 0.025 ** (1 / 100) = 0.0362167
+    # UB(0, 40; 0.975) = 1 - 0.025 ** (1 / 40) = 0.0880973
+    # 0.0362167 + (80 - 4) / 100 * 0.0880973 = 0.1031706
+    assert adjusted_upper(0, 100, counts["a"], audit, 0.95) == pytest.approx(
+        0.1031706, abs=1e-7
+    )
+    assert adjusted_upper(0, 100, (80, 4), {"audited": 0}, 0.95) is None
 
 
 def test_frontier_keeps_non_dominated_arms() -> None:

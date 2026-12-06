@@ -112,7 +112,7 @@ Zero wrong in 30,000 of 302,000 declarations leaves at most 28 wrong ones in the
 
 Errors within one file may be correlated. The pilot samples whole files, and there every paired comparison is repeated over files with a sign test, since files are independent.
 
-The report's "upper with misses" column allows for wrong descriptions the first pass let through: it adds to the rate's bound the unflagged share times the bound on the first pass's miss rate, measured by the reviewer's random audit, each at half the error allowance.
+The report's "upper with misses" column allows for wrong descriptions the first pass let through. Over the arm's `n` judged main-sample declarations, with `w` wrong, `u` unflagged and `a` of those audited, and `m` wrong found among the `A` descriptions the pooled audit reviewed, it is `UB(w, n) + (u - a) / n * UB(m, A)`, each exact bound at half the error allowance. Audited descriptions are already in `w`, so only the unaudited unflagged share carries the miss rate. The audit pools every arm, which assumes the first pass misses at the same rate in each.
 
 ## Paired comparisons and the interaction
 
