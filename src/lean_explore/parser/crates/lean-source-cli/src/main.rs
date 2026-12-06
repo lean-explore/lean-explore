@@ -25,9 +25,9 @@ options:
                  resolved against the other files
   --translation-ranges-at-name
                  record to_additive/to_dual ranges at the written name (newer Mathlib)
-  --instance-names
-                 derive the names of anonymous instances from their types; slower, as
-                 every name in the project and its context is resolved
+  --derive-names derive the names of anonymous instances and of the lemmas of `simps`
+                 without projections from elaborated types; slower, as every name in the
+                 project and its context is resolved
   --mmap         map files into memory instead of reading them
   --stats        parse only; print file, byte, declaration counts and timings to stderr
   -o FILE        write to FILE instead of standard output
@@ -43,7 +43,7 @@ struct Opts {
     text: bool,
     commands: bool,
     name_ranges: bool,
-    instance_names: bool,
+    derive_names: bool,
     no_project: bool,
     mmap: bool,
     stats: bool,
@@ -59,7 +59,7 @@ fn args() -> Result<Opts, String> {
         text: false,
         commands: false,
         name_ranges: false,
-        instance_names: false,
+        derive_names: false,
         no_project: false,
         mmap: false,
         stats: false,
@@ -83,7 +83,7 @@ fn args() -> Result<Opts, String> {
             "--text" => o.text = true,
             "--commands" => o.commands = true,
             "--translation-ranges-at-name" => o.name_ranges = true,
-            "--instance-names" => o.instance_names = true,
+            "--derive-names" => o.derive_names = true,
             "--no-project" => o.no_project = true,
             "--mmap" => o.mmap = true,
             "--stats" => o.stats = true,
@@ -99,8 +99,8 @@ fn args() -> Result<Opts, String> {
     if o.no_project && !o.context.is_empty() {
         return Err("--context cannot be combined with --no-project".into());
     }
-    if o.no_project && o.instance_names {
-        return Err("--instance-names cannot be combined with --no-project".into());
+    if o.no_project && o.derive_names {
+        return Err("--derive-names cannot be combined with --no-project".into());
     }
     Ok(o)
 }
@@ -215,12 +215,16 @@ fn full_module(path: &Path) -> String {
     parts.collect::<Vec<_>>().join(".")
 }
 
-/// The names of the anonymous instances of every file, per file.
-fn instance_names(
+/// The names of the anonymous instances and of the default `simps` lemmas of every file,
+/// per file.
+fn derived_names(
     jobs: &[Job],
     parsed: &[(Data, lean_source::Parsed)],
     context: &[(String, &[u8], &lean_source::Parsed)],
-) -> Vec<Vec<lean_source::refs::InstanceName>> {
+) -> (
+    Vec<Vec<lean_source::refs::InstanceName>>,
+    Vec<Vec<lean_source::refs::SimpsName>>,
+) {
     use lean_source::refs::{Project, SourceFile};
     let files: Vec<SourceFile> = jobs
         .iter()
@@ -240,7 +244,8 @@ fn instance_names(
         })
         .collect();
     let known: [&str; 0] = [];
-    Project::with_context(&files, &context, &known, false).instance_names()
+    let project = Project::with_context(&files, &context, &known, false);
+    (project.instance_names(), project.simps_names())
 }
 
 fn main() {
@@ -287,7 +292,7 @@ fn main() {
             Ok(data) => Some((
                 data.len(),
                 lean_source::parse(&data),
-                o.instance_names.then_some(data),
+                o.derive_names.then_some(data),
             )),
             Err(e) => {
                 eprintln!("lean-source: {}: {e}", j.path.display());
@@ -320,7 +325,7 @@ fn main() {
     // With several files, the names that to_additive and to_dual generate depend on the rest of
     // the project; files that use them are read again with that context.
     let needs_project = jobs.len() > 1
-        || o.instance_names
+        || o.derive_names
         || !context_jobs.is_empty()
         || first
             .iter()
@@ -336,7 +341,7 @@ fn main() {
             o.name_ranges,
         )
     });
-    let context_kept = match o.instance_names {
+    let context_kept = match o.derive_names {
         true => context_first,
         false => Vec::new(),
     };
@@ -357,7 +362,7 @@ fn main() {
     };
     let mut bytes = 0;
     let mut decls = 0;
-    if o.instance_names {
+    if o.derive_names {
         let parsed: Vec<(Data, lean_source::Parsed)> = first
             .par_iter_mut()
             .map(|first| {
@@ -376,9 +381,11 @@ fn main() {
                 Some((full_module(&j.path), &**data.as_ref()?, parsed))
             })
             .collect();
-        let named = instance_names(&jobs, &parsed, &context);
-        for ((j, (data, mut parsed)), names) in jobs.iter().zip(parsed).zip(named) {
-            lean_source::refs::apply_instance_names(&mut parsed, &names);
+        let (instances, simps) = derived_names(&jobs, &parsed, &context);
+        let named = instances.into_iter().zip(simps);
+        for ((j, (data, mut parsed)), (instances, simps)) in jobs.iter().zip(parsed).zip(named) {
+            lean_source::refs::apply_instance_names(&mut parsed, &instances);
+            lean_source::refs::apply_simps_names(&mut parsed, &simps);
             bytes += data.len();
             decls += parsed.decls.len();
             if let Some(writer) = &mut writer {

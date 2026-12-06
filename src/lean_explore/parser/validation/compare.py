@@ -12,7 +12,7 @@ Reference constants are classified by what the source says about them:
   components), and the range covers a whole command;
 * field / constructor: the range is the written field or constructor name;
 * anonymous instance: an `instance` without a written name; matched by position, also
-  when the parser derives its name (`--instance-names`), whose precision is reported
+  when the parser derives its name (`--derive-names`), whose precision is reported
   separately;
 * generated: everything else (`to_additive`, `simps`, parent projections, default
   constructors, notation, auxiliary definitions). Source text alone cannot name these

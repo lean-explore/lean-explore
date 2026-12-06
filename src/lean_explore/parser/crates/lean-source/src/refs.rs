@@ -21,6 +21,7 @@ mod instances;
 pub mod names;
 pub mod notation;
 pub mod scopes;
+mod simps;
 mod term;
 pub mod tokens;
 pub mod walk;
@@ -34,6 +35,7 @@ use notation::{
 };
 use rayon::prelude::*;
 use scopes::{FileScopes, OpenDeclaration, Scope};
+pub use simps::{SimpsName, apply_simps_names};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;

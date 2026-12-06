@@ -15,6 +15,9 @@ use crate::scan::DeclKind;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// The longest value of a definition that is read to unfold it, in tokens.
+const UNFOLD_TOKENS: usize = 48;
+
 /// How deeply terms are elaborated inside each other.
 const MAX_DEPTH: u32 = 32;
 
@@ -48,6 +51,11 @@ pub struct Sig<'a> {
     /// For a parent projection, whether it is surely a projection to a subobject: the
     /// first parent is.
     pub subobject: Option<bool>,
+    /// The value of a short definition, which `whnf` would unfold to.
+    pub value: Option<Syn<'a>>,
+    /// Whether reading the binders and type of the declaration itself guessed or stopped
+    /// short.
+    pub uncertain: bool,
 }
 
 /// What instances of a project say about coercions.
@@ -165,7 +173,7 @@ pub fn syn_head<'a>(syn: &Syn<'a>) -> Option<&'a str> {
 }
 
 /// The type after all arrows and binders of a written type.
-fn codomain<'s, 'a>(syn: &'s Syn<'a>) -> &'s Syn<'a> {
+pub fn codomain<'s, 'a>(syn: &'s Syn<'a>) -> &'s Syn<'a> {
     match syn {
         Syn::Arrow(_, body) | Syn::Pi(_, body) => codomain(body),
         other => other,
@@ -515,7 +523,9 @@ impl<'n, 'a> Naming<'n, 'a> {
         }
         reader.set_tokens(&head_tokens);
         reader.pos = header_start(&head_tokens, head_name);
+        reader.uncertain = false;
         let (head_params, head_type) = reader.header(head_tokens.len());
+        let uncertain = reader.uncertain || reader.pos < head_tokens.len();
         for local in head_params {
             let binder = reader.arena[local as usize].binder;
             reader.arena[local as usize].binder = demote(binder);
@@ -591,6 +601,18 @@ impl<'n, 'a> Naming<'n, 'a> {
                 }
             }
         };
+        // The value of a definition, read with its parameters in scope.
+        let value = match (owner, decl.kind) {
+            (None, DeclKind::Def | DeclKind::Abbrev)
+                if body_tokens.len() <= UNFOLD_TOKENS
+                    && body_tokens.first().is_some_and(|t| t.text == ":=") =>
+            {
+                reader.set_tokens(&body_tokens);
+                reader.pos = 1;
+                Some(reader.span(body_tokens.len()))
+            }
+            _ => None,
+        };
         let subobject = match (decl.kind, decl.parent) {
             (DeclKind::ParentProjection, Some(parent)) => {
                 let first = parsed.decls[parent as usize + 1..]
@@ -616,6 +638,8 @@ impl<'n, 'a> Naming<'n, 'a> {
             result,
             doubtful,
             subobject,
+            value,
+            uncertain,
         })
     }
 }
@@ -806,7 +830,7 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
     }
 
     /// A new local of a known type.
-    fn fresh(&mut self, ty: Option<Term<'a>>) -> u32 {
+    pub fn fresh(&mut self, ty: Option<Term<'a>>) -> u32 {
         let index = self.locals.len() as u32;
         self.locals.push(LocalInfo {
             name: "".into(),
@@ -1618,8 +1642,47 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
         }
     }
 
+    /// The value of a field of a structure value and its type: the projection `field`
+    /// applied to `value` of type `ty`.
+    pub fn project(
+        &mut self,
+        field: &'a str,
+        value: Term<'a>,
+        ty: Term<'a>,
+    ) -> (Term<'a>, Option<Term<'a>>) {
+        let Some(sig) = self.naming.sig(field) else {
+            self.uncertain = true;
+            return (Term::Unknown, None);
+        };
+        let inputs = vec![Input::Value(Some("self"), value, Some(ty))];
+        self.apply_sig(field, &sig, None, inputs, &mut Frame::main(), None, false)
+    }
+
+    /// Unfolds the definition at the head of a term once, as `whnf` does, if its value is
+    /// read and the term gives all its parameters.
+    pub fn unfold(&mut self, term: &Term<'a>) -> Option<Term<'a>> {
+        let (name, args) = match self.shallow(term) {
+            Term::App(name, args) => (name, args),
+            Term::Const(name) => (name, Vec::new()),
+            _ => return None,
+        };
+        let sig = self.naming.sig(name)?;
+        let value = sig.value.clone()?;
+        if args.len() != sig.params.len() {
+            return None;
+        }
+        let mut own = Frame {
+            sig: Some(&sig),
+            subst: vec![None; sig.arena.len()],
+        };
+        for (param, arg) in sig.params.iter().zip(args) {
+            own.subst[*param as usize] = Some(arg);
+        }
+        Some(self.quiet(|elab| elab.elab(&value, &mut own, None).0))
+    }
+
     /// Applies a constant, by full name, to elaborated explicit arguments.
-    fn apply_values(
+    pub fn apply_values(
         &mut self,
         name: &str,
         values: Vec<(Term<'a>, Option<Term<'a>>)>,

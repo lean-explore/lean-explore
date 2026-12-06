@@ -42,7 +42,7 @@ struct Base {
 }
 
 /// The stack of each thread that derives names.
-const STACK_BYTES: usize = 64 << 20;
+pub(super) const STACK_BYTES: usize = 64 << 20;
 
 /// The classes whose instances say how terms are coerced.
 const COERCION_CLASSES: [&[u8]; 4] = [b"SetLike", b"FunLike", b"EquivLike", b"CoeSort"];
@@ -127,7 +127,7 @@ impl<'a> NameGen<'a> {
 type CoercionInstance<'a> = (u8, &'a str, Arc<super::elab::Sig<'a>>, Option<&'a str>);
 
 /// Reads what instances say about coercions.
-fn read_facts<'a>(naming: &Naming<'_, 'a>) -> Facts<'a> {
+pub(super) fn read_facts<'a>(naming: &Naming<'_, 'a>) -> Facts<'a> {
     let project = naming.project;
     let found: Vec<Vec<CoercionInstance<'a>>> = (0..project.files.len())
         .into_par_iter()
