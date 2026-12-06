@@ -11,10 +11,9 @@ the body of a definition, and the names a signature refers to. Per module:
   constant of the export in the same module with the same range, every
   instance it leaves unnamed must have the range of an exported constant, and
   no indexed constant may end past the end of the file. An instance the parser
-  named by its derived names counts as unnamed: its range, not the derived
-  name, finds its constant. If any of this fails, the build does not match the
-  sources, and the module is read by the parser alone as well, with the route
-  ``fallback``.
+  named by its derived names counts as unnamed, so its constant is found by
+  range. If any of this fails, the build does not match the sources, and the
+  module is read by the parser alone as well, with the route ``fallback``.
 - In a consistent module every indexed constant of the export
   (``export.exclusions``) is a row. It is matched to the parser's declaration
   of the same name, or, for an instance the source leaves unnamed, to the one
