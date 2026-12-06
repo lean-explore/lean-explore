@@ -139,6 +139,40 @@ def test_paid_run_needs_plan_confirmed_prices_and_confirmation(
 
 
 @pytest.mark.usefixtures("no_network")
+def test_an_arm_stopped_by_its_cap_is_never_presented_as_complete(
+    tmp_path: Path,
+    databases: dict[str, Path],
+    export: Path,
+    config_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A stopped arm is not graded, and the analysis lists it apart."""
+    root = tmp_path / "stopped"
+    arms = f"{ARM},{FIRST_PAID_ARM}"
+    args = [*common(config_dir, databases, export, root), "--arms", arms]
+    offline = ["--provider-override", "fake", *args]
+    assert main(["sample", "--tier", "pilot", *args]) == 0
+    assert main(["generate", *offline]) == 0
+    path = root / "generation" / FIRST_PAID_ARM / "summary.json"
+    summary = json.loads(path.read_text())
+    summary["stopped_by"] = "SpendCapReached('cap')"
+    path.write_text(json.dumps(summary))
+    capsys.readouterr()
+    assert main(["grade", *offline]) == 0
+    graded = json.loads(capsys.readouterr().out)
+    assert set(graded["skipped_incomplete_arms"]) == {FIRST_PAID_ARM}
+    assignments = (root / "grading" / "assignments.jsonl").read_text()
+    assert FIRST_PAID_ARM not in assignments and ARM in assignments
+    assert main(["analyze", *args]) == 0
+    analysis = json.loads((root / "analysis.json").read_text())
+    assert set(analysis["arms"]) == {ARM}
+    assert analysis["incomplete_arms"][FIRST_PAID_ARM]["stopped_by"]
+    assert main(["report", *args]) == 0
+    report = (root / "report.md").read_text()
+    assert "## Incomplete arms" in report and f"`{FIRST_PAID_ARM}`" in report
+
+
+@pytest.mark.usefixtures("no_network")
 def test_dry_run_refuses_a_zero_price_billed_per_token(
     tmp_path: Path, databases: dict[str, Path], export: Path, config_dir: Path
 ) -> None:

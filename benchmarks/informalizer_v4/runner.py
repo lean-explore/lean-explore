@@ -11,6 +11,7 @@ from typing import Any
 from benchmarks.informalizer_v4.analyze import (
     SETTINGS_FILE,
     analyze,
+    incomplete_arms,
     load_arm_summaries,
 )
 from benchmarks.informalizer_v4.calls import JournaledGenerator, Pricing
@@ -323,17 +324,23 @@ def _stage_generator(
 
 
 async def command_grade(setup: Setup, gold: bool = True) -> dict[str, Any]:
-    """Grade every arm's descriptions, with the gold items mixed in.
+    """Grade the descriptions of every finished arm, with the gold items mixed in.
 
-    Everything that reads or writes the run root happens under the run lock,
-    the ledger's sum of the journals included.
+    An arm whose generation stopped is not graded; the result names it under
+    ``skipped_incomplete_arms``. Everything that reads or writes the run root
+    happens under the run lock, the ledger's sum of the journals included.
     """
     configs = load_configs(setup)
     export, counter = reference(setup), counter_for(setup)
     records = gold_packets(load_seeds(), export, configs.grading) if gold else []
     with run_lock(setup.root):
         summaries = load_arm_summaries(setup.root)
-        descriptions = {arm: load_descriptions(setup.root, arm) for arm in summaries}
+        stopped = incomplete_arms(summaries)
+        descriptions = {
+            arm: load_descriptions(setup.root, arm)
+            for arm in summaries
+            if arm not in stopped
+        }
         items, assignments = collect_items(
             descriptions, export, configs.grading, records
         )
@@ -349,7 +356,8 @@ async def command_grade(setup: Setup, gold: bool = True) -> dict[str, Any]:
         finally:
             await first.close()
             await reviewer.close()
-        return write_grading(setup.root, items, assignments, outcomes)
+        result = write_grading(setup.root, items, assignments, outcomes)
+    return {**result, "skipped_incomplete_arms": stopped}
 
 
 def command_analyze(setup: Setup) -> dict[str, Any]:

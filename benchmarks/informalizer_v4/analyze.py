@@ -407,6 +407,44 @@ def _paired(
     }
 
 
+INCOMPLETE_FIELDS = ("stopped_by", "targets", "described_targets", "graded")
+
+
+def incomplete_arms(
+    summaries: Mapping[str, Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Arms whose generation stopped before it finished, and how far each got.
+
+    A cap, a refused request or a provider mismatch stops an arm part way
+    through its targets. Its descriptions cover the files or groups sent
+    first, which are not a random sample, so such an arm is left out of
+    grading and of every rate and comparison until a resumed run finishes it.
+    """
+    return {
+        arm: {field: summary.get(field) for field in INCOMPLETE_FIELDS}
+        for arm, summary in sorted(summaries.items())
+        if summary.get("stopped_by")
+    }
+
+
+def _heading(sample: Sample, tiers: TiersConfig, prices: Prices) -> dict[str, Any]:
+    """The sample, target and prices the analysis is computed for."""
+    return {
+        "sample": {
+            "tier": sample.tier,
+            "design": sample.design,
+            "sha256": sample.sha256,
+        },
+        "target_wrong_rate": tiers.target_wrong_rate,
+        "confidence": tiers.confidence,
+        "prices": {
+            "as_of": prices.as_of,
+            "status": prices.status,
+            "sha256": prices.sha256,
+        },
+    }
+
+
 def analyze(
     run_root: Path,
     sample: Sample,
@@ -414,10 +452,17 @@ def analyze(
     tiers: TiersConfig,
     write: bool = True,
 ) -> dict[str, Any]:
-    """Compute the run's analysis, and write it unless ``write`` is false."""
-    summaries = load_arm_summaries(run_root)
+    """Compute the run's analysis, and write it unless ``write`` is false.
+
+    Arms whose generation stopped are listed under ``incomplete_arms`` and
+    left out of everything else (see ``incomplete_arms``).
+    """
+    every = load_arm_summaries(run_root)
+    stopped = incomplete_arms(every)
+    summaries = {arm: s for arm, s in every.items() if arm not in stopped}
     assignments, outcomes = load_grading(run_root)
     table = verdict_table(assignments, outcomes)
+    table = {arm: verdicts for arm, verdicts in table.items() if arm in summaries}
     gold_items = {row["item"] for row in assignments if row.get("gold")}
     audit = audit_summary(outcomes, gold_items, tiers.confidence)
     estimate_path = run_root / ESTIMATE_FILE
@@ -431,19 +476,9 @@ def analyze(
         for arm, summary in sorted(summaries.items())
     }
     analysis = {
-        "sample": {
-            "tier": sample.tier,
-            "design": sample.design,
-            "sha256": sample.sha256,
-        },
-        "target_wrong_rate": tiers.target_wrong_rate,
-        "confidence": tiers.confidence,
-        "prices": {
-            "as_of": prices.as_of,
-            "status": prices.status,
-            "sha256": prices.sha256,
-        },
+        **_heading(sample, tiers, prices),
         "arms": arms,
+        "incomplete_arms": stopped,
         "frontier": frontier(_frontier_points(arms)),
         **_paired(table, summaries, sample),
         "grading_cost": grading_cost(run_root, prices),

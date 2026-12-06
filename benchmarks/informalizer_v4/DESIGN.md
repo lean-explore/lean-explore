@@ -41,6 +41,8 @@ For each arm the input database is copied, every declaration outside the arm's t
 
 A wrapper around the production provider journals every call (prompt digest, raw response, token usage, cost) and reserves the most the call can cost before it is sent (see Spending). A resumed run starts from a fresh copy and answers journaled prompts from the journal, so it rebuilds the same requests and pays only for the missing ones. A transient failure (a rate limit, a server error, a timeout, a dropped connection) is retried after a pause that doubles from 2 to 60 seconds with jitter, or for as long as a `Retry-After` header asks, up to 300 seconds. Such failures are charged but do not count against a prompt's attempt limit, so a resumed run tries those prompts again.
 
+An arm that a cap or a refused request stops part way keeps what it described, and its summary records why it stopped. What it described covers the files or groups sent first, which are not a random sample, so `grade` skips the arm and names it, and `analyze` and the report list it as incomplete and leave it out of every rate, comparison and frontier until a resumed run finishes it.
+
 ## Grading reference
 
 Graders never see the statement context the generator read. Their packet is built from the exact route's exporter file (`lean/ExportStatements.lean`): a header line with `schema` `lean-explore-statements` and `version` 1, then one record per constant with `name`, `module`, `kind`, `info`, `flags`, `signature`, `doc`, `value`, `extends` and `type_constants`. A reference with another schema version is refused.

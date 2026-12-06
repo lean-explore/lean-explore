@@ -184,6 +184,27 @@ def _graders(analysis: Mapping[str, Any], fold: Mapping[str, Any] | None) -> lis
     return lines
 
 
+def _incomplete(analysis: Mapping[str, Any]) -> list[str]:
+    """Lines naming the arms left out because their generation stopped."""
+    stopped = analysis.get("incomplete_arms") or {}
+    if not stopped:
+        return []
+    lines = [
+        "## Incomplete arms",
+        "",
+        "Generation of these arms stopped before it finished, so they are not "
+        "graded and are left out of every table and test in this report. Resume "
+        "them with a new dry run and confirmation, then grade and analyze again.",
+        "",
+    ]
+    for arm, info in stopped.items():
+        lines.append(
+            f"- `{arm}`: {info.get('described_targets')} of {info.get('targets')} "
+            f"targets described; stopped by {info.get('stopped_by')}"
+        )
+    return [*lines, ""]
+
+
 def _costs(analysis: Mapping[str, Any]) -> list[str]:
     """Lines on grading cost."""
     total = analysis["grading_cost"].get("total")
@@ -218,6 +239,7 @@ def render_report(
     lines = [
         *_heading(analysis),
         "",
+        *_incomplete(analysis),
         table(rows, ARM_COLUMNS),
         "",
         "Upper bounds are exact one-sided Clopper-Pearson bounds on the wrong "
