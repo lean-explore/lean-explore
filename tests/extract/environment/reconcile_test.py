@@ -249,6 +249,17 @@ def test_instance_declared_again_in_another_module(source_file, tmp_path, listed
     ]
 
 
+def test_stale_module_is_named_with_advice(source_file, caplog):
+    """Each module whose build does not match its source gets a warning."""
+    _, report = _reconcile(source_file, CONSTANTS[1:])
+
+    with caplog.at_level("WARNING"):
+        report.log()
+
+    assert "STALE BUILD: M was not built from its source" in caplog.text
+    assert "`lake build M`" in caplog.text
+
+
 def test_guessed_name_that_lean_lacks_is_dropped(source_file):
     """A generated name of the parser that is not a constant is no row."""
     rows, report = _reconcile(source_file, CONSTANTS)

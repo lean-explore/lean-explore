@@ -105,8 +105,15 @@ class Reconciliation:
                 "Modules not in the export include %s",
                 ", ".join(self.uncovered_modules[:5]),
             )
-        for module, reason in list(self.inconsistent_modules.items())[:20]:
-            logger.warning("Export does not match the source of %s: %s", module, reason)
+        for module, reason in self.inconsistent_modules.items():
+            logger.warning(
+                "STALE BUILD: %s was not built from its source (%s), so its "
+                "statements are reconstructed from the source. Rebuild it with "
+                "`lake build %s`, export the package again and rerun the parse.",
+                module,
+                reason,
+                module,
+            )
         if self.missing_files:
             logger.warning(
                 "%d exported constants are in modules without a source file",
