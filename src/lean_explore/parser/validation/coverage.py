@@ -7,16 +7,8 @@ Usage:
 RANGES.jsonl comes from DumpFacts.lean, which adds the flags `matcher` and `projfn` to
 the format of DumpRanges.lean. PARSER.jsonl comes from `lean-source --root SOURCE_ROOT`.
 
-A constant is indexable when doc-gen4 renders it and LeanExplore keeps it:
-
-* it has a declaration range;
-* its name is not internal (`Name.isInternalDetail`, which covers private names);
-* it is not an auxiliary recursor, a `noConfusion` declaration, a recursor or a
-  matcher;
-* it is not a field or parent projection of a structure, nor a constructor, which
-  doc-gen4 lists on the page of their type without rendering them;
-* it is not a `toFoo` declaration whose source lines are those of another indexable
-  constant, which LeanExplore drops as a duplicate of its structure.
+The indexable constants are those of `indexable.py`, which `compare_statements.py`
+counts against too: the constants doc-gen4 renders and LeanExplore keeps.
 
 Recall counts the indexable constants whose fully qualified name the parser emits in the
 same module; the exact column counts only names not marked approximate. Precision counts
@@ -34,6 +26,7 @@ import json
 import os
 import re
 
+import indexable as index
 from compare import Sources, classify, norm, user_name
 
 ATTRIBUTES = (
@@ -55,7 +48,6 @@ NOT_INDEXED_KINDS = {
     "example",
     "proof_wanted",
 }
-EXCLUDED_FLAGS = {"internal", "auxrec", "noconf", "matcher", "projfn"}
 
 
 def confidence(p: dict) -> str:
@@ -67,21 +59,15 @@ def confidence(p: dict) -> str:
 
 def indexable(refs: list[dict]) -> list[dict]:
     """Return the reference constants that the index should hold."""
-    kept = [
-        r
-        for r in refs
-        if "r" in r
-        and r["k"] not in ("rec", "ctor")
-        and not EXCLUDED_FLAGS & set(r["f"])
-    ]
-    lines = collections.Counter((r["m"], r["r"][0], r["r"][2]) for r in kept)
-
-    def duplicate(r: dict) -> bool:
-        short = user_name(r["n"]).rsplit(".", 1)[-1]
-        is_to = len(short) > 2 and short.startswith("to") and short[2].isupper()
-        return is_to and lines[(r["m"], r["r"][0], r["r"][2])] > 1
-
-    return [r for r in kept if not duplicate(r)]
+    return index.indexable(
+        refs,
+        lambda r: (
+            r["n"],
+            r["k"],
+            r["f"],
+            (r["m"], r["r"][0], r["r"][2]) if "r" in r else None,
+        ),
+    )
 
 
 def attribute_at(src: Sources, r: dict) -> str | None:

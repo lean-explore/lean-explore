@@ -24,7 +24,9 @@ from compare_statements import (  # noqa: E402
     identifiers,
     instance_match_level,
     instance_shape,
+    indexable_keys,
     is_indexable,
+    lean_key,
     match_instances,
     name_confidence,
     normalize_argument,
@@ -532,8 +534,18 @@ class ShapeAndNameTests(unittest.TestCase):
         record = {"range": [1, 0, 1, 5], "flags": [], "kind": "theorem"}
         self.assertTrue(is_indexable(record))
         self.assertFalse(is_indexable({**record, "flags": ["matcher"]}))
+        self.assertFalse(is_indexable({**record, "flags": ["internal_detail"]}))
         self.assertFalse(is_indexable({**record, "kind": "ctor"}))
         self.assertFalse(is_indexable({"flags": [], "kind": "theorem"}))
+
+    def test_duplicate_parent_projection_is_not_indexable(self):
+        """A ``toFoo`` constant on the lines of another kept constant is dropped."""
+        base = {"module": "M", "flags": [], "kind": "def", "range": [3, 0, 5, 1]}
+        structure = {**base, "name": "A", "kind": "inductive"}
+        parent = {**base, "name": "A.toB"}
+        alone = {**base, "name": "A.toC", "range": [7, 0, 7, 9]}
+        keys = indexable_keys([structure, parent, alone])
+        self.assertEqual(keys, {lean_key(structure), lean_key(alone)})
 
     def test_notations_before(self):
         """A notation's token and the names of its expansion, by line."""

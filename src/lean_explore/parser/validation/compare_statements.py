@@ -113,6 +113,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import indexable as index
+
 OPENING = "([{⦃⟨"
 CLOSING = ")]}⦄⟩"
 
@@ -2327,7 +2329,8 @@ _SKIPPED_FLAGS = (
     "recursor",
     "matcher",
 )
-"""Lean predicates that doc-gen4's ``isBlackListed`` skips a constant for."""
+"""Lean predicates that doc-gen4's ``isBlackListed`` skips a constant for, by
+which ``classify_unmatched`` reports a constant."""
 
 _NO_RANGE_SUFFIXES = (
     ("injEq", re.compile(r"\.injEq$")),
@@ -2342,17 +2345,28 @@ _NO_RANGE_SUFFIXES = (
 
 
 def is_indexable(record: dict[str, Any]) -> bool:
-    """Whether doc-gen4 would list a constant as an entry of its own.
+    """Whether a constant passes the rules of ``indexable.py`` on its own.
 
-    doc-gen4 skips a constant without a declaration range and one for which
-    any of ``_SKIPPED_FLAGS`` holds; it renders constructors and projections
-    inside their parent.
+    The ``toFoo`` duplicate rule needs the other constants; see
+    ``indexable_keys``.
     """
-    if "range" not in record:
-        return False
-    if set(record["flags"]) & set(_SKIPPED_FLAGS):
-        return False
-    return record["kind"] != "ctor" and "projection" not in record["flags"]
+    return index.kept(record["kind"], record["flags"], "range" in record)
+
+
+def indexable_keys(environment: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """The keys of the indexable constants of a dump (see ``indexable.py``)."""
+    return {
+        lean_key(record)
+        for record in index.indexable(
+            environment,
+            lambda r: (
+                r["name"],
+                r["kind"],
+                r["flags"],
+                (r["module"], r["range"][0], r["range"][2]) if "range" in r else None,
+            ),
+        )
+    }
 
 
 def _attribute_at(line: str, column: int) -> str | None:
@@ -2447,6 +2461,7 @@ def coverage(
     no environment constant, as JSON Lines files under ``out_dir``.
     """
     named, unnamed = _parser_index(contexts)
+    wanted = indexable_keys(environment)
     out_dir.mkdir(parents=True, exist_ok=True)
     counts: dict[str, collections.Counter] = collections.defaultdict(
         collections.Counter
@@ -2462,7 +2477,7 @@ def coverage(
             if parsed is None and "range" in record:
                 parsed = unnamed.get((record["module"], *record["range"][:2]))
             state = _parser_state(parsed)
-            group = "indexable" if is_indexable(record) else "not-indexable"
+            group = "indexable" if key in wanted else "not-indexable"
             counts[group]["constants"] += 1
             counts[group][f"parser:{state}"] += 1
             if state == "not-emitted":
