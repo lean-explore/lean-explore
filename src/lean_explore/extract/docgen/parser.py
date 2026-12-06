@@ -33,6 +33,7 @@ from lean_explore.extract.docgen.sqlite_reader import (
     validate_docgen_sqlite,
 )
 from lean_explore.extract.docgen.writer import insert_declarations_batch
+from lean_explore.extract.environment.reconcile import ENVIRONMENT_ROUTE
 from lean_explore.extract.packages.config import ExtractionMethod, PackageConfig
 from lean_explore.extract.settings import ParseSettings
 from lean_explore.extract.source.reader import extract_source_package
@@ -177,6 +178,36 @@ def _extract_docgen_package(
     return declarations
 
 
+def _prefer_exported(
+    declarations: list[Declaration],
+) -> tuple[list[Declaration], int]:
+    """Drop the parser rows of names that a statement export has.
+
+    An export lists the constants of an environment that imports every
+    package extracted before it, and a name is one constant there. A row that
+    the parser read in another package under the same name, such as a
+    declaration that a ``module`` file of core keeps private, is therefore not
+    that constant, and the exported row takes the name.
+
+    Args:
+        declarations: The rows of every package, in extraction order.
+
+    Returns:
+        The rows kept, in order, and the number left out.
+    """
+    exported = {
+        row.name for row in declarations if row.statement_route == ENVIRONMENT_ROUTE
+    }
+    kept = [
+        row
+        for row in declarations
+        if row.name not in exported
+        or row.statement_route == ENVIRONMENT_ROUTE
+        or row.name_confidence is None
+    ]
+    return kept, len(declarations) - len(kept)
+
+
 def _extract_all_packages(
     lean_root: Path, settings: ParseSettings | None = None
 ) -> list[Declaration]:
@@ -206,6 +237,13 @@ def _extract_all_packages(
         raise FileNotFoundError("No declarations extracted from any package workspace")
 
     logger.info("Total declarations extracted: %d", len(all_declarations))
+    all_declarations, replaced = _prefer_exported(all_declarations)
+    if replaced:
+        logger.info(
+            "Left out %d parser rows whose names a statement export gives "
+            "another package",
+            replaced,
+        )
 
     # Filter out auto-generated 'to*' projections that share source with parent
     all_declarations, projection_count = filter_auto_generated_projections(
