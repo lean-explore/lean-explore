@@ -2,7 +2,7 @@
 
 Usage:
     python compare_statements.py contexts LEAN_ROOT OUT_DIR [--code SRC]
-        [--known-names NAMES.txt] [--package mathlib]
+        [--known-names NAMES.txt] [--package mathlib] [--no-derive-names]
     python compare_statements.py compare STATEMENTS.jsonl OUT_DIR [--contexts DIR]
 
 ``contexts`` runs the extraction code under test the way the pipeline does
@@ -13,6 +13,9 @@ parser declaration, its statement context and the scope it was resolved in
 to ``contexts.jsonl`` and ``scopes.jsonl``. ``--code`` (or the environment
 variable ``LEAN_EXPLORE_SRC``) selects the ``src`` directory to import the
 Python code from; ``lean_source_parser`` comes from the running interpreter.
+Names are derived as the pipeline derives them by default;
+``--no-derive-names`` reads the files without derived names, as earlier
+revisions did.
 
 ``compare`` joins those files with the output of ``DumpStatements.lean`` and
 writes ``metrics.json`` and one JSON Lines file per mismatch category.
@@ -54,8 +57,7 @@ Named variables
     against the names of the non-instance binders of V, O and T. A name in
     Lean only is missing, a name shown only is extra. For a name that occurs
     once on each side, the binder info and the type's dependencies on other
-    binders are compared too. Hypotheses that ``include`` names are counted
-    separately.
+    binders are compared too.
 
 What Lean adds that the source cannot show
     A missing name is not counted as a mismatch, and the declaration is not
@@ -76,10 +78,15 @@ Generated constants
     as ``simps`` and ``reassoc`` do, or dropping them, as ``ext_iff`` does,
     is a Lean addition; any other shape is a mismatch.
 
+An anonymous instance named by a derived name states itself and is
+compared as a written declaration.
+
 A declaration is ``exact`` when every comparison agrees, ``lean-additions``
 when the only differences are the additions above, and ``mismatch`` otherwise.
 Each mismatch carries cause labels: the source pattern that produced it.
-Only declarations the pipeline stores (``reader.is_stored``) are compared.
+Only declarations the pipeline stores (``reader.is_stored``) are compared. A
+stored declaration without a statement context is counted under
+``skipped["no-statement-context"]``.
 
 Normalization removes comments, coercion arrows (``↑ ⇑ ↥``), guillemets,
 universe levels of ``Sort``/``Type`` and explicit universes, writes
@@ -1317,6 +1324,7 @@ def _declaration_record(
         "kind": declaration["kind"],
         "generated": declaration["generated"],
         "approximate": declaration["approximate"],
+        "low_confidence": declaration.get("low_confidence", False),
         "origin": declaration["origin"],
         "parent": declaration["parent"],
         "modifiers": declaration["modifiers"],
@@ -1401,10 +1409,11 @@ def _context_flags(
     paths: list[Path],
     parsed: list[list[dict[str, Any]]],
     context_paths: list[Path],
-) -> list[dict[int, tuple[str, list[str]]]] | None:
-    """The confidence and heuristics of each statement context, by file and index.
+) -> list[dict[int, tuple[str, list[str], list[Any]]]] | None:
+    """The confidence, heuristics and shown declaration of each statement context.
 
-    None when the parser under test does not report them.
+    By file and index; the shown declaration is its file name and index. None
+    when the parser under test does not report them.
     """
     try:
         written = pipeline.parser.statement_contexts(
@@ -1419,9 +1428,16 @@ def _context_flags(
         (entry for file in written for entry in file.values()), {}
     ):
         return None
+    names = [
+        declarations[0]["file"] if declarations else None for declarations in parsed
+    ]
     return [
         {
-            index: (entry["confidence"], list(entry["heuristics"]))
+            index: (
+                entry["confidence"],
+                list(entry["heuristics"]),
+                [names[entry["shown"][0]], entry["shown"][1]],
+            )
             for index, entry in file.items()
         }
         for file in written
@@ -1464,8 +1480,9 @@ def _write_file_records(
             record["shown"] = list(shown) if shown else None
             flags = state.get("flags", {}).get(declaration["index"])
             if flags is not None:
-                record["confidence"], record["heuristics"] = flags
-        if scopes and not declaration["generated"]:
+                record["confidence"], record["heuristics"], record["shown"] = flags
+        states_itself = context is not None and context.note is None
+        if scopes and (states_itself or not declaration["generated"]):
             start = declaration["range"][0]
             earlier = [offset for offset in scopes if offset <= start]
             if earlier:
@@ -1482,11 +1499,13 @@ def build_contexts(
     package: str,
     known_names: list[str],
     out_dir: Path,
+    derive_names: bool = True,
 ) -> dict[str, Any]:
     """Write every parser declaration with its statement context and scope.
 
     The files, context files and parser arguments are those of
-    ``reader.extract_source_package`` and ``reader._read_rows``.
+    ``reader.extract_source_package`` and ``reader._read_rows`` with the
+    default settings, or without derived names.
     """
     configuration = pipeline.registry.PACKAGE_REGISTRY[package]
     source_root = lean_root / package / "source"
@@ -1506,6 +1525,7 @@ def build_contexts(
         references=True,
         known_names=known_names,
         include_approximate=False,
+        **({"derive_names": True} if derive_names else {}),
     )
     parsed_at = time.monotonic()
     contexts = pipeline.statement_context.statement_contexts(
@@ -1537,6 +1557,7 @@ def build_contexts(
         "files": len(paths),
         "context_files": len(context_paths),
         "known_names": len(known_names),
+        "derive_names": derive_names,
         "parser_module": getattr(pipeline.parser, "__file__", None),
         "code_module": getattr(pipeline.statement_context, "__file__", None),
         "parse_seconds": round(parsed_at - started, 1),
@@ -1580,6 +1601,7 @@ def contexts_main(arguments: argparse.Namespace) -> int:
         arguments.package,
         known_names,
         arguments.out_dir,
+        arguments.derive_names,
     )
     metadata["code_root"] = code
     with open(arguments.out_dir / "contexts.meta.json", "w", encoding="utf-8") as out:
@@ -2522,10 +2544,17 @@ def _parser_without_constant(
 
 
 def provenance(record: dict[str, Any]) -> str:
-    """Say whether a declaration is written, an alias or generated."""
+    """Say whether a declaration is written, an alias, generated or a derived name."""
     if record["generated"]:
-        return "generated"
+        return "derived-name" if record.get("note", "") is None else "generated"
     return "alias" if record["kind"] == "alias" else "written"
+
+
+def name_confidence(record: dict[str, Any]) -> str:
+    """The confidence of a parser declaration's name, as ``reader`` names it."""
+    if record.get("low_confidence"):
+        return "low"
+    return "approximate" if record.get("approximate") else "exact"
 
 
 def _groups(record: dict[str, Any], lean: dict[str, Any]) -> list[str]:
@@ -2543,6 +2572,7 @@ def _groups(record: dict[str, Any], lean: dict[str, Any]) -> list[str]:
             f"stored-provenance:{origin}",
             f"stored-kind:{record['kind']}",
         ]
+        groups.append(f"stored-name-confidence:{name_confidence(record)}")
         if record.get("confidence"):
             groups.append(f"stored-confidence:{record['confidence']}")
             groups += [f"stored-heuristic:{name}" for name in record["heuristics"]]
@@ -2622,7 +2652,7 @@ def through_parent(run: Run, record: dict[str, Any], lean: dict[str, Any]) -> bo
     ``foo_iff``. The note says how the two differ.
     """
     if record["generated"]:
-        return True
+        return record.get("note") is not None
     if record["kind"] != "alias" or not record.get("shown"):
         return False
     shown = run.contexts.get(tuple(record["shown"]))
@@ -2683,7 +2713,11 @@ def compare_all(
     )
     skipped: collections.Counter[str] = collections.Counter()
     for record in run.contexts.values():
-        if not record["name"] or "statement" not in record:
+        if not record["name"]:
+            continue
+        if "statement" not in record:
+            if record["stored"]:
+                skipped["no-statement-context"] += 1
             continue
         if not record["stored"]:
             # Only stored declarations are described; see `reader.is_stored`.
@@ -2769,6 +2803,10 @@ def compare_main(arguments: argparse.Namespace) -> int:
     source_root = arguments.source_root or (
         Path(metadata["source_root"]) if "source_root" in metadata else None
     )
+    if source_root is None or not source_root.is_dir():
+        # Without the sources every name a statement mentions passes as
+        # auto-bound, and the comparison is lenient without saying so.
+        raise SystemExit(f"no package sources at {source_root}: pass --source-root")
     started = time.monotonic()
     by_key, by_position, environment = load_environment(arguments.statements)
     contexts = {
@@ -2823,6 +2861,12 @@ def main() -> int:
         "--known-prefixes",
         default="Init,Std,Lean,Batteries",
         help="modules whose names the pipeline knows from earlier packages",
+    )
+    contexts.add_argument(
+        "--no-derive-names",
+        dest="derive_names",
+        action="store_false",
+        help="read the files without derived names",
     )
     compare = stages.add_parser("compare", help="compare with a statements dump")
     compare.add_argument("statements", type=Path)

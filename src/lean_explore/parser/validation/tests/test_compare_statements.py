@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from compare_statements import (  # noqa: E402
     Facts,
+    Run,
     SourceBinder,
     Sources,
     _add_inductive_header,
@@ -16,6 +17,7 @@ from compare_statements import (  # noqa: E402
     apply_binder_updates,
     blank_comments,
     bound_in,
+    compare_all,
     compare_declaration,
     compare_shape,
     constructor_parameters_implicit,
@@ -24,11 +26,14 @@ from compare_statements import (  # noqa: E402
     instance_shape,
     is_indexable,
     match_instances,
+    name_confidence,
     normalize_argument,
     normalize_type,
     own_binders,
     parse_binder_list,
+    provenance,
     redeclared_after,
+    through_parent,
     type_mentions,
     user_name,
     variable_line,
@@ -556,6 +561,36 @@ class ShapeAndNameTests(unittest.TestCase):
         self.assertIn("stored-confidence:approximated", groups)
         self.assertIn("stored-heuristic:class-variable", groups)
         self.assertIn("stored-heuristic:out-param", groups)
+
+    def test_groups_by_name_confidence(self):
+        """A stored declaration counts under the confidence of its name."""
+        lean = {"kind": "instance"}
+        record = {"generated": True, "kind": "instance", "stored": True}
+        low = {**record, "approximate": True, "low_confidence": True}
+        self.assertIn("stored-name-confidence:exact", _groups(record, lean))
+        self.assertIn("stored-name-confidence:low", _groups(low, lean))
+        self.assertEqual(
+            name_confidence({**record, "approximate": True}), "approximate"
+        )
+
+    def test_derived_instance_name_is_compared_as_written(self):
+        """A derived instance name states itself; a generated constant does not."""
+        derived = {"generated": True, "kind": "instance", "note": None}
+        generated = {**derived, "kind": "theorem", "note": "From `f` by `simps`."}
+        self.assertFalse(through_parent(None, derived, {}))
+        self.assertTrue(through_parent(None, generated, {}))
+        self.assertEqual(provenance(derived), "derived-name")
+        self.assertEqual(provenance(generated), "generated")
+
+    def test_stored_declaration_without_context_is_counted(self):
+        """A stored declaration without a statement context is skipped visibly."""
+        record = {"name": "A.b_ext", "stored": True, "generated": True}
+        unstored = {**record, "name": "A.c", "stored": False}
+        run = Run(
+            {}, {("A.lean", 0): record, ("A.lean", 1): unstored}, {}, Sources(None)
+        )
+        metrics = compare_all(run, {}, [])
+        self.assertEqual(metrics["skipped"], {"no-statement-context": 1})
 
 
 if __name__ == "__main__":
