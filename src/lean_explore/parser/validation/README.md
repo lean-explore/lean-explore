@@ -47,6 +47,18 @@ The comparison writes machine-readable metrics and fails when the authored-decla
 
 Cached `.olean` ranges can be stale even when the source checkout is correct. `refresh_reference_module.py` recompiles one unchanged source module under its original name in a separate artifact overlay. It records the source hash, compilation command and old/new reference rows. Use a fresh `--work` directory for each refresh. Preserve that provenance with the results; do not edit reference positions to make a comparison pass.
 
+## Coverage of indexable constants
+
+`coverage.py` reports recall by name over the constants an index needs, per category, and the precision of the parser's names, split into exact, approximate and approximate with low confidence. Its reference comes from `DumpFacts.lean`, which writes the ranges with the flags that decide what doc-gen4 renders, and the instance, structure and `simps` facts used to check derived names:
+
+```sh
+DUMP_RANGES=ranges.jsonl DUMP_FACTS=facts.jsonl DUMP_PREFIX=Mathlib \
+  lake env lean /path/to/src/lean_explore/parser/validation/DumpFacts.lean
+lean-source --root "$MATHLIB" "$MATHLIB/Mathlib" --derive-names -o mathlib.jsonl
+python /path/to/src/lean_explore/parser/validation/coverage.py ranges.jsonl mathlib.jsonl "$MATHLIB" \
+  --json coverage.json --misses misses
+```
+
 ## Anthropic FLT reference
 
 Use Anthropic's `tools/docs-site/gen/extract.py` to produce its main-theorem reference, then run:
@@ -59,7 +71,7 @@ This checks each reference theorem's name, kind and exact signature text. It cov
 
 ## Generated `simps` names
 
-Explicit `simps` projection names can be resolved from source when their directly annotated structure and `initialize_simps_projections` configuration are known. This includes `as_prefix` names such as `coe_copy`. Inferred result types and recursive projection expansion need elaboration.
+Explicit `simps` projection names can be resolved from source when their directly annotated structure and `initialize_simps_projections` configuration are known. This includes `as_prefix` names such as `coe_copy`. With `--derive-names`, the lemmas of a `simps` attribute without projections are derived from the declaration's type and value where the sources settle them; the rest need elaboration.
 
 For a project that is already built, export Lean's generated names as a separate semantic sidecar:
 

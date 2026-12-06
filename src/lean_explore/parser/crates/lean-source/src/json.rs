@@ -90,8 +90,8 @@ pub fn write_decls(
         }
         let _ = write!(
             out,
-            ",\"generated\":{},\"approximate\":{}",
-            d.generated, d.approximate
+            ",\"generated\":{},\"approximate\":{},\"low_confidence\":{}",
+            d.generated, d.approximate, d.low_confidence
         );
         out.push_str(",\"origin\":");
         match d.origin {

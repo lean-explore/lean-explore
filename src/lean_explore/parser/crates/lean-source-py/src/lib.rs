@@ -46,6 +46,7 @@ fn decls_to_py<'py>(
         o.set_item("name", d.name.as_deref())?;
         o.set_item("generated", d.generated)?;
         o.set_item("approximate", d.approximate)?;
+        o.set_item("low_confidence", d.low_confidence)?;
         o.set_item("origin", d.origin.map(|s| slice(src, s)))?;
         o.set_item("parent", d.parent)?;
         let mods: Vec<&str> = Modifier::ALL
