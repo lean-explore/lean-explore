@@ -8,7 +8,7 @@ and notes are what a parse-only V4 database holds. Three databases follow:
   ``source``, as a build without ``--statement-export`` writes it;
 - ``exact.db``: the same rows with route ``environment``, a deterministic
   tenth of the contexts changed (standing in for contexts Lean prints
-  differently) and a twentieth left on route ``source`` (standing in for
+  differently) and a twentieth on route ``fallback`` (standing in for
   declarations the exact route could not match to the export);
 - ``main.db``: the same rows without statement contexts.
 
@@ -118,7 +118,7 @@ def add_route(path: Path, exact: bool) -> None:
                 (("\n-- as elaborated", name) for name in names if changed(name)),
             )
             connection.executemany(
-                "UPDATE statement_contexts SET route = 'source' WHERE name = ?",
+                "UPDATE statement_contexts SET route = 'fallback' WHERE name = ?",
                 ((name,) for name in names if fallback(name)),
             )
         connection.commit()

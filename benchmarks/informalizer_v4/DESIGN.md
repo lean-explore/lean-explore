@@ -30,7 +30,7 @@ A tier may list its default arms in `tiers.json`. Without `--arms`, `dry-run` pl
 The inputs are three extraction databases:
 
 - `parser`: a V4 build without `--statement-export`. Every statement context comes from the source parser, with `statement_contexts.route` set to `source`.
-- `exact`: a V4 build with `--statement-export mathlib=FILE`. A context matched to the statement Lean exported has route `environment`; a declaration the export could not supply falls back to the parser and has route `source`. The sample records this route for each sampled declaration, so fallbacks can be told apart in the analysis.
+- `exact`: a V4 build with `--statement-export mathlib=FILE`. A context matched to the statement Lean exported has route `environment`; a declaration in a module the export does not cover or match falls back to the parser and has route `fallback`. The sample records this route for each sampled declaration, so fallbacks can be told apart in the analysis.
 - `main`: the inputs of the current main branch, without statement contexts. These arms run only when that database is given.
 
 Reasoning effort is passed exactly as production passes `--informalize-reasoning-effort`. For OpenRouter, production's `OpenRouterGenerator` adds `"reasoning": {"effort": <effort>}` to the body of a synchronous chat completion: `high` is sent as `{"effort": "high"}`, `none` switches reasoning off, and `default` sends no effort. Reasoning tokens are recorded, priced and reported apart from visible output in the dry run, the journals, the analysis and the report.
