@@ -343,7 +343,26 @@ lake env lean --run /path/to/lean-explore/lean/ExportStatements.lean mathlib.jso
 
 Without `--scopes`, scoped notation is spelled out as the constant it stands for, as in `CategoryTheory.CategoryStruct.comp f g` for `f ≫ g`. On Mathlib, `--scopes` changes a quarter of the signatures, a third of them in the `CategoryTheory` namespace, where they become 14% shorter.
 
-The first line describes the export. Each further line is one constant: its kind, Lean's flags for it, its declaration range, its docstring, and its signature as Lean prints it; the comment at the top of the script lists every field and printing option. Nothing is filtered out. On Mathlib at commit aae61ae (Lean 4.32.0) the export holds 567,167 constants of 8,265 modules, of which 304,127 are indexed. Writing the scopes takes about ten seconds. The export runs in one process in about 15 minutes, or 27 with `--scopes`, and needs up to 8.4 GB of memory.
+The first line describes the export. Each further line is one constant: its kind, Lean's flags for it, its declaration range, its docstring, and its signature as Lean prints it; the comment at the top of the script lists every field and printing option. Nothing is filtered out, but each name is written once. A name that several modules list, such as an equation lemma that each of them creates, or an instance that two modules which do not import each other both declare, is written by the module that Lean assigns it to (`Environment.getModuleIdxFor?`), with the other modules in `also_in`; the header's `duplicates_dropped` counts the lines left out. On Mathlib at commit aae61ae (Lean 4.32.0) the export holds 566,371 constants of 8,265 modules, of which 304,125 are indexed, and leaves out 796 repeated lines. Writing the scopes takes about ten seconds. The export runs in one process in about 24 minutes with `--scopes` and needs up to 8.7 GB of memory.
+
+### Statements that print alike
+
+Lean's printer leaves out implicit and instance arguments, universe levels and the binder types of `fun`, and notation can make two functions look the same. Two different terms can then print alike: `MonCat.mul_of` reads `a * b = a * b` with a different multiplication on each side, and a theorem can show a hypothesis that reads exactly like its conclusion. A model shown such a statement describes a triviality.
+
+The exporter looks for this on the elaborated term. It compares the hypotheses and the conclusion of each signature as printed, the binder types, the explicit arguments of each application, such as the two sides of an equation, and any two subterms whose visible parts agree. A proof is never a difference, since two proofs of one proposition are equal. When two different terms print alike, the signature is printed again with the least detail that tells them apart, trying in order:
+
+| Level | Detail added | Printed first | Printed again |
+| --- | --- | --- | --- |
+| `universe_or_binder` | the universe levels or `fun` binder types that differ | `SSet ⥤ SSet` | `SSet.{u} ⥤ SSet.{max u v}` |
+| `type_ascription` | the type of each part | `‖2‖ = 2` | `‖(2 : ℂ)‖ = (2 : ℝ)` |
+| `named_argument` | the hidden argument that differs, by name | `max = max` | `max (self := x) = max (self := y)` |
+| `function_name` | each function by its full name instead of shared notation | `P.FG ↔ P.FG` | `Subgroup.FG P ↔ Submonoid.FG P.toSubmonoid` |
+| `explicit_application` | every argument of the applications concerned | `𝓝 a ≤ 𝓝 a` | `@nhds α t₁ a ≤ @nhds α t₂ a` |
+| `explicit_signature` | every argument of the whole signature | | |
+
+The line then also has `signature_plain`, the signature as first printed, `ambiguity`, which parts print alike, `ambiguity_causes`, what tells them apart, and `disambiguation`, the level used, or `unresolved` when no level separates the parts and the plain signature is kept. The instructions tell the model to keep these differences in its description.
+
+On Mathlib at commit aae61ae, 15,443 of the 304,125 indexed constants have parts that print alike. 15,419 are printed again, 13,813 with type ascriptions, 958 with universe levels or binder types, 365 with explicit applications, 234 with named arguments, 39 with full function names and 10 with every argument, and these signatures become 19% longer. Most differ in an implicit or instance argument, often the type of a numeral, as in `(1 : ℚ)` and `(1 : ℕ)`. The other 24 are left `unresolved`: they are numerals, coercions and terms that differ only in universe levels, and in those checked the rest of the statement fixes their type. A text check for an equation or equivalence with the same text on both sides, or a last hypothesis that reads like the conclusion, still finds 32 theorems: in 26 the two sides are the same term, and in 6 they differ only inside proofs (see [Limitations](#limitations)).
 
 ### Parsing with an export
 
@@ -354,9 +373,10 @@ python -m lean_explore.extract --parse-docs --statement-export mathlib=mathlib.j
 `--statement-export PACKAGE=FILE` can be given once for each source package. The parser still reads every file and supplies the source text, links, doc comments, bodies and references. For each module:
 
 - A module that the export does not cover is read by the parser alone, as without an export.
-- Every declaration that the parser reads under its written name must be a constant of the export, in the same module and with the same range. The constant may be private without the source saying so (a constructor of a private type, or a declaration that the module system keeps private), and is then left out like any private constant. Every instance the source leaves unnamed must have the range of an exported constant, and no constant may end past the end of the file. If any of this fails, the build is not of these sources: the module is read by the parser alone, and the log names the first difference.
+- Every declaration that the parser reads under its written name must be a constant of the export, in the same module and with the same range. The constant may be private without the source saying so (a constructor of a private type, or a declaration that the module system keeps private), and is then left out like any private constant. Every instance the source leaves unnamed must have the range of an exported constant, and no constant may end past the end of the file. The exception is a constant that the export assigns to another module and whose `also_in` lists this one: the export has the range of the other declaration, and this one is dropped. If any of this fails, the build is not of these sources: the module is read by the parser alone, and the log warns `STALE BUILD` for each such module, with the first difference and the module to rebuild (see [Refreshing one module](#refreshing-one-module)).
 - The rows of a module read by the parser alone have the route `fallback`, and the log summary gives their number and the number of such modules.
-- Otherwise the module's rows are exactly its indexed constants. A constant is indexed unless it has no declaration range, is private, is one of Lean's auxiliary constants (internal names, recursors, `noConfusion`, matchers, equation lemmas), is a structure field or a `mk` constructor, or is a helper declared by `where`, `let rec` or `deriving`. Anonymous instances and the constants that `to_additive`, `simps`, `reassoc` and other attributes generate therefore get rows under their Lean names. A constant is matched to the parser's declaration of the same name, an anonymous instance to the one with the same range. A constant the parser has no declaration for takes its source text and link from Lean's range and its references from the constants its type mentions. Names the parser derived for an attribute that Lean does not have are dropped.
+- Otherwise the module's rows are exactly its indexed constants. A constant is indexed unless it has no declaration range, is private, is one of Lean's auxiliary constants (internal names, recursors, `noConfusion`, matchers, equation lemmas), is a structure field or a `mk` constructor, or is a helper declared by `where`, `let rec` or `deriving`. Anonymous instances and the constants that `to_additive`, `simps`, `reassoc` and other attributes generate therefore get rows under their Lean names. A constant is matched to the parser's declaration of the same name, an anonymous instance to the one with the same range. A constant the parser has no declaration for takes its source text and link from Lean's range and its references from the constants its type mentions. When the parser predicts the constant's name together with the declaration it comes from, or that range lies in a declaration of the file or in an `attribute` command that names one, as for the constants that `simps`, `to_additive`, `ext` or a `deriving` clause generate, the row is shown with that declaration instead: its source text and link, its definition quoted first among the terms used, and a note that the constant is generated from it and that the statement shown is the constant's own. On Mathlib at commit aae61ae this applies to 42,276 of the 46,171 rows from the export alone: 25,634 whose name the parser predicts, 16,540 found by the position of their range and 102 by an `attribute` command. Names the parser derived for an attribute that Lean does not have are dropped.
+- A name has one row. A row that the parser builds in a module read alone does not take a name that the export assigns to another module.
 
 The statement shown to the model is stored in `statement_contexts` with `route` set to `environment`. A reconstructed statement has `source` in a package without an export and `fallback` in one with an export. An exact statement is:
 
@@ -365,6 +385,25 @@ The statement shown to the model is stored in `statement_contexts` with `route` 
 - for a definition that an attribute generates: the signature and the value Lean elaborated, if it fits the exporter's length limits, and otherwise the signature alone.
 
 A signature lists every argument before the colon, section variables and instance arguments included, and names constants in full where it does not use notation, so no `variable` line is needed.
+
+### Refreshing one module
+
+A module whose build does not match its source is read by the parser alone until the export has it again. Rebuild the module, export it alone, and put its lines in place of the old ones:
+
+```bash
+lake build Mathlib.Foo.Bar
+lake env lean --run /path/to/lean-explore/lean/ExportStatements.lean bar.jsonl Mathlib.Foo.Bar \
+  --import Mathlib --scopes mathlib-scopes.jsonl
+grep -v '"module":"Mathlib.Foo.Bar"' mathlib.jsonl > refreshed.jsonl
+tail -n +2 bar.jsonl >> refreshed.jsonl
+```
+
+`--import Mathlib` prints the module as the full export does and assigns each name to the same module. Importing the module alone is faster, but it can print the module differently where a later module adds notation, and assign to it a name that a module it does not import also lists. A prefix also selects the modules below it, whose lines are replaced the same way. Write the scopes again first if the source has changed, then parse with `refreshed.jsonl`; the module is no longer named in a `STALE BUILD` warning once it matches.
+
+### Limitations
+
+- Core is read by the parser alone, which does not apply the module system's rule that a declaration of a `module` file is private unless it is public. Core's private declarations are therefore stored as rows, and a Mathlib constant with the same name is not stored, since the database keeps the first row of a name. At Mathlib commit aae61ae these are `List.orderedInsert` and `Lean.Elab.Command.withWeakNamespace`, which core declares privately in `Lean.LibrarySuggestions.SineQuaNon` and `Lean.Elab.Command.WithWeakNamespace`.
+- Two terms that differ only in proofs count as the same, since any two proofs of one proposition are equal. An equation between two proofs, such as `congr_arg_refl`, is therefore left as it prints, `⋯ = ⋯`.
 
 ### Which route to use
 

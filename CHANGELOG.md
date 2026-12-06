@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one request.
 - `--statement-export PACKAGE=FILE` reads a source package's statements from a build of it, exported by `lean/ExportStatements.lean`. Each statement is then the signature Lean prints, with every argument and assumption, and anonymous instances and attribute-generated constants are stored under their Lean names. Modules that the build does not match keep the reconstructed statements. The `route` column of `statement_contexts` records which one each declaration got (`environment`, `source`, or `fallback` for a reconstructed statement in a package with an export), and the parse step logs the number of fallback rows and modules.
 - `python -m lean_explore.extract.environment.scopes` writes the namespace and `open` commands of each declaration of a package, and `lean/ExportStatements.lean --scopes FILE` uses them to print scoped notation, such as `≫` or `π`, as the source writes it.
+- When two different terms in a signature print alike, such as the sides of `a * b = a * b` with a different multiplication on each side, the statement exporter prints the signature again with the least detail that tells them apart. The export records the plain signature, the kind of ambiguity, its cause and the detail added (`signature_plain`, `ambiguity`, `ambiguity_causes`, `disambiguation`).
+- A constant that an attribute or a `deriving` clause generates, and that the source does not write, is shown with the declaration it is generated from: that declaration's source text and link, its definition among the terms used, and a note naming it.
 
 ### Changed
 - Descriptions are written for a reader who does not know Lean: type class
@@ -42,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`lean_source_parser.statement_contexts`, `lean-source --statements`)
   instead of Python code. The stored contexts are unchanged; on Mathlib the
   step takes 3 s instead of 32 s.
+- The statement exporter writes each name once, from the module Lean assigns it to, and lists the other modules in `also_in`; the header's `duplicates_dropped` counts the lines left out. Reconciliation keeps one row per name, and a module that declares another module's constant again still matches the export.
+- A module whose build does not match its source is reported in a `STALE BUILD` warning that names the module to rebuild.
 
 ## [1.3.0] - 2026-08-02
 
