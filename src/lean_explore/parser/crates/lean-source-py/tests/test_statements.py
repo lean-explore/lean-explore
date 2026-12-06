@@ -94,6 +94,18 @@ class StatementContextsTest(unittest.TestCase):
             lean_source_parser.statement_contexts(
                 [self.demo], declarations=[parsed[0][1:]]
             )
+        orphan = [dict(parsed[0][0], parent=len(parsed[0]))] + parsed[0][1:]
+        with self.assertRaises(ValueError):
+            lean_source_parser.statement_contexts([self.demo], declarations=[orphan])
+
+    def test_given_declarations_of_a_file_that_is_not_utf8(self):
+        """Command offsets and declaration spans agree on bytes that are not UTF-8."""
+        latin1 = self.root / "Latin1.lean"
+        latin1.write_bytes(b"-- caf\xe9 \xe9\xe9\xe9\n" + SOURCE.encode())
+        parsed = lean_source_parser.parse_files([latin1], references=True)
+        given = lean_source_parser.statement_contexts([latin1], declarations=parsed)
+        self.assertEqual(given, lean_source_parser.statement_contexts([latin1]))
+        self.assertIn("variable", given[0][0][0])
 
 
 INSTANCES = """class Inhabited (α : Sort u) where

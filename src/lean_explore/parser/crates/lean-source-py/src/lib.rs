@@ -483,8 +483,8 @@ impl GivenDeclaration {
 }
 
 /// Reads each file and parses it for its commands, which statement contexts replay. The
-/// commands are read from the text decoded as UTF-8 with replacement characters, as Python
-/// decodes it.
+/// bytes are parsed as they are, as `parse_files` parses them, so that command offsets and
+/// the given declaration spans agree when a file is not valid UTF-8.
 fn read_for_commands(paths: &[PathBuf]) -> std::io::Result<Vec<(Vec<u8>, Parsed)>> {
     paths
         .par_iter()
@@ -492,7 +492,7 @@ fn read_for_commands(paths: &[PathBuf]) -> std::io::Result<Vec<(Vec<u8>, Parsed)
             let source = std::fs::read(path).map_err(|err| {
                 std::io::Error::new(err.kind(), format!("{}: {err}", path.display()))
             })?;
-            let parsed = lean_source::parse(String::from_utf8_lossy(&source).as_bytes());
+            let parsed = lean_source::parse(&source);
             Ok((source, parsed))
         })
         .collect()
@@ -605,6 +605,15 @@ fn statement_contexts<'py>(
                         .collect()
                 })
                 .collect::<PyResult<_>>()?;
+            for (file, declarations) in given.iter().enumerate() {
+                let mut parents = declarations.iter().filter_map(|d| d.parent);
+                if let Some(parent) = parents.find(|&p| p >= declarations.len()) {
+                    return Err(PyValueError::new_err(format!(
+                        "declarations of path {file} name parent {parent} of {}",
+                        declarations.len()
+                    )));
+                }
+            }
             let context_paths = context_paths.unwrap_or_default();
             py.detach(|| -> std::io::Result<_> {
                 let sources = read_for_commands(&paths)?;
