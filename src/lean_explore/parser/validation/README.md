@@ -49,7 +49,7 @@ Cached `.olean` ranges can be stale even when the source checkout is correct. `r
 
 ## Coverage of indexable constants
 
-`coverage.py` reports recall by name over the constants an index needs, per category, and the precision of the parser's names, split by whether they are approximate. Its reference comes from `DumpFacts.lean`, which writes the ranges with the flags that decide what doc-gen4 renders, and the instance, structure and `simps` facts used to check derived names:
+`coverage.py` reports recall by name over the constants an index needs, per category, and the precision of the parser's names, split into exact, approximate and approximate with low confidence. Its reference comes from `DumpFacts.lean`, which writes the ranges with the flags that decide what doc-gen4 renders, and the instance, structure and `simps` facts used to check derived names:
 
 ```sh
 DUMP_RANGES=ranges.jsonl DUMP_FACTS=facts.jsonl DUMP_PREFIX=Mathlib \

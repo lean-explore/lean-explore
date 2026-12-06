@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that to the model in place of the declaration's own source.
 - `--informalize-group-size`: several declarations of a module are asked for in
   one request.
-- `lean-source --derive-names` derives the names of anonymous instances and of the lemmas of `simps` attributes that list no projections from types elaborated from source. Names that depend on what only Lean's elaborator knows are marked approximate or left out. On Mathlib, recall over the constants an index needs rises from 88.75% to 94.07%.
+- `lean-source --derive-names` derives the names of anonymous instances, of their `to_additive` and `to_dual` translations, and of the lemmas of `simps` attributes that list no projections, from types elaborated from source. Names that depend on what only Lean's elaborator knows are marked approximate, flagged `low_confidence` when the guess is often wrong, or left out. On Mathlib, recall over the constants an index needs rises from 88.75% to 97.15% at 98.33% precision, or 95.27% at 99.56% without the names of low confidence.
+- `lean-source` names more generated constants without `--derive-names`: the instances that `deriving` clauses and `deriving instance` commands ask for and the functions their handlers define, syntax declarations without `(name := …)`, library notes, the attributes of `register_simp_attr`, the results of `to_app`, `alias_in` and unnamed `to_fun`, and the attributes written in `(attr := …)`. On Mathlib, recall rises from 88.75% to 89.88% at 99.89% precision.
 - `validation/coverage.py` and `validation/DumpFacts.lean` measure that recall and the precision of derived names.
 
 ### Changed
@@ -38,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed request no longer ends the run. A rejected credential or model
   does, and so does a provider that answers none of the first requests.
 - The cache scan of earlier extraction databases no longer loads embeddings.
+- `lean-source` no longer marks `reassoc` and `elementwise` names approximate, and it looks up the target of an `attribute` command among the declarations of the file before taking it in the current namespace.
 
 ### Fixed
 - The source parser no longer ends a notation command before its `=>` when the pattern goes on at the start of a line.

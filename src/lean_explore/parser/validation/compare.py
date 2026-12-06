@@ -210,7 +210,7 @@ DERIVED = ("generated-constructor", "generated-parent", "generated-attribute")
 def is_anonymous_instance(p: dict, src: Sources) -> bool:
     """True for a parser record of an instance without a written name.
 
-    Its selection is the `instance` keyword, unlike an instance a `deriving` command asks for.
+    Its selection is the `instance` keyword, unlike one a `deriving` command asks for.
     """
     return (
         p["kind"] == "instance"
