@@ -188,7 +188,7 @@ class TestRunCommand:
     async def test_timeout_kills_the_program(self, monkeypatch, caplog):
         """A program that does not finish in time is stopped."""
         caplog.set_level("WARNING")
-        monkeypatch.setattr(text_generation, "_REQUEST_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(text_generation, "REQUEST_TIMEOUT_SECONDS", 0.05)
         script = "import time; time.sleep(30)"
 
         assert await run_command([sys.executable, "-c", script], "") is None

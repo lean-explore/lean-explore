@@ -7,7 +7,10 @@ below implements it, so the pipeline does not depend on which one is used:
 - ``openrouter``: the OpenRouter API (any hosted model, such as DeepSeek),
   billed per token through ``OPENROUTER_API_KEY``.
 - ``codex``: the Codex command-line tool, which runs OpenAI models on the
-  signed-in ChatGPT plan or an API key.
+  signed-in ChatGPT plan or an API key, one ``codex exec`` process per
+  request.
+- ``codex-server``: the same, through one long-running ``codex app-server``
+  process (see ``codex_app_server``).
 - ``claude``: the Claude Code command-line tool, which runs Claude models on
   the signed-in Claude plan or an API key.
 
@@ -39,12 +42,13 @@ from lean_explore.util.openrouter_client import (
 
 logger = logging.getLogger(__name__)
 
-PROVIDERS = ("openrouter", "codex", "claude")
+PROVIDERS = ("openrouter", "codex", "codex-server", "claude")
 """Names accepted by ``create_text_generator``."""
 
 DEFAULT_MODELS = {
     "openrouter": "google/gemini-3-flash-preview",
     "codex": "gpt-6.1-terra",
+    "codex-server": "gpt-6.1-terra",
     "claude": "claude-haiku-5-5",
 }
 """Model used for a provider when none is named."""
@@ -55,7 +59,7 @@ SYSTEM_INSTRUCTIONS = (
 )
 """Replaces a command-line tool's own agent instructions."""
 
-_CODEX_DISABLED_FEATURES = (
+CODEX_DISABLED_FEATURES = (
     "apps",
     "browser_use",
     "browser_use_external",
@@ -78,7 +82,7 @@ Each adds tool definitions to every request; switching them off roughly
 halves the tokens Codex sends on top of the prompt.
 """
 
-_REQUEST_TIMEOUT_SECONDS = 600
+REQUEST_TIMEOUT_SECONDS = 600
 
 _PERMANENT_FAILURE = re.compile(
     r"unauthori[sz]ed|\b401\b|authentication_error|authentication failed"
@@ -249,7 +253,7 @@ async def run_command(command: Sequence[str], prompt: str) -> str | None:
         try:
             output, errors = await asyncio.wait_for(
                 process.communicate(prompt.encode("utf-8")),
-                timeout=_REQUEST_TIMEOUT_SECONDS,
+                timeout=REQUEST_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
             logger.warning("%s timed out", command[0])
@@ -287,7 +291,7 @@ async def _stop(process: asyncio.subprocess.Process) -> None:
     await process.wait()
 
 
-def _require_program(program: str, provider: str) -> None:
+def require_program(program: str, provider: str) -> None:
     """Fail when a provider's command-line tool is not installed."""
     if shutil.which(program) is None:
         raise RuntimeError(
@@ -310,7 +314,7 @@ class CodexGenerator:
         Raises:
             RuntimeError: If the ``codex`` command is not installed.
         """
-        _require_program("codex", "codex")
+        require_program("codex", "codex")
         self.model = model
         self.reasoning_effort = reasoning_effort or "none"
 
@@ -332,7 +336,7 @@ class CodexGenerator:
             "--ephemeral",
             "--json",
         ]
-        for feature in _CODEX_DISABLED_FEATURES:
+        for feature in CODEX_DISABLED_FEATURES:
             command += ["--disable", feature]
         return [*command, "-"]
 
@@ -393,7 +397,7 @@ class ClaudeGenerator:
         Raises:
             RuntimeError: If the ``claude`` command is not installed.
         """
-        _require_program("claude", "claude")
+        require_program("claude", "claude")
         self.model = model
         self.reasoning_effort = reasoning_effort
 
@@ -477,6 +481,10 @@ def create_text_generator(
     model = model or DEFAULT_MODELS[provider]
     if provider == "codex":
         return CodexGenerator(model, reasoning_effort)
+    if provider == "codex-server":
+        from lean_explore.util.codex_app_server import CodexAppServerGenerator
+
+        return CodexAppServerGenerator(model, reasoning_effort)
     if provider == "claude":
         return ClaudeGenerator(model, reasoning_effort)
     return OpenRouterGenerator(model, reasoning_effort)

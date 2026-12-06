@@ -360,7 +360,7 @@ async def run_pipeline(
 )
 @click.option(
     "--informalize-provider",
-    type=click.Choice(["openrouter", "codex", "claude"]),
+    type=click.Choice(["openrouter", "codex", "codex-server", "claude"]),
     default="openrouter",
     help="Model provider: the OpenRouter API, or the Codex or Claude CLI",
 )

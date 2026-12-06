@@ -141,14 +141,25 @@ made before a run ends this way are still written.
 | `--informalize-provider` | Sends requests through | Needs | Default model |
 |---|---|---|---|
 | `openrouter` | The [OpenRouter](https://openrouter.ai) API | `OPENROUTER_API_KEY` | `google/gemini-3-flash-preview` |
-| `codex` | The Codex command-line tool (`codex exec`) | `codex` on `PATH`, signed in | `gpt-6.1-terra` |
+| `codex` | The Codex command-line tool, one `codex exec` process per request | `codex` on `PATH`, signed in | `gpt-6.1-terra` |
+| `codex-server` | The Codex command-line tool, one long-running `codex app-server` process for all requests | `codex` on `PATH`, signed in | `gpt-6.1-terra` |
 | `claude` | The Claude Code command-line tool (`claude --print`) | `claude` on `PATH`, signed in | `claude-haiku-5-5` |
 
-The two command-line providers start one process per request with the tool's
-own instructions replaced and its tools switched off. They add their own
-context to every request, which is why grouping matters most for them. The
-`codex` provider asks for reasoning effort `none` unless
-`--informalize-reasoning-effort` says otherwise.
+The command-line providers replace the tool's own instructions and switch its
+tools off. They add their own context to every request, which is why grouping
+matters most for them. The `codex` and `codex-server` providers ask for
+reasoning effort `none` unless `--informalize-reasoning-effort` says
+otherwise.
+
+`codex` and `claude` start one process per request. `codex-server` starts one
+process for the whole run and sends it every request, so it uses far less
+memory when many requests run at once: with 30 in flight on a Mac, about
+0.4 GB against 3 GB for `codex`, at the same speed. Prefer it for a large run
+with a high `--informalize-max-concurrent`. Codex marks the app server
+experimental, so `codex` remains the fallback if a Codex update changes it.
+The server is given a Codex home of its own that holds only a link to your
+sign-in, so the MCP servers and settings in your Codex configuration are not
+loaded.
 
 ```bash
 # OpenRouter, any hosted model
@@ -217,7 +228,7 @@ commonly used flags:
 | `--informalize / --no-informalize` | on* | Generate natural-language descriptions. |
 | `--embeddings / --no-embeddings` | on* | Generate embeddings. |
 | `--index / --no-index` | on* | Build FAISS + BM25 indices. |
-| `--informalize-provider` | `openrouter` | Where requests are sent: `openrouter`, `codex` or `claude`. |
+| `--informalize-provider` | `openrouter` | Where requests are sent: `openrouter`, `codex`, `codex-server` or `claude`. |
 | `--informalize-model` | the provider's default | Model name for that provider. |
 | `--informalize-reasoning-effort` | the provider's default (`none` for `codex`) | Reasoning effort to request, such as `none` or `low`. |
 | `--informalize-group-size` | `8` | Declarations asked for in one request. |
