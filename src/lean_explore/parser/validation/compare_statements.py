@@ -1305,6 +1305,26 @@ def _file_scopes(pipeline: Pipeline, source: bytes) -> dict[int, dict[str, Any]]
     }
 
 
+_PRIORITY = re.compile(rb"\s*\(\s*priority\s*:=")
+
+
+def _after_priority(source: bytes, start: int) -> int:
+    """Skip the ``(priority := …)`` that may follow the ``instance`` keyword.
+
+    An anonymous instance has no name before it, so it would otherwise read
+    as a binder with a default value.
+    """
+    match = _PRIORITY.match(source, start)
+    if match is None:
+        return start
+    depth = 0
+    for index in range(source.index(b"(", start), len(source)):
+        depth += {40: 1, 41: -1}.get(source[index], 0)
+        if depth == 0:
+            return index + 1
+    return start
+
+
 def _declaration_record(
     declaration: dict[str, Any], source: bytes, stored: bool
 ) -> dict[str, Any]:
@@ -1317,7 +1337,10 @@ def _declaration_record(
     region = ""
     if declaration["name"] and signature is not None:
         end = type_span[0] if type_span else signature[3]
-        region = source[selection[3] : end].decode("utf-8", "replace")
+        begin = selection[3]
+        if source[selection[0] : selection[3]] == b"instance":
+            begin = _after_priority(source, begin)
+        region = source[begin:end].decode("utf-8", "replace")
     return {
         "file": declaration["file"],
         "module": declaration["module"],

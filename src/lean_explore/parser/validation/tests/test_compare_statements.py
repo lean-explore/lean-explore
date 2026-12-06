@@ -12,6 +12,7 @@ from compare_statements import (  # noqa: E402
     SourceBinder,
     Sources,
     _add_inductive_header,
+    _declaration_record,
     _groups,
     after_colon_binders,
     apply_binder_updates,
@@ -22,9 +23,9 @@ from compare_statements import (  # noqa: E402
     compare_shape,
     constructor_parameters_implicit,
     identifiers,
+    indexable_keys,
     instance_match_level,
     instance_shape,
-    indexable_keys,
     is_indexable,
     lean_key,
     match_instances,
@@ -491,6 +492,37 @@ class DeclarationTests(unittest.TestCase):
             [binder.names for binder in own_binders(record["parameters_text"])],
             [["r"], ["a"]],
         )
+
+    def test_priority_of_an_anonymous_instance_is_not_a_binder(self):
+        """``(priority := …)`` after ``instance`` is not a binder; a default is."""
+
+        def names(source: bytes, kind: str, selected: bytes) -> list[list[str]]:
+            def span(text: bytes) -> list[int]:
+                start = source.index(text)
+                return [start, 0, 0, start + len(text), 0, 0]
+
+            declaration = {
+                "file": "A.lean",
+                "module": "A",
+                "index": 0,
+                "name": "instFoo",
+                "kind": kind,
+                "generated": kind == "instance",
+                "approximate": False,
+                "origin": None,
+                "parent": None,
+                "modifiers": [],
+                "range": span(source),
+                "selection": span(selected),
+                "signature": span(source),
+                "type": span(b"Foo f"),
+            }
+            record = _declaration_record(declaration, source, True)
+            return [binder.names for binder in own_binders(record["binders_text"])]
+
+        tail = b" (priority := low + 1) (f : X) : Foo f := sorry"
+        self.assertEqual(names(b"instance" + tail, "instance", b"instance"), [["f"]])
+        self.assertEqual(names(b"def foo" + tail, "def", b"foo"), [["priority"], ["f"]])
 
     def test_instance_on_shadowed_variable(self):
         """An instance before a redeclaration of its variable is about the old one."""
