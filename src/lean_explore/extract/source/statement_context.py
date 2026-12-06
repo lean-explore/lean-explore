@@ -15,6 +15,7 @@ from and a sentence saying how it differs. The rules are documented in the
 parser's ``statement`` module (``lean_source::statement``).
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -34,7 +35,10 @@ class StatementContext:
 
 
 def statement_contexts(
-    parser: ModuleType, paths: list[Path], parsed: list[list[dict[str, Any]]]
+    parser: ModuleType,
+    paths: list[Path],
+    parsed: list[list[dict[str, Any]]],
+    context_paths: Sequence[Path] = (),
 ) -> list[dict[int, StatementContext]]:
     """Write the statement context of every declaration of a package.
 
@@ -44,6 +48,9 @@ def statement_contexts(
         parsed: The declarations of each file, as ``parse_files`` returns them
             with ``references=True``, in the order of ``paths``. The
             references give the target of each alias.
+        context_paths: The source files of the toolchain and of the package's
+            dependencies. Their classes and notations count; their
+            declarations get no context.
 
     Returns:
         For each file, the statement context of each named declaration by its
@@ -52,7 +59,9 @@ def statement_contexts(
         constant whose parent is missing has none.
     """
     written = parser.statement_contexts(
-        [str(path) for path in paths], declarations=parsed
+        [str(path) for path in paths],
+        declarations=parsed,
+        context_paths=[str(path) for path in context_paths],
     )
     return [
         {

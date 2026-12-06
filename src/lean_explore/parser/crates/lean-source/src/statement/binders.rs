@@ -4,6 +4,7 @@
 //! and most Lean code write it. Nothing is elaborated: a group is split at its top-level
 //! colon into names and type.
 
+use super::names::{binder_names, free_names};
 use super::text::{
     char_at, is_space, is_word, mask_strings, push_collapsed, string_literals, strip, words,
 };
@@ -115,8 +116,20 @@ pub fn binder_groups(text: &str) -> Vec<(char, &str)> {
 
 /// Separates the names of a binder group from its type: the words before the top-level colon
 /// and the text after it. A colon inside brackets, or of a `:=`, does not split. A group
-/// without such a colon has no names; its text is returned as the type.
+/// without such a colon has no names; its text is returned as the type. So does a group
+/// whose words before the colon are not all names: `[∀ i : ι, Fintype (β i)]` is an
+/// anonymous instance whose type binds `i`.
 pub fn split_binder(inner: &str) -> (Vec<&str>, &str) {
+    match top_level_colon(inner) {
+        Some(at) if binder_names(&inner[..at]).is_some() => {
+            (words(&inner[..at]).collect(), strip(&inner[at + 1..]))
+        }
+        _ => (Vec::new(), strip(inner)),
+    }
+}
+
+/// The byte offset of the top-level colon of a group, not one of a `:=`, if there is one.
+pub(super) fn top_level_colon(inner: &str) -> Option<usize> {
     let masked = mask_strings(inner);
     let mut depth = 0i64;
     for (at, c) in masked.char_indices() {
@@ -125,10 +138,31 @@ pub fn split_binder(inner: &str) -> (Vec<&str>, &str) {
         } else if CLOSING.contains(&c) {
             depth -= 1;
         } else if c == ':' && depth == 0 && !inner[at + 1..].starts_with('=') {
-            return (words(&inner[..at]).collect(), strip(&inner[at + 1..]));
+            return Some(at);
         }
     }
-    (Vec::new(), strip(inner))
+    None
+}
+
+/// Separates a binder's default from what precedes it, at the top-level `:=`. A default value,
+/// as in `(n : ℕ := 0)`, is a term the binder's type contains. A tactic, as in
+/// `(h : p := by simp)`, is kept as syntax and elaborated only where the argument is
+/// omitted, so it mentions nothing and is returned as empty.
+pub fn split_default(text: &str) -> (&str, &str) {
+    let masked = mask_strings(text);
+    let mut depth = 0i64;
+    for (at, c) in masked.char_indices() {
+        if OPENING.contains(&c) {
+            depth += 1;
+        } else if CLOSING.contains(&c) {
+            depth -= 1;
+        } else if c == ':' && depth == 0 && masked[at + 1..].starts_with('=') {
+            let default = &text[at + 2..];
+            let tactic = words(default).next() == Some("by");
+            return (&text[..at], if tactic { "" } else { default });
+        }
+    }
+    (text, "")
 }
 
 /// The binder groups of a `variable` command or a signature, without the keyword. A group
@@ -311,18 +345,45 @@ fn restore_literals(key: &str, literals: &[&str]) -> String {
 ///
 /// A name declared again with a type replaces its earlier declaration; a name listed again
 /// without a type keeps its type and position and takes the new bracket; a name listed
-/// without a type for the first time is a new variable. Instances are kept as declared.
+/// without a type for the first time is a new variable. Instances are kept as declared,
+/// except that an instance about a name declared again is dropped: it is about the earlier
+/// variable, which the name no longer refers to, so no declaration can use it. After
+/// `variable {R} [CommRing R]` and `variable {R : Type*} [Field R]`, only `[Field R]` is
+/// about the `R` in force.
 pub fn merge_binders<'b>(declared: impl IntoIterator<Item = &'b Binder>) -> Vec<Binder> {
     let mut merged: Vec<Binder> = Vec::new();
     for binder in declared {
         if binder.is_instance() {
             merged.push(binder.clone());
         } else if !binder.type_.is_empty() {
+            let mut redeclared = false;
             for existing in merged.iter_mut().filter(|b| !b.is_instance()) {
+                let before = existing.names.len();
                 existing.names.retain(|name| !binder.names.contains(name));
+                redeclared |= existing.names.len() < before;
             }
-            merged.retain(|b| b.is_instance() || !b.names.is_empty());
-            merged.push(binder.clone());
+            merged.retain(|b| {
+                if !b.is_instance() {
+                    return !b.names.is_empty();
+                }
+                !redeclared || {
+                    let about = free_names(&b.type_, &HashSet::new());
+                    !binder.names.iter().any(|name| about.contains(name))
+                }
+            });
+            // Of two names that are the same, as in `{𝕜 E F F : Type*}`, the second hides
+            // the first.
+            let mut binder = binder.clone();
+            let mut seen = HashSet::new();
+            let mut names: Vec<String> = binder
+                .names
+                .drain(..)
+                .rev()
+                .filter(|name| seen.insert(name.clone()))
+                .collect();
+            names.reverse();
+            binder.names = names;
+            merged.push(binder);
         } else {
             rebracket(&mut merged, binder);
         }

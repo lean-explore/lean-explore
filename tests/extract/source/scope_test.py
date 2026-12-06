@@ -7,7 +7,6 @@ from lean_explore.extract.source.scope import (
     Binder,
     ScopeTracker,
     binder_groups,
-    mask_strings,
     merge_binders,
     normalize,
     parse_binders,
@@ -362,9 +361,8 @@ class TestWrappers:
 
 
 def test_raw_strings_are_strings():
-    """A raw string may hold quotes; its contents are kept and masked whole."""
+    """A raw string may hold quotes; its contents are kept whole."""
     assert normalize('M  r#"a  "b"#   x') == 'M r#"a  "b"# x'
-    assert mask_strings('f r#"( " ["# (x)') == 'f "        " (x)'
 
 
 def test_normalize_keeps_whitespace_inside_strings():
@@ -375,7 +373,6 @@ def test_normalize_keeps_whitespace_inside_strings():
 
 def test_brackets_inside_strings_are_not_brackets():
     """A string literal cannot end a binder or split it."""
-    assert mask_strings('f "a)b" "\\"" x') == 'f "   " "  " x'
     binders = parse_binders('(h : text ")" = ": x") (n : Nat)')
 
     assert [(b.names, b.type) for b in binders] == [

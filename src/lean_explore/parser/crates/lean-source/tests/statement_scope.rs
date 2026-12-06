@@ -138,9 +138,17 @@ fn typed_redeclaration_replaces_the_earlier_one() {
 }
 
 #[test]
+fn second_of_two_same_names_hides_the_first() {
+    // `{𝕜 E F F : Type*}` declares `F` twice; only the second can be used.
+    let merged = merge_binders(&parse_binders("{𝕜 E F F : Type*} [NormedAddCommGroup F]"));
+    assert_eq!(rendered(&merged), "{𝕜 E F : Type*} [NormedAddCommGroup F]");
+}
+
+#[test]
 fn redeclaring_every_name_drops_the_old_binder() {
+    // `[Group α]` is about the first `α`, which the second hides.
     let merged = merge_binders(&parse_binders("{α : Type*} [Group α] (α : Type u)"));
-    assert_eq!(rendered(&merged), "[Group α] (α : Type u)");
+    assert_eq!(rendered(&merged), "(α : Type u)");
 }
 
 #[test]
@@ -394,6 +402,60 @@ fn dotted_namespace_opens_and_closes_two_scopes() {
     assert_eq!(rendered(&scope_of(&scopes, "t").binders), "(a : Nat)");
     assert!(scope_of(&scopes, "u").binders.is_empty());
     assert!(scope_of(&scopes, "v").binders.is_empty());
+}
+
+#[test]
+fn instances_about_a_redeclared_variable_are_dropped() {
+    // `Submonoid.fg_of_divisive`: `[Monoid M]` is about the `M` declared first, which the
+    // second `variable {M : Type*}` hides.
+    let scopes = scopes_by_name(&[
+        (
+            Variable,
+            "",
+            "variable {M : Type*} [Monoid M] {N : Type*} [Monoid N]",
+        ),
+        (Section, "", "section"),
+        (
+            Variable,
+            "",
+            "variable {M : Type*} [CommMonoid M] [PartialOrder M]",
+        ),
+        (
+            Declaration,
+            "",
+            "theorem fg_of_divisive {P : Submonoid M} : P.FG",
+        ),
+        (End, "", "end"),
+        (Declaration, "", "theorem after : True"),
+    ]);
+    assert_eq!(
+        rendered(&scope_of(&scopes, "fg_of_divisive").binders),
+        "{N : Type*} [Monoid N] {M : Type*} [CommMonoid M] [PartialOrder M]"
+    );
+    assert_eq!(
+        rendered(&scope_of(&scopes, "after").binders),
+        "{M : Type*} [Monoid M] {N : Type*} [Monoid N]"
+    );
+}
+
+#[test]
+fn escaped_name_is_one_scope() {
+    // `«A.B»` is one component. `end` closes as many scopes as its name has components, here
+    // `«A.B»` and `X`, even though Lean then reports that the name does not match.
+    let scopes = scopes_by_name(&[
+        (Namespace, "", "namespace X"),
+        (Variable, "", "variable (x : Nat)"),
+        (Namespace, "", "namespace «A.B»"),
+        (Variable, "", "variable (a : Nat)"),
+        (Declaration, "", "theorem t : True"),
+        (End, "", "end A.B"),
+        (Declaration, "", "theorem u : True"),
+    ]);
+    assert_eq!(
+        rendered(&scope_of(&scopes, "t").binders),
+        "(x : Nat) (a : Nat)"
+    );
+    assert!(scope_of(&scopes, "u").binders.is_empty());
 }
 
 #[test]

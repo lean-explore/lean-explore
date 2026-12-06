@@ -8,9 +8,16 @@
 use super::binders::{
     Binder, binder_groups, merge_binders, normalize, parse_binders, split_binder, type_key,
 };
-use super::text::{blank_comments, first_word, is_space, mask_strings, strip_end, words};
+use super::classes::Classes;
+use super::names::free_names;
+use super::slice;
+use super::text::{first_word, is_space, mask_strings, strip_end, words};
+use super::tokens::{TokenIndex, is_identifier_character};
+use crate::lexer::{self, Kind};
+use crate::refs::notation::{Part, Reach, Written, read_command};
 use crate::scan::{Command, CommandKind};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// A command that changes the scope and can be limited to one declaration with `… in`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,12 +37,133 @@ struct Change {
     keys: HashSet<u64>,
 }
 
+/// A notation that the file declares, as statements use it: the tokens of its patterns and
+/// the names its expansion mentions. `local notation "⟪" x ", " y "⟫" => inner 𝕜 x y` is
+/// written with `⟪`, `,` and `⟫` and mentions `inner` and `𝕜`, so a declaration that writes
+/// `⟪v, w⟫` mentions `𝕜`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Notation {
+    /// The tokens of each of its patterns, in order.
+    pub patterns: Vec<Vec<String>>,
+    /// The names its expansion mentions freely, without the names its pattern binds.
+    pub names: Vec<String>,
+    /// For a `scoped` notation, the namespace that brings it into force.
+    pub scoped: Option<String>,
+}
+
+impl Notation {
+    /// The notation a command in namespace `namespace` declares, if its expansion is written
+    /// down.
+    fn read(source: &[u8], written: &Written, namespace: &str) -> Option<Notation> {
+        let patterns: Vec<Vec<String>> = written
+            .patterns
+            .iter()
+            .map(|pattern| {
+                pattern
+                    .iter()
+                    .filter_map(|part| match part {
+                        Part::Atom(atom) => Some(atom.clone()),
+                        Part::Hole => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|atoms| !atoms.is_empty())
+            .collect();
+        let bound: HashSet<String> = written.bound.iter().cloned().collect();
+        let mut names: Vec<String> = written
+            .expansions
+            .iter()
+            .flat_map(|span| free_names(&blank_antiquotations(slice(source, *span)), &bound))
+            .collect();
+        names.sort();
+        names.dedup();
+        let scoped = match &written.reach {
+            // A bare `scoped` takes the namespace the command is in.
+            Reach::Scoped(written) if written.is_empty() => Some(namespace.to_string()),
+            Reach::Scoped(written) => Some(written.clone()),
+            _ => None,
+        };
+        (!patterns.is_empty() && !names.is_empty()).then_some(Notation {
+            patterns,
+            names,
+            scoped,
+        })
+    }
+}
+
+/// The namespaces that `open` commands name, each as written.
+pub(super) fn opened_namespaces(opens: &[String]) -> Vec<&str> {
+    opens
+        .iter()
+        .flat_map(|open| open.split_whitespace().skip(1))
+        .filter(|word| !matches!(*word, "scoped" | "hiding" | "renaming" | "in"))
+        .map(|word| word.trim_matches(|c| c == '(' || c == ')'))
+        .collect()
+}
+
+/// Whether the scoped syntax of `namespace` is in force in namespace `current` with the
+/// namespaces `opened` open: where `namespace` is the current one, encloses it, or is opened,
+/// by its full name or by a name relative to the current namespace.
+pub(super) fn namespace_in_force(namespace: &str, current: &str, opened: &[&str]) -> bool {
+    current == namespace
+        || current.starts_with(namespace) && current[namespace.len()..].starts_with('.')
+        || opened.iter().any(|name| {
+            namespace == *name
+                || namespace.ends_with(name)
+                    && namespace[..namespace.len() - name.len()].ends_with('.')
+        })
+}
+
+/// A macro's quotation with its antiquotations blanked. `$s` and `$(quote m)` are syntax
+/// that the macro computes, not names the expansion mentions.
+fn blank_antiquotations(quotation: &str) -> String {
+    let mut out = String::with_capacity(quotation.len());
+    let mut chars = quotation.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        out.push(' ');
+        match chars.peek() {
+            Some('(' | '[') => {
+                let mut depth = 0usize;
+                for c in chars.by_ref() {
+                    out.push(match c.is_whitespace() {
+                        true => c,
+                        false => ' ',
+                    });
+                    match c {
+                        '(' | '[' => depth += 1,
+                        ')' | ']' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                while let Some(&c) = chars.peek() {
+                    if !is_identifier_character(c) {
+                        break;
+                    }
+                    out.push(' ');
+                    chars.next();
+                }
+            }
+        }
+    }
+    out
+}
+
 /// What one `section`, `namespace` or `mutual` adds to the scope.
 #[derive(Clone, Debug, Default)]
 struct Frame {
     binders: Vec<Binder>,
     opens: Vec<String>,
     changes: Vec<Change>,
+    notations: Vec<Notation>,
 }
 
 /// The scope in force at one declaration.
@@ -53,6 +181,17 @@ pub struct Scope {
     pub omitted: HashSet<String>,
     /// Positions in `binders` of the instances that `omit [...]` removes by their type.
     pub omitted_positions: HashSet<usize>,
+    /// The notations the file declares before the declaration that are still in force.
+    pub notations: Vec<Notation>,
+    /// The notation tokens with letters in force. This and the next two fields are filled in
+    /// by [`statement_contexts`] from the whole project and its context files.
+    ///
+    /// [`statement_contexts`]: super::statement_contexts
+    pub tokens: Arc<TokenIndex>,
+    /// The first tokens in force of term syntax that an elaborator expands.
+    pub elaborated: Arc<TokenIndex>,
+    /// The classes of the project and its context files.
+    pub classes: Arc<Classes>,
 }
 
 /// Replays the scope commands of a file.
@@ -109,6 +248,16 @@ impl ScopeTracker {
                 self.innermost().changes.push(change);
             }
         }
+    }
+
+    /// Records a notation declared by the command just read. A `local` notation ends with
+    /// its section; any other stays to the end of the file.
+    pub fn declare(&mut self, notation: Notation, local: bool) {
+        let frame = match local {
+            true => self.innermost(),
+            false => &mut self.frames[0],
+        };
+        frame.notations.push(notation);
     }
 
     fn innermost(&mut self) -> &mut Frame {
@@ -205,17 +354,36 @@ impl ScopeTracker {
             .filter(|(_, binder)| omitted_keys.contains(&binder.key))
             .map(|(position, _)| position)
             .collect();
+        let opens: Vec<String> = self
+            .frames
+            .iter()
+            .flat_map(|frame| frame.opens.iter().cloned())
+            .collect();
+        let opened = opened_namespaces(&opens);
+        // A scoped notation is in force only where its namespace is.
+        let notations = self
+            .frames
+            .iter()
+            .flat_map(|frame| &frame.notations)
+            .filter(|notation| {
+                notation
+                    .scoped
+                    .as_deref()
+                    .is_none_or(|scoped| namespace_in_force(scoped, namespace, &opened))
+            })
+            .cloned()
+            .collect();
         Scope {
             namespace: namespace.to_string(),
-            opens: self
-                .frames
-                .iter()
-                .flat_map(|frame| frame.opens.iter().cloned())
-                .collect(),
+            opens,
             binders,
             included,
             omitted,
             omitted_positions,
+            notations,
+            tokens: Arc::default(),
+            elaborated: Arc::default(),
+            classes: Arc::default(),
         }
     }
 
@@ -282,12 +450,29 @@ fn role(kind: CommandKind, text: &str) -> Role {
 }
 
 /// How many scopes a `namespace`, `section` or `end` command opens or closes: one per
-/// component of its name. Comments are not part of the name.
+/// component of its name, as the lexer reads it. A dot inside `«»` separates nothing, so
+/// `namespace «A.B»` opens one scope. Comments are not part of the name.
 fn depth(text: &str) -> usize {
-    let blanked = blank_comments(text);
-    words(&blanked)
-        .nth(1)
-        .map_or(1, |name| name.split('.').count())
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    lexer::lex(bytes, &mut tokens);
+    let mut code = tokens
+        .iter()
+        .filter(|token| !matches!(token.kind, Kind::Doc | Kind::ModDoc));
+    let Some(name) = code.nth(1).filter(|token| token.kind == Kind::Ident) else {
+        return 1;
+    };
+    let mut escaped = false;
+    let mut components = 1;
+    for c in text[name.start as usize..name.end as usize].chars() {
+        match c {
+            '«' => escaped = true,
+            '»' => escaped = false,
+            '.' if !escaped => components += 1,
+            _ => {}
+        }
+    }
+    components
 }
 
 /// Whether a command ends in `in`, which limits it to the command that follows.
@@ -315,6 +500,7 @@ pub fn scopes_at_declarations(
     let mut scopes = Vec::new();
     let mut pending: Vec<(ScopeCommand, String)> = Vec::new();
     let mut wrapped = false;
+    let mut buffer = Vec::new();
     for command in commands {
         let end = (command.range.end as usize).min(source.len());
         let raw = &source[(command.range.start as usize).min(end)..end];
@@ -362,6 +548,11 @@ pub fn scopes_at_declarations(
                 ));
                 pending.clear();
                 wrapped = false;
+                for written in read_command(source, command, &mut buffer) {
+                    if let Some(notation) = Notation::read(source, &written, namespace) {
+                        tracker.declare(notation, matches!(written.reach, Reach::Local { .. }));
+                    }
+                }
             }
         }
     }

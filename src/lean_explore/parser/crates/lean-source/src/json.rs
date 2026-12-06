@@ -165,6 +165,7 @@ fn push_strs(out: &mut String, values: &[String]) {
 /// Writes one JSON object per statement context of a file to `out`: the declaration's index
 /// and name, the `statement` as shown and its `note`, the parts of the statement (`namespace`,
 /// `opens`, `variables` with their `names`, `type` and `bracket`, `included` and `source`),
+/// its `confidence` and `heuristics` (see [`crate::statement::Statement::confidence`]),
 /// and the file and index of the declaration whose statement it is. `files` names the files
 /// that [`StatementContext::shown`] indexes.
 pub fn write_statements(
@@ -215,7 +216,16 @@ pub fn write_statements(
         push_strs(out, &shown.included);
         out.push_str(",\"source\":");
         push_str(out, &shown.source);
-        out.push_str(",\"shown_file\":");
+        out.push_str(",\"confidence\":");
+        push_str(out, shown.confidence());
+        out.push_str(",\"heuristics\":[");
+        for (k, heuristic) in shown.heuristics.iter().enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            push_str(out, heuristic.name());
+        }
+        out.push_str("],\"shown_file\":");
         push_str(out, files.get(context.shown.0).copied().unwrap_or(""));
         let _ = writeln!(out, ",\"shown_index\":{}}}", context.shown.1);
     }

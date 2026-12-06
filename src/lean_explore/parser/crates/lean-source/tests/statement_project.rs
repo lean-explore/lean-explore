@@ -2,7 +2,7 @@
 //! across files.
 
 use lean_source::refs::{Project, SourceFile};
-use lean_source::statement::{Declaration, File, statement_contexts};
+use lean_source::statement::{Declaration, File, statement_contexts, statement_contexts_with};
 use lean_source::{Command, CommandKind, DeclKind, Parsed, Span, parse};
 use std::collections::BTreeMap;
 
@@ -594,4 +594,373 @@ fn each_step_of_a_chain_is_resolved_in_its_own_file() {
         ),
     ]);
     assert_eq!(contexts[1]["outer"].0, "theorem helper : True");
+}
+
+/// Notations of the file, as in `Mathlib/Analysis/InnerProductSpace/Calculus.lean` and
+/// `Mathlib/Topology/UniformSpace/AbstractCompletion.lean`.
+const NOTATIONS: &str = r#"variable {𝕜 E : Type*} [RCLike 𝕜] [SeminormedAddCommGroup E] [InnerProductSpace 𝕜 E]
+variable (pkg : AbstractCompletion α)
+section
+local notation "⟪" x ", " y "⟫" => inner 𝕜 x y
+local notation "hatα" => pkg.space
+theorem inner_self (x : E) : ⟪x, x⟫ = ‖x‖ ^ 2 := sorry
+theorem dense : Dense (Set.range (ι : α → hatα)) := sorry
+theorem plain (x y : hatαβ) : x = y := sorry
+end
+theorem after (x : E) : ⟪x, x⟫ = 0 := sorry
+"#;
+
+#[test]
+fn notations_of_the_file_mention_what_they_stand_for() {
+    let [by_name] = <[_; 1]>::try_from(parsed_contexts(&[("Notations", NOTATIONS)])).unwrap();
+    assert_eq!(
+        by_name["inner_self"].0,
+        "variable {𝕜 E : Type*} [RCLike 𝕜] [SeminormedAddCommGroup E] [InnerProductSpace 𝕜 E]\n\
+         theorem inner_self (x : E) : ⟪x, x⟫ = ‖x‖ ^ 2"
+    );
+    assert_eq!(
+        by_name["dense"].0,
+        "variable (pkg : AbstractCompletion α)\ntheorem dense : Dense (Set.range (ι : α → hatα))"
+    );
+    // `hatαβ` is another identifier, and a local notation ends with its section.
+    assert_eq!(by_name["plain"].0, "theorem plain (x y : hatαβ) : x = y");
+    assert_eq!(
+        by_name["after"].0,
+        "variable {E : Type*} [SeminormedAddCommGroup E]\ntheorem after (x : E) : ⟪x, x⟫ = 0"
+    );
+}
+
+/// Notations whose patterns or expansions mislead a reading by first token or by name, as in
+/// `Mathlib/Analysis/InnerProductSpace/Basic.lean`, `Mathlib/Data/List/Sort.lean`,
+/// `Mathlib/Algebra/BigOperators/Expect.lean` and `Mathlib/LinearAlgebra/Matrix/Notation.lean`.
+const MISLEADING_NOTATIONS: &str = r#"variable {α β : Type*} (r : α → α → Prop) (s : β → β → Prop)
+variable {𝕜 F : Type*} [RCLike 𝕜] [NormedAddCommGroup F] [InnerProductSpace ℝ F] {m n : ℕ}
+notation:max "⟪" x ", " y "⟫_" 𝕜:max => inner 𝕜 x y
+local notation "⟪" x ", " y "⟫" => inner 𝕜 x y
+local infixl:50 " ≼ " => r
+local infixl:50 " ≼ " => s
+syntax (name := bigsum) "∑ " ident " ∈ " term ", " term:67 : term
+macro_rules (kind := bigsum)
+  | `(∑ $x ∈ $t, $v) => do
+    let s ← pure t
+    `(Finset.sum $s (fun $x ↦ $v))
+macro_rules
+  | `(!![$[$rows],*]) => `(@Matrix.of (Fin $(quote m)) (Fin $(quote n)) _ ![$rows,*])
+theorem real_inner (x y : F) : ⟪x, y⟫_ℝ = 0 := sorry
+theorem sorted {a b : α} (h : a ≼ b) : True := sorry
+theorem sums (t : Finset α) (f : α → ℕ) : ∑ i ∈ t, f i = 0 := sorry
+theorem eta (A : Matrix (Fin 2) (Fin 2) α) : A = !![A 0 0, A 0 1] := sorry
+"#;
+
+#[test]
+fn notations_are_read_by_their_whole_pattern_and_their_expansion() {
+    let [by_name] = <[_; 1]>::try_from(parsed_contexts(&[(
+        "MisleadingNotations",
+        MISLEADING_NOTATIONS,
+    )]))
+    .unwrap();
+    // `⟫_` is a longer token than the `⟫` of the local notation, which is not written.
+    assert_eq!(
+        by_name["real_inner"].0,
+        "variable {F : Type*} [NormedAddCommGroup F] [InnerProductSpace ℝ F]\n\
+         theorem real_inner (x y : F) : ⟪x, y⟫_ℝ = 0"
+    );
+    // Two notations for `≼` overload each other; neither `r` nor `s` is certain.
+    assert_eq!(
+        by_name["sorted"].0,
+        "variable {α : Type*}\ntheorem sorted {a b : α} (h : a ≼ b) : True"
+    );
+    // `$s` and `$(quote m)` are computed by the macro and name no variable.
+    assert_eq!(
+        by_name["sums"].0,
+        "variable {α : Type*}\ntheorem sums (t : Finset α) (f : α → ℕ) : ∑ i ∈ t, f i = 0"
+    );
+    assert_eq!(
+        by_name["eta"].0,
+        "variable {α : Type*}\ntheorem eta (A : Matrix (Fin 2) (Fin 2) α) : A = !![A 0 0, A 0 1]"
+    );
+}
+
+/// A scoped notation and a local one for the same tokens, as in
+/// `Mathlib/Analysis/InnerProductSpace/Defs.lean`.
+const SCOPED_NOTATIONS: &str = r#"variable {𝕜 F : Type*} [RCLike 𝕜] [AddCommGroup F] [Module 𝕜 F]
+scoped[RealInnerProductSpace] notation "⟪" x ", " y "⟫" => inner ℝ x y
+local notation "⟪" x ", " y "⟫" => inner 𝕜 x y
+theorem inner_zero (x : F) : ⟪x, 0⟫ = 0 := sorry
+open RealInnerProductSpace in
+theorem real_zero (x : F) : ⟪x, 0⟫ = 0 := sorry
+"#;
+
+#[test]
+fn scoped_notations_count_only_where_their_namespace_is_open() {
+    let [by_name] =
+        <[_; 1]>::try_from(parsed_contexts(&[("ScopedNotations", SCOPED_NOTATIONS)])).unwrap();
+    assert_eq!(
+        by_name["inner_zero"].0,
+        "variable {𝕜 F : Type*} [RCLike 𝕜] [AddCommGroup F] [Module 𝕜 F]\n\
+         theorem inner_zero (x : F) : ⟪x, 0⟫ = 0"
+    );
+    // With both in force, the two overload each other and neither scalar field is certain.
+    assert_eq!(
+        by_name["real_zero"].0,
+        "open RealInnerProductSpace\nvariable {F : Type*} [AddCommGroup F]\n\
+         theorem real_zero (x : F) : ⟪x, 0⟫ = 0"
+    );
+}
+
+/// Constructors of inductive types, as in `Mathlib/Data/List/Palindrome.lean` and
+/// `Mathlib/GroupTheory/Congruence/Defs.lean`.
+const CONSTRUCTORS: &str = r#"variable {α β : Type*} {M : Type*}
+inductive Palindrome : List α → Prop
+  /-- The empty list. -/
+  | nil : Palindrome []
+  | cons_concat : ∀ (x) {l}, Palindrome l → Palindrome (x :: (l ++ [x]))
+inductive ConGen.Rel [Mul M] (r : M → M → Prop) : M → M → Prop where
+  | of : ∀ x y, r x y → ConGen.Rel r x y
+structure Pair (β) where
+  intro ::
+  fst : β
+  snd : β
+"#;
+
+#[test]
+fn constructors_show_the_header_of_their_type() {
+    let [by_name] = <[_; 1]>::try_from(parsed_contexts(&[("Constructors", CONSTRUCTORS)])).unwrap();
+    assert_eq!(
+        by_name["Palindrome.nil"].0,
+        "variable {α : Type*}\ninductive Palindrome : List α → Prop\n\
+         /-- The empty list. -/\n  | nil : Palindrome []"
+    );
+    assert_eq!(
+        by_name["ConGen.Rel.of"].0,
+        "variable {M : Type*}\ninductive ConGen.Rel [Mul M] (r : M → M → Prop) : M → M → Prop\n\
+         | of : ∀ x y, r x y → ConGen.Rel r x y"
+    );
+    // The constructor of a structure is not shown under an inductive header.
+    assert_eq!(by_name["Pair.intro"].0, "intro");
+}
+
+/// Notation tokens with letters, as `Mathlib/Topology/Algebra/Module/LinearMap/Defs.lean`,
+/// `Mathlib/Topology/ContinuousMap/Defs.lean` and `Mathlib/CategoryTheory/Monoidal/Mon.lean`
+/// declare them.
+const TOKENS: &str = r#"notation:25 M " →L[" R "] " M₂ => ContinuousLinearMap (RingHom.id R) M M₂
+notation "C(" α ", " β ")" => ContinuousMap α β
+namespace MonObj
+scoped notation "μ[" M "]" => MonObj.mul (X := M)
+end MonObj
+"#;
+
+const USES: &str = r#"variable {𝕜 E F : Type*} {L : Filter (E × E)} {C : ℝ} {μ : Measure E}
+theorem uses_tokens {f : E →L[𝕜] F} (g : C(E, F)) : f = f := sorry
+theorem scoped_closed (f : E → F) : μ[f] = f := sorry
+open MonObj in
+theorem scoped_open (X : Type*) : μ[X] = μ[X] := sorry
+"#;
+
+#[test]
+fn letters_of_notation_tokens_mention_nothing() {
+    let contexts = parsed_contexts(&[("Tokens", TOKENS), ("Uses", USES)]);
+    assert_eq!(
+        contexts[1]["uses_tokens"].0,
+        "variable {𝕜 E F : Type*}\ntheorem uses_tokens {f : E →L[𝕜] F} (g : C(E, F)) : f = f"
+    );
+    // A scoped token is in force only where its namespace is open.
+    assert!(
+        contexts[1]["scoped_closed"]
+            .0
+            .starts_with("variable {E F : Type*} {μ : Measure E}")
+    );
+    assert!(!contexts[1]["scoped_open"].0.contains("μ :"));
+}
+
+/// The statement and heuristics of each named declaration of one file, with context files
+/// whose classes and notation tokens count.
+fn with_context(source: &str, context: &[&str]) -> BTreeMap<String, (String, Vec<&'static str>)> {
+    let parsed = parse(source.as_bytes());
+    let context_parsed: Vec<Parsed> = context.iter().map(|s| parse(s.as_bytes())).collect();
+    let files = [File::new(source.as_bytes(), &parsed, None)];
+    let context_files: Vec<File> = context
+        .iter()
+        .zip(&context_parsed)
+        .map(|(source, parsed)| File::new(source.as_bytes(), parsed, None))
+        .collect();
+    let [contexts] = <[_; 1]>::try_from(statement_contexts_with(&files, &context_files)).unwrap();
+    contexts
+        .into_iter()
+        .filter_map(|(index, context)| {
+            let name = files[0].declarations[index].name?;
+            let heuristics = context
+                .statement
+                .heuristics
+                .iter()
+                .map(|h| h.name())
+                .collect();
+            Some((name.to_string(), (context.text(), heuristics)))
+        })
+        .collect()
+}
+
+/// Classes as `Mathlib/Data/FunLike/Basic.lean`, `Mathlib/Algebra/AddTorsor/Defs.lean`,
+/// `Mathlib/LinearAlgebra/AffineSpace/Defs.lean` and
+/// `Mathlib/MeasureTheory/MeasurableSpace/Defs.lean` declare them.
+const CLASSES: &str = r#"class DFunLike (F : Sort*) (α : outParam (Sort*)) (β : outParam <| α → Sort*) where
+  coe : F → ∀ a : α, β a
+abbrev FunLike F α β := DFunLike F α fun _ : α => β
+class AddTorsor (G : outParam Type*) (P : Type*) [AddGroup G] extends AddAction G P where
+  vsub : P → P → G
+notation "AffineSpace" => AddTorsor
+class MeasurableSpace (α : Type*) where
+  MeasurableSet' : Set α → Prop
+class Fact (p : Prop) : Prop where
+  out : p
+"#;
+
+const OUT_PARAMS: &str = r#"variable {F α β : Type*} [DFunLike F α fun _ => β]
+variable {G P : Type*} [AddGroup G] [AddTorsor G P]
+theorem coe_eq (f g : F) (h : f = g) : g = f := sorry
+theorem vsub_self (p : P) : p = p := sorry
+"#;
+
+#[test]
+fn an_instance_with_outputs_comes_with_them() {
+    let contexts = with_context(OUT_PARAMS, &[CLASSES]);
+    assert_eq!(
+        contexts["coe_eq"],
+        (
+            "variable {F α β : Type*} [DFunLike F α fun _ => β]\n\
+             theorem coe_eq (f g : F) (h : f = g) : g = f"
+                .to_string(),
+            vec!["out-param"]
+        )
+    );
+    assert_eq!(
+        contexts["vsub_self"].0,
+        "variable {G P : Type*} [AddGroup G] [AddTorsor G P]\ntheorem vsub_self (p : P) : p = p"
+    );
+    // Without the class table, the outputs are not known.
+    let alone = with_context(OUT_PARAMS, &[]);
+    assert_eq!(
+        alone["coe_eq"],
+        (
+            "variable {F : Type*}\ntheorem coe_eq (f g : F) (h : f = g) : g = f".to_string(),
+            vec![]
+        )
+    );
+}
+
+const ABBREVIATED: &str = r#"variable {F α β : Type*} [FunLike F α β]
+variable {V P : Type*} [AddCommGroup V] [AffineSpace V P]
+theorem coe_eq (f g : F) (h : f = g) : g = f := sorry
+theorem vsub_self (p : P) : p = p := sorry
+"#;
+
+#[test]
+fn abbreviations_of_classes_have_their_outputs() {
+    // `FunLike F α β` is `DFunLike F α fun _ => β`, and `AffineSpace` is notation for
+    // `AddTorsor`.
+    let contexts = with_context(ABBREVIATED, &[CLASSES]);
+    assert_eq!(
+        contexts["coe_eq"],
+        (
+            "variable {F α β : Type*} [FunLike F α β]\n\
+             theorem coe_eq (f g : F) (h : f = g) : g = f"
+                .to_string(),
+            vec!["out-param"]
+        )
+    );
+    assert_eq!(
+        contexts["vsub_self"],
+        (
+            "variable {V P : Type*} [AddCommGroup V] [AffineSpace V P]\n\
+             theorem vsub_self (p : P) : p = p"
+                .to_string(),
+            vec!["out-param"]
+        )
+    );
+}
+
+/// Two instances with the same input, as `Mathlib/Algebra/Group/Hom/Defs.lean` declares them.
+const AMBIGUOUS: &str = r#"variable {M N G H F : Type*} [Mul M] [Mul N] [FunLike F M N] [FunLike F G H]
+theorem map_mul' [Mul G] [Mul H] (f : F) (x y : G) : f (x * y) = f x * f y := sorry
+"#;
+
+#[test]
+fn instances_with_the_same_inputs_bring_no_outputs() {
+    // Elaboration takes `[FunLike F G H]` or `[FunLike F M N]` from `F`; which one is not
+    // written, and `G` and `H` are used anyway.
+    let contexts = with_context(AMBIGUOUS, &[CLASSES]);
+    assert_eq!(
+        contexts["map_mul'"],
+        (
+            "variable {G H F : Type*} [FunLike F G H]\n\
+             theorem map_mul' [Mul G] [Mul H] (f : F) (x y : G) : f (x * y) = f x * f y"
+                .to_string(),
+            vec!["out-param"]
+        )
+    );
+}
+
+const CLASS_VARIABLES: &str = r#"variable {α : Type*} {m : MeasurableSpace α} {p : Prop} {hp : Fact p}
+theorem measurable_id (f : α → α) : f = f := sorry
+theorem fact_out : p := sorry
+def double (n : Nat) : Nat := n + n
+open Manifold
+theorem smooth (f : α → α) : MDiffAt f := sorry
+theorem typed (β : Type*) : β = β := sorry
+"#;
+
+/// Elaborated syntax as `Mathlib/Geometry/Manifold/Notation.lean` and
+/// `Mathlib/Tactic/TypeStar.lean` declare it.
+const ELABORATED: &str = r#"namespace Manifold
+scoped elab:max "MDiffAt" f:term:arg : term => elabMDiffAt f
+end Manifold
+elab "Type*" : term => elabTypeStar
+"#;
+
+#[test]
+fn heuristics_are_reported() {
+    let contexts = with_context(CLASS_VARIABLES, &[CLASSES, ELABORATED]);
+    // `m` is an instance in braces: whether Lean uses it depends on elaboration.
+    assert_eq!(contexts["measurable_id"].1, vec!["class-variable"]);
+    assert_eq!(contexts["fact_out"].1, vec!["class-variable"]);
+    assert_eq!(contexts["double"].1, Vec::<&str>::new());
+    // Scoped syntax that an elaborator expands can use what is not written; global syntax
+    // such as `Type*` is not taken to.
+    assert_eq!(
+        contexts["smooth"].1,
+        vec!["class-variable", "elaborator-construct"]
+    );
+    assert_eq!(contexts["typed"].1, Vec::<&str>::new());
+}
+
+const OWN_INSTANCES: &str = r#"variable {α : Type*} {m0 : MeasurableSpace α} (m1 : MeasurableSpace α)
+variable {p : Prop} {hp : Fact p}
+theorem measure_le (f : α → α) : f = f := sorry
+theorem measure_own {m0 : MeasurableSpace α} (f : α → α) : f = f := sorry
+theorem measure_anonymous {_ : MeasurableSpace α} (f : α → α) : f = f := sorry
+theorem fact_out : p := sorry
+"#;
+
+#[test]
+fn class_variables_serve_as_instances_unless_the_declaration_binds_its_own() {
+    let contexts = with_context(OWN_INSTANCES, &[CLASSES]);
+    // A variable in braces whose class is not a proposition is taken; one in parentheses,
+    // or whose class is a proposition, is not.
+    assert_eq!(
+        contexts["measure_le"].0,
+        "variable {α : Type*} {m0 : MeasurableSpace α}\ntheorem measure_le (f : α → α) : f = f"
+    );
+    assert_eq!(
+        contexts["fact_out"].0,
+        "variable {p : Prop}\ntheorem fact_out : p"
+    );
+    // Elaboration finds the declaration's own instance before the section's.
+    assert_eq!(
+        contexts["measure_own"].0,
+        "variable {α : Type*}\ntheorem measure_own {m0 : MeasurableSpace α} (f : α → α) : f = f"
+    );
+    assert_eq!(
+        contexts["measure_anonymous"].0,
+        "variable {α : Type*}\ntheorem measure_anonymous {_ : MeasurableSpace α} (f : α → α) : f = f"
+    );
 }

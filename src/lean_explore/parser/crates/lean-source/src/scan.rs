@@ -310,6 +310,20 @@ pub struct Parsed {
     pub needs_simps_context: bool,
 }
 
+impl Parsed {
+    /// Whether the file, whose source is `src`, reads differently against the rest of its
+    /// project, so that [`parse_in`] must read it again: it needs structures or `simps`
+    /// configurations declared elsewhere, it generates declarations, or it uses `to_additive`
+    /// or `to_dual`, whose names follow translations that other files register.
+    pub fn needs_project(&self, src: &[u8]) -> bool {
+        self.needs_structure_context
+            || self.needs_simps_context
+            || self.decls.iter().any(|decl| decl.origin.is_some())
+            || memchr::memmem::find(src, b"to_additive").is_some()
+            || memchr::memmem::find(src, b"to_dual").is_some()
+    }
+}
+
 /// Parses a Lean source file.
 pub fn parse(src: &[u8]) -> Parsed {
     thread_local! {

@@ -59,6 +59,8 @@ class StatementContextsTest(unittest.TestCase):
                 ],
                 "included": ["h"],
                 "source": "theorem uses_h : b = a",
+                "confidence": "exact",
+                "heuristics": [],
                 "shown": (0, 0),
             },
         )

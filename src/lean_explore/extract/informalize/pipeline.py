@@ -48,8 +48,11 @@ from lean_explore.extract.informalize.prompt import (
 )
 from lean_explore.extract.informalize.statement import statement_text
 from lean_explore.extract.informalize.terms import TermIndex, parse_dependencies
-from lean_explore.extract.source.comments import blank_comments, comment_spans
-from lean_explore.extract.source.scope import mask_strings
+from lean_explore.extract.source.comments import (
+    blank_comments,
+    comment_spans,
+    mask_strings,
+)
 from lean_explore.models import (
     Declaration,
     InformalizationInput,

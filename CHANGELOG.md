@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that to the model in place of the declaration's own source.
 - `--informalize-group-size`: several declarations of a module are asked for in
   one request.
+- Structured statement contexts (`statement_contexts(..., structured=True)`, `lean-source --statements`) report a `confidence`, `"exact"` when Lean's rule decides every section variable on the text and `"approximated"` otherwise, and the `heuristics` the approximation relies on. The stored contexts keep their schema.
 
 ### Changed
 - Descriptions are written for a reader who does not know Lean: type class
@@ -36,10 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed request no longer ends the run. A rejected credential or model
   does, and so does a provider that answers none of the first requests.
 - The cache scan of earlier extraction databases no longer loads embeddings.
-- Statement contexts are written by the Rust parser
-  (`lean_source_parser.statement_contexts`, `lean-source --statements`)
-  instead of Python code. The stored contexts are unchanged; on Mathlib the
-  step takes 3 s instead of 32 s.
+- Statement contexts are written by the Rust parser (`lean_source_parser.statement_contexts`, `lean-source --statements`) instead of Python code. On Mathlib the step takes 3 s instead of 31 s.
+- Statement contexts follow Lean's rules for section variables more closely: comments, universe names, bound names, field labels and the letters of notation tokens are not mentions; own binders and later `variable` commands hide earlier variables; `include` and `omit` apply to theorems only; a notation the file declares stands for its expansion where it is in force; constructors are shown under their type's header. Instances whose class has `outParam`s and variables whose type is a class are approximated from the classes of the project and its dependencies. Measured on Mathlib against the variables Lean records, 96.7% of stored declarations get exactly Lean's variables, up from 87.1%.
+- `parse_files` and `lean-source` read the same files again against the rest of the project, by one rule (`Parsed::needs_project`); each had missed some files the other read again.
 
 ## [1.3.0] - 2026-08-02
 

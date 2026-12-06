@@ -1,11 +1,13 @@
 //! The statement contexts of every declaration of a project.
 
 use super::aliases::{alias_target, pair_direction};
+use super::classes::Classes;
 use super::notes::{alias_note, generated_note};
 use super::scope::{Scope, scope_for, scopes_at_declarations};
 use super::select::resolve_statement;
+use super::tokens::{Tokens, assign};
 use super::{Declaration, File, Statement, StatementContext, slice};
-use crate::scan::DeclKind;
+use crate::scan::{DeclKind, Span};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -50,9 +52,66 @@ fn shown_name(name: Option<&str>) -> &str {
     name.unwrap_or("None")
 }
 
+/// The statement of a constructor of an inductive type: the type's header, with the
+/// variables the type uses, then the constructor. Lean gives every constructor the type's
+/// parameters, and the type's variables are those of all its constructors.
+fn constructor_statement(
+    file: &File<'_>,
+    parent: usize,
+    own: Statement,
+    inductive: &Statement,
+) -> Statement {
+    let header = slice(file.source, file.declarations[parent].signature);
+    Statement {
+        variables: inductive.variables.clone(),
+        included: inductive.included.clone(),
+        source: format!("{header}\n{}", own.source),
+        heuristics: inductive.heuristics.clone(),
+        ..own
+    }
+}
+
 /// The statements of the declarations that a file states itself, by index.
-fn written_statements(file: &File<'_>) -> Vec<Option<Arc<Statement>>> {
-    let scopes = scopes_at_declarations(file.source, file.commands, file.namespaces);
+fn written_statements(
+    file: &File<'_>,
+    index: usize,
+    tokens: &Tokens,
+    classes: &Arc<Classes>,
+) -> Vec<Option<Arc<Statement>>> {
+    let mut statements = own_statements(file, index, tokens, classes);
+    for (position, declaration) in file.declarations.iter().enumerate() {
+        let Some(parent) = declaration
+            .parent
+            .filter(|_| declaration.kind == DeclKind::Constructor)
+        else {
+            continue;
+        };
+        let is_inductive = matches!(
+            file.declarations[parent].kind,
+            DeclKind::Inductive | DeclKind::Coinductive | DeclKind::ClassInductive
+        );
+        let Some(Some(inductive)) = statements.get(parent).filter(|_| is_inductive).cloned() else {
+            continue;
+        };
+        if let Some(own) = statements[position].take() {
+            let own = Arc::unwrap_or_clone(own);
+            statements[position] = Some(Arc::new(constructor_statement(
+                file, parent, own, &inductive,
+            )));
+        }
+    }
+    statements
+}
+
+/// The statement of each declaration as its own source and scope give it.
+fn own_statements(
+    file: &File<'_>,
+    index: usize,
+    tokens: &Tokens,
+    classes: &Arc<Classes>,
+) -> Vec<Option<Arc<Statement>>> {
+    let mut scopes = scopes_at_declarations(file.source, file.commands, file.namespaces);
+    assign(tokens, classes, index, &mut scopes);
     let empty = Scope::default();
     file.declarations
         .iter()
@@ -62,11 +121,19 @@ fn written_statements(file: &File<'_>) -> Vec<Option<Arc<Statement>>> {
             }
             let scope = scope_for(&scopes, declaration.range.start).unwrap_or(&empty);
             let is_proved = matches!(declaration.kind, DeclKind::Theorem | DeclKind::Lemma);
+            let (range, signature) = (declaration.range, declaration.signature);
+            // A field's range is its name, which its signature runs past: it has no body.
+            let body = if range.start <= signature.end && signature.end <= range.end {
+                slice(file.source, Span::new(signature.end, range.end))
+            } else {
+                ""
+            };
             let statement = resolve_statement(
                 scope,
                 is_proved,
-                slice(file.source, declaration.range),
-                slice(file.source, declaration.signature),
+                slice(file.source, range),
+                slice(file.source, signature),
+                body,
                 declaration.doc.map(|doc| slice(file.source, doc)),
             );
             Some(Arc::new(statement))
@@ -119,8 +186,14 @@ fn written_parent(
 }
 
 impl<'f, 'a> Project<'f, 'a> {
-    fn new(files: &'f [File<'a>]) -> Self {
-        let written: Vec<_> = files.par_iter().map(written_statements).collect();
+    fn new(files: &'f [File<'a>], context: &[File<'_>]) -> Self {
+        let tokens = Tokens::new(files, context);
+        let classes = Arc::new(Classes::new(files, context));
+        let written: Vec<_> = files
+            .par_iter()
+            .enumerate()
+            .map(|(index, file)| written_statements(file, index, &tokens, &classes))
+            .collect();
         let named: Vec<_> = files
             .iter()
             .zip(&written)
@@ -298,7 +371,17 @@ impl<'f, 'a> Project<'f, 'a> {
 /// is resolved through the references of its declaration, to a declaration of any file of
 /// the project that is not private, or a private one of its own file.
 pub fn statement_contexts(files: &[File<'_>]) -> Vec<Vec<(usize, StatementContext)>> {
-    let project = Project::new(files);
+    statement_contexts_with(files, &[])
+}
+
+/// The statement context of every named declaration of a project, as
+/// [`statement_contexts`] writes them, with the context files the project imports: their
+/// classes and notation tokens count, their declarations get no context.
+pub fn statement_contexts_with(
+    files: &[File<'_>],
+    context: &[File<'_>],
+) -> Vec<Vec<(usize, StatementContext)>> {
+    let project = Project::new(files, context);
     (0..files.len())
         .into_par_iter()
         .map(|file| {

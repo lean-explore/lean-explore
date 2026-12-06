@@ -28,6 +28,18 @@ fn delimiters_in_strings_and_in_other_comments() {
 }
 
 #[test]
+fn delimiters_in_character_literals_and_escaped_names() {
+    // The quote of `'"'` opens no string, so the comment after it is one.
+    let text = "if c = '\"' then a -- the quote\nelse b /- and «x--y» -/ «a--b» c";
+    assert_eq!(
+        blank_comments(text).split_whitespace().collect::<Vec<_>>(),
+        [
+            "if", "c", "=", "'\"'", "then", "a", "else", "b", "«a--b»", "c"
+        ]
+    );
+}
+
+#[test]
 fn unclosed_comment_and_string() {
     assert_eq!(blank_comments("a /- b").trim(), "a");
     assert!(comment_spans("a \"-- b").is_empty());

@@ -17,7 +17,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from lean_explore.extract.source.comments import blank_comments
+from lean_explore.extract.source.comments import (
+    STRING_LITERAL,
+    blank_comments,
+    mask_strings,
+)
 
 OPENING = "([{⦃"
 CLOSING = ")]}⦄"
@@ -30,26 +34,6 @@ _FRAME_COMMANDS = ("namespace", "section", "mutual")
 
 _TRAILING_IN = re.compile(r"\sin$")
 """``include h in`` applies to the next declaration only."""
-
-_STRING_LITERAL = re.compile(
-    r'''r(?P<hashes>#*)"(?s:.*?)"(?P=hashes)|"(?:\\.|[^"\\])*"'''
-)
-"""A string literal, ordinary or raw (``r"…"``, ``r#"…"#``)."""
-
-
-def mask_strings(text: str) -> str:
-    """Blank out string literals, keeping every offset.
-
-    Args:
-        text: Lean source.
-
-    Returns:
-        The text with the contents of each string literal replaced by spaces,
-        so that a bracket or colon inside a string is not taken for syntax.
-    """
-    return _STRING_LITERAL.sub(
-        lambda match: '"' + " " * (len(match[0]) - 2) + '"', text
-    )
 
 
 @dataclass
@@ -161,7 +145,7 @@ def normalize(text: str) -> str:
     """
     pieces = []
     position = 0
-    for literal in _STRING_LITERAL.finditer(text):
+    for literal in STRING_LITERAL.finditer(text):
         pieces.append(re.sub(r"\s+", " ", text[position : literal.start()]))
         pieces.append(literal[0])
         position = literal.end()
@@ -200,7 +184,7 @@ def _type_key(text: str) -> str:
         literals.append(literal[0])
         return f"\x00{len(literals) - 1}\x00"
 
-    key = _STRING_LITERAL.sub(shelve, normalize(text))
+    key = STRING_LITERAL.sub(shelve, normalize(text))
     previous = None
     while key != previous:
         previous = key

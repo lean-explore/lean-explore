@@ -29,7 +29,9 @@ declaration up to its proof. An alias or a generated constant gets the statement
 comes from and a note. It returns one dict per path from declaration index to
 `(statement, note)`; `declarations=` reuses a `parse_files(..., references=True)`
 result instead of parsing again, and `structured=True` adds the parts of each
-statement.
+statement, with a `confidence` of `"exact"` or `"approximated"` and the
+`heuristics` that approximate it. The classes and notation tokens of the context
+files count.
 """
 
 from ._native import commands, parse, parse_files, statement_contexts

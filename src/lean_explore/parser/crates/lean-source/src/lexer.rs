@@ -345,20 +345,7 @@ impl<'a, 'o> Lexer<'a, 'o> {
         let Some(t) = self.out.last() else {
             return false;
         };
-        if t.kind != Kind::Ident {
-            return false;
-        }
-        matches!(
-            t.text(self.b),
-            b"s!"
-                | b"m!"
-                | b"f!"
-                | b"println!"
-                | b"throwError"
-                | b"reportIssue!"
-                | b"reportEMatchIssue!"
-                | b"reportDbgIssue!"
-        )
+        t.kind == Kind::Ident && takes_interpolated_string(t.text(self.b))
     }
 
     #[inline]
@@ -443,8 +430,25 @@ pub fn interp_str_end(b: &[u8], mut i: usize) -> usize {
     n
 }
 
-/// End of a term inside `{ ... }` of an interpolated string, just after the closing brace.
-fn term_in_braces_end(b: &[u8], mut i: usize) -> usize {
+/// True if an identifier takes an interpolated string after it (`s!`, `m!`, `throwError`, ...).
+#[inline]
+pub fn takes_interpolated_string(ident: &[u8]) -> bool {
+    matches!(
+        ident,
+        b"s!"
+            | b"m!"
+            | b"f!"
+            | b"println!"
+            | b"throwError"
+            | b"reportIssue!"
+            | b"reportEMatchIssue!"
+            | b"reportDbgIssue!"
+    )
+}
+
+/// End of a term inside `{ ... }` of an interpolated string, just after the closing brace;
+/// `i` is just after the opening brace.
+pub fn term_in_braces_end(b: &[u8], mut i: usize) -> usize {
     let n = b.len();
     let mut depth = 1usize;
     while i < n {

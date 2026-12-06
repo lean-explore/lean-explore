@@ -120,8 +120,8 @@ fn module_of(path: &Path, root: Option<&Path>) -> (String, String) {
 }
 
 /// Reads and parses the files of a project and its context files, in parallel. Files that
-/// use attributes whose names depend on other files, or that need structures declared
-/// elsewhere, are read again against what every file declares.
+/// [`Parsed::needs_project`] selects are read again against what every file declares, as the
+/// command line does.
 fn read_project(paths: &[PathBuf], context_paths: &[PathBuf]) -> std::io::Result<ParsedProject> {
     let context: Vec<(Vec<u8>, Parsed)> = context_paths
         .par_iter()
@@ -144,7 +144,13 @@ fn read_project(paths: &[PathBuf], context_paths: &[PathBuf]) -> std::io::Result
             Ok((src, parsed))
         })
         .collect();
-    if paths.len() < 2 && context.is_empty() {
+    let alone = paths.len() < 2
+        && context.is_empty()
+        && !first
+            .iter()
+            .flatten()
+            .any(|(_, parsed)| parsed.needs_structure_context || parsed.needs_simps_context);
+    if alone {
         return Ok((first, context));
     }
     // Imported structure fields and attribute translations may come from context files.
@@ -159,10 +165,7 @@ fn read_project(paths: &[PathBuf], context_paths: &[PathBuf]) -> std::io::Result
         .into_par_iter()
         .map(|r| {
             r.map(|(src, parsed)| {
-                let uses = parsed.needs_simps_context
-                    || parsed.needs_structure_context
-                    || parsed.decls.iter().any(|d| d.origin.is_some());
-                if uses {
+                if parsed.needs_project(&src) {
                     let again = lean_source::parse_in(&src, &ctx);
                     (src, again)
                 } else {
@@ -446,6 +449,9 @@ fn contexts_to_py<'py>(
             entry.set_item("variables", variables)?;
             entry.set_item("included", &shown.included)?;
             entry.set_item("source", &shown.source)?;
+            entry.set_item("confidence", shown.confidence())?;
+            let heuristics: Vec<&str> = shown.heuristics.iter().map(|h| h.name()).collect();
+            entry.set_item("heuristics", heuristics)?;
             entry.set_item("shown", context.shown)?;
             by_index.set_item(index, entry)?;
         }
@@ -463,13 +469,16 @@ fn contexts_to_py<'py>(
 /// None for a declaration shown with its own statement. With `structured=True` each value is
 /// a dict with `statement`, `note`, and the parts of the statement shown: `namespace`,
 /// `opens`, `variables` (dicts with `names`, `type` and `bracket`), `included` (the section
-/// variables that `include` adds), `source`, and `shown`, the path index and declaration
-/// index whose statement it is.
+/// variables that `include` adds), `source`, `confidence` (`"exact"` when Lean's rule decides
+/// every variable on the text, `"approximated"` otherwise), `heuristics` (the names of the
+/// heuristics that decide some), and `shown`, the path index and declaration index whose
+/// statement it is.
 ///
 /// The files are parsed as `parse_files(paths, root, context_paths=..., references=True,
 /// known_names=..., include_approximate=...)` parses them, in parallel and without the GIL.
 /// `declarations` takes that result instead, when the caller has it already: the declaration
-/// dicts of each path, in order, with their references.
+/// dicts of each path, in order, with their references. The classes and notation tokens of
+/// the context files count in either case.
 #[pyfunction]
 #[pyo3(signature = (
     paths,
@@ -509,8 +518,14 @@ fn statement_contexts<'py>(
                         .collect()
                 })
                 .collect::<PyResult<_>>()?;
+            let context_paths = context_paths.unwrap_or_default();
             py.detach(|| -> std::io::Result<_> {
                 let sources = read_for_commands(&paths)?;
+                let context_sources = read_for_commands(&context_paths)?;
+                let context: Vec<File> = context_sources
+                    .iter()
+                    .map(|(source, parsed)| File::new(source, parsed, None))
+                    .collect();
                 let files: Vec<File> = sources
                     .iter()
                     .zip(&given)
@@ -524,7 +539,7 @@ fn statement_contexts<'py>(
                             .collect(),
                     })
                     .collect();
-                Ok(statement::statement_contexts(&files))
+                Ok(statement::statement_contexts_with(&files, &context))
             })
             .map_err(|err| PyValueError::new_err(err.to_string()))?
         }
@@ -542,7 +557,12 @@ fn statement_contexts<'py>(
                         File::new(source, file, Some(references))
                     })
                     .collect();
-                statement::statement_contexts(&files)
+                let context: Vec<File> = parsed
+                    .context
+                    .iter()
+                    .map(|(source, file)| File::new(source, file, None))
+                    .collect();
+                statement::statement_contexts_with(&files, &context)
             })
         }
     };

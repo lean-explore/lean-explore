@@ -85,11 +85,7 @@ fn main() {
             .par_iter()
             .zip(parsed.par_iter())
             .map(|(source, first)| {
-                if first.needs_structure_context
-                    || first.needs_simps_context
-                    || memchr::memmem::find(source, b"to_additive").is_some()
-                    || memchr::memmem::find(source, b"to_dual").is_some()
-                {
+                if first.needs_project(source) {
                     lean_source::parse_in(source, &context).decls.len()
                 } else {
                     first.decls.len()

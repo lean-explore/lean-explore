@@ -14,17 +14,28 @@
 //! Which variables a declaration uses is decided on the text, following Lean's rule: a
 //! variable is used when the statement mentions it, when a used variable mentions it, when
 //! `include` names it, or when it is an instance all of whose variables are used; `omit`
-//! removes it. For a definition the body counts as part of the statement. Assumptions that
-//! Lean adds only after resolving instances cannot be seen without elaborating and are left
-//! out. A name bound inside the statement (`∀ i`, `fun i ↦`, `∑ i ∈ s`) is not a mention of
-//! the section variable of the same name within the region that binds it.
+//! removes it. For a definition the body counts as part of the statement, and `include` and
+//! `omit` change nothing. A name bound inside the statement (`∀ i`, `fun i ↦`, `∑ i ∈ s`) is
+//! not a mention of the section variable of the same name within the region that binds it.
+//!
+//! Lean decides on the elaborated statement, which uses some variables the text does not
+//! name: a variable whose type is a class is an instance in any brackets, and an
+//! instance fills the `outParam` arguments of its class. Those are approximated with the
+//! classes of the project and its context files, together with the `abbrev`s and notations
+//! that stand for a class (`FunLike`, `AffineSpace`). An instance whose class has `outParam`s
+//! is used once its other arguments are, and brings its outputs, unless another instance of
+//! the class has the same other arguments. A variable in `{}` or `⦃⦄` whose class is not a
+//! proposition is used once the variables of its type are, unless the declaration binds a
+//! variable of the same type itself. Each statement lists the [`Heuristic`]s it relies on.
 //!
 //! The steps are public for tools that check them: [`scope`] replays the scope commands,
-//! [`binders`] reads binder groups, [`names`] finds free names, [`aliases`] reads alias
-//! commands and [`notes`] writes the notes.
+//! [`binders`] reads binder groups, [`names`] finds free names, [`classes`] reads the
+//! classes, [`tokens`] the notation tokens, [`aliases`] reads alias commands and [`notes`]
+//! writes the notes.
 
 pub mod aliases;
 pub mod binders;
+pub mod classes;
 pub mod names;
 pub mod notes;
 mod project;
@@ -32,9 +43,10 @@ pub mod scope;
 mod select;
 pub mod text;
 mod text_tables;
+pub mod tokens;
 
 pub use binders::{Binder, render_binders};
-pub use project::statement_contexts;
+pub use project::{statement_contexts, statement_contexts_with};
 pub use scope::Scope;
 pub use select::{resolve_statement, split_signature, statement_mentions, used_binders};
 
@@ -120,6 +132,38 @@ pub(crate) fn slice(source: &[u8], span: Span) -> &str {
         .unwrap_or("")
 }
 
+/// A rule that decides part of a statement's variables by approximation, where Lean decides
+/// on the elaborated statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Heuristic {
+    /// A variable whose type is a class, written in other brackets than `[]`: Lean uses it
+    /// as an instance where elaboration needs one.
+    ClassVariable,
+    /// An instance of a class with `outParam`s, about variables the statement uses: Lean
+    /// fills the outputs from it.
+    OutParam,
+    /// A definition: Lean keeps the variables that its elaborated header and body use, and
+    /// no instance rule applies to it.
+    DefinitionBody,
+    /// A notation of the file, read as its expansion.
+    LocalNotation,
+    /// Syntax that an elaborator expands, such as `MDiffAt`: what it uses is not written.
+    ElaboratorConstruct,
+}
+
+impl Heuristic {
+    /// The name the heuristic is reported by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Heuristic::ClassVariable => "class-variable",
+            Heuristic::OutParam => "out-param",
+            Heuristic::DefinitionBody => "definition-body",
+            Heuristic::LocalNotation => "local-notation",
+            Heuristic::ElaboratorConstruct => "elaborator-construct",
+        }
+    }
+}
+
 /// What one declaration states, with the parts of its scope that it uses.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Statement {
@@ -133,9 +177,21 @@ pub struct Statement {
     pub included: Vec<String>,
     /// The declaration up to its proof, with its doc comment; a definition keeps its body.
     pub source: String,
+    /// The heuristics the choice of variables relies on, in order and without repeats.
+    /// Empty when Lean's rule decides every variable on the text.
+    pub heuristics: Vec<Heuristic>,
 }
 
 impl Statement {
+    /// How the variables were chosen: `exact` when Lean's rule decides each on the text,
+    /// `approximated` when a heuristic decides some.
+    pub fn confidence(&self) -> &'static str {
+        match self.heuristics.is_empty() {
+            true => "exact",
+            false => "approximated",
+        }
+    }
+
     /// The statement as shown: a `namespace` line, the `open` lines, a `variable` line with
     /// the used variables, and the source, each line present only if it has content.
     pub fn render(&self) -> String {

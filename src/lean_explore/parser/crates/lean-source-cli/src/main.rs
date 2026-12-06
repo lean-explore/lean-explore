@@ -5,7 +5,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use lean_source::json::{JsonOptions, write_commands, write_decls, write_statements};
 use lean_source::refs::{Project, SourceFile};
-use lean_source::statement::{File as StatementFile, statement_contexts};
+use lean_source::statement::{File as StatementFile, statement_contexts_with};
 use rayon::prelude::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -213,12 +213,6 @@ fn read(path: &Path, mmap: bool) -> std::io::Result<Data> {
     }
 }
 
-/// True if a file uses `to_additive` or `to_dual`, whose names depend on the project.
-fn needs_context(data: &[u8]) -> bool {
-    memchr::memmem::find(data, b"to_additive").is_some()
-        || memchr::memmem::find(data, b"to_dual").is_some()
-}
-
 /// Reads and parses files in parallel, keeping their bytes.
 fn read_parsed(jobs: &[Job], mmap: bool) -> std::io::Result<Vec<(Data, lean_source::Parsed)>> {
     jobs.par_iter()
@@ -273,10 +267,7 @@ fn write_statement_contexts(o: &Opts, jobs: &[Job], context_jobs: &[Job]) -> std
         first
             .into_par_iter()
             .map(|(data, parsed)| {
-                if parsed.needs_structure_context
-                    || parsed.needs_simps_context
-                    || needs_context(&data)
-                {
+                if parsed.needs_project(&data) {
                     let again = lean_source::parse_in(&data, &ctx);
                     (data, again)
                 } else {
@@ -298,7 +289,11 @@ fn write_statement_contexts(o: &Opts, jobs: &[Job], context_jobs: &[Job]) -> std
         .zip(&references)
         .map(|((data, parsed), references)| StatementFile::new(data, parsed, Some(references)))
         .collect();
-    let contexts = statement_contexts(&statement_files);
+    let context_files: Vec<StatementFile> = context
+        .iter()
+        .map(|(data, parsed)| StatementFile::new(data, parsed, None))
+        .collect();
+    let contexts = statement_contexts_with(&statement_files, &context_files);
     let names: Vec<&str> = jobs.iter().map(|job| job.file.as_str()).collect();
     let mut writer: Box<dyn Write> = match &o.out {
         Some(path) => Box::new(std::io::BufWriter::with_capacity(
@@ -461,13 +456,7 @@ fn main() {
             .map(|(j, first)| {
                 let (data, parsed) = first.take().expect("all source files were read");
                 let parsed = match &ctx {
-                    Some(ctx)
-                        if parsed.needs_structure_context
-                            || parsed.needs_simps_context
-                            || needs_context(&data) =>
-                    {
-                        lean_source::parse_in(&data, ctx)
-                    }
+                    Some(ctx) if parsed.needs_project(&data) => lean_source::parse_in(&data, ctx),
                     _ => parsed,
                 };
                 let mut out = String::new();
