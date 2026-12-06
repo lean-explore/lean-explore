@@ -1242,7 +1242,6 @@ class Pipeline:
 
     parser: Any
     reader: Any
-    scope: Any
     statement_context: Any
     context: Any
     registry: Any
@@ -1253,16 +1252,16 @@ def load_pipeline(code_root: Path | None) -> Pipeline:
     if code_root is not None:
         sys.path.insert(0, str(code_root))
     reader = importlib.import_module("lean_explore.extract.source.reader")
-    try:
-        scope = importlib.import_module("lean_explore.extract.source.scope")
-    except ModuleNotFoundError:
-        # Without a scope module, causes that read the recorded scope are
-        # coarser; the comparison itself is unchanged.
-        scope = None
+    parser = reader.load_parser()
+    if not hasattr(parser, "scopes"):
+        # The recorded scope decides which missing names are auto-bound.
+        raise RuntimeError(
+            f"{parser.__file__} has no `scopes`: build lean_source_parser from "
+            "this revision"
+        )
     return Pipeline(
-        parser=reader.load_parser(),
+        parser=parser,
         reader=reader,
-        scope=scope,
         statement_context=importlib.import_module(
             "lean_explore.extract.source.statement_context"
         ),
@@ -1276,27 +1275,25 @@ def _span(span: list[int] | None) -> list[int] | None:
     return None if span is None else [span[1], span[2], span[4], span[5]]
 
 
-def _scope_json(snapshot: Any) -> dict[str, Any]:
-    """Serialize a scope snapshot of the code under test."""
+def _file_scopes(pipeline: Pipeline, source: bytes) -> dict[int, dict[str, Any]]:
+    """The scope at each command of a file, as the parser under test replays it.
+
+    Keyed by the byte offset where the command starts.
+    """
     return {
-        "namespace": snapshot.namespace,
-        "opens": list(snapshot.opens),
-        "binders": [[list(b.names), b.type, b.bracket] for b in snapshot.binders],
-        "included": sorted(snapshot.included),
-        "omitted": sorted(snapshot.omitted),
-        "omitted_positions": sorted(getattr(snapshot, "omitted_positions", ())),
+        entry["offset"]: {
+            "namespace": entry["namespace"],
+            "opens": list(entry["opens"]),
+            "binders": [
+                [list(variable["names"]), variable["type"], variable["bracket"]]
+                for variable in entry["variables"]
+            ],
+            "included": list(entry["included"]),
+            "omitted": list(entry["omitted"]),
+            "omitted_positions": list(entry["omitted_positions"]),
+        }
+        for entry in pipeline.parser.scopes(source)
     }
-
-
-def _file_scopes(pipeline: Pipeline, path: Path) -> dict[int, dict[str, Any]] | None:
-    """Replay a file's scope with the code under test, if it exposes how."""
-    try:
-        source = path.read_bytes()
-        commands = pipeline.parser.commands(source.decode("utf-8", "replace"))
-        snapshots = pipeline.scope.scopes_at_declarations(commands, source)
-    except AttributeError:
-        return None
-    return {offset: _scope_json(snapshot) for offset, snapshot in snapshots.items()}
 
 
 def _declaration_record(
@@ -1441,7 +1438,7 @@ def _write_file_records(
 ) -> None:
     """Write the records of one file's declarations."""
     source = path.read_bytes()
-    scopes = _file_scopes(pipeline, path)
+    scopes = _file_scopes(pipeline, source)
     counts, seen, scopes_writer = state["counts"], state["seen"], state["scopes"]
     by_index = {declaration["index"]: declaration for declaration in declarations}
     for declaration in declarations:
