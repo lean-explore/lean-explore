@@ -11,11 +11,18 @@ from typing import Any
 from benchmarks.informalizer_v4 import design_numbers, fixture, review_sheet
 from benchmarks.informalizer_v4.audit import run_audit
 from benchmarks.informalizer_v4.common import write_json
-from benchmarks.informalizer_v4.config import CONFIG_DIRECTORY
+from benchmarks.informalizer_v4.config import CONFIG_DIRECTORY, load_assumptions
 from benchmarks.informalizer_v4.estimate import estimate_tiers, project
 from benchmarks.informalizer_v4.gold import load_seeds
 from benchmarks.informalizer_v4.grade import gold_packets
 from benchmarks.informalizer_v4.input_status import DEFAULT_PREFIXES
+from benchmarks.informalizer_v4.measurements import (
+    MEASURED_COLUMNS,
+    MEASURED_FILE,
+    apply_measurements,
+    measure_run,
+    measured_rows,
+)
 from benchmarks.informalizer_v4.plan import CAP_HEADROOM, RefusedToSpend
 from benchmarks.informalizer_v4.planning import command_dry_run, render_estimate
 from benchmarks.informalizer_v4.report import write_report
@@ -74,9 +81,29 @@ def setup_from(args: argparse.Namespace, arm_default: str = "every") -> Setup:
     )
 
 
+def _measured(setup: Setup, args: argparse.Namespace) -> tuple[Setup, str]:
+    """Write a finished run's recorded tokens over the assumptions; use them."""
+    before = load_assumptions(setup.config_directory / "assumptions.json")
+    figures = measure_run(args.measured_from.expanduser(), counter_for(setup))
+    path = (args.write_assumptions or args.out / MEASURED_FILE).expanduser()
+    write_json(path, apply_measurements(before, figures))
+    skipped = figures["skipped_incomplete_arms"]
+    left_out = f" Incomplete arms left out: {', '.join(skipped)}." if skipped else ""
+    note = "\n\n".join(
+        [
+            f"Assumptions measured from {args.measured_from}, written to {path}."
+            f"{left_out}",
+            table(measured_rows(before, figures), MEASURED_COLUMNS),
+        ]
+    )
+    return dataclasses.replace(setup, assumptions_path=path), note
+
+
 def _estimate(args: argparse.Namespace) -> str:
     """Estimate every tier on the given databases and project to the population."""
-    setup = setup_from(args)
+    setup, measured_note = setup_from(args), ""
+    if args.measured_from:
+        setup, measured_note = _measured(setup, args)
     configs = load_configs(dataclasses.replace(setup, offline=False))
     export, counter = reference(setup), counter_for(setup)
     gold = [] if args.no_gold else gold_packets(load_seeds(), export, configs.grading)
@@ -105,6 +132,8 @@ def _estimate(args: argparse.Namespace) -> str:
         f"Token counts: {counter.name}. Prices as of {prices.as_of} ({prices.status}). "
         f"Grading {'leaves out' if args.no_gold else 'includes'} the gold items."
     )
+    if measured_note:
+        heading = f"{heading}\n\n{measured_note}"
     return _render_tiers(heading, measured, projection)
 
 
@@ -267,6 +296,18 @@ def _other_arguments(main: argparse.ArgumentParser) -> None:
         "room for the concurrent calls' reservations",
     )
     main.add_argument("--out", type=Path, default=Path("informalizer-estimate"))
+    main.add_argument(
+        "--measured-from",
+        type=Path,
+        help="estimate: a finished run root whose journals replace the token "
+        "assumptions",
+    )
+    main.add_argument(
+        "--write-assumptions",
+        type=Path,
+        help="estimate: where to write the measured assumptions; default "
+        f"OUT/{MEASURED_FILE}",
+    )
     main.add_argument("--mathlib", type=Path, help="Mathlib checkout for the fixture")
     main.add_argument("--modules", help="comma-separated modules for the fixture")
     main.add_argument("--marks", type=Path, help="filled-in marks.csv")

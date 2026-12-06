@@ -106,6 +106,8 @@ class Setup:
     """Ground-truth findings on the parser route's inputs, files or folders."""
 
     input_prefixes: tuple[str, ...] = DEFAULT_PREFIXES
+    assumptions_path: Path | None = None
+    """Token assumptions to use instead of the configuration's."""
 
     @property
     def root(self) -> Path:
@@ -168,7 +170,9 @@ def load_configs(setup: Setup) -> Configs:
             "table says what each file holds"
         )
     tiers = load_tiers(setup.tiers_path)
-    assumptions = load_assumptions(directory / "assumptions.json")
+    assumptions = load_assumptions(
+        setup.assumptions_path or directory / "assumptions.json"
+    )
     selected = selected_arm_ids(setup, tiers)
     arms = load_arms(directory / "arms.json", assumptions, selected)
     arms = [arm for arm in arms if arm.input in setup.databases or not setup.databases]
