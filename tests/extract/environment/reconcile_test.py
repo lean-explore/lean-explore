@@ -188,12 +188,14 @@ def test_guessed_name_that_lean_lacks_is_dropped(source_file):
     assert report.dropped == {"not in Lean: gen": 1}
 
 
-def test_module_outside_the_export_keeps_the_parser_route(source_file):
-    """Without the module in the export, the parser's rows are used."""
+def test_module_outside_the_export_falls_back_to_the_parser(source_file):
+    """Without the module in the export, the parser's rows are used and marked."""
     rows, report = _reconcile(source_file, CONSTANTS, modules=frozenset())
 
-    assert [row.statement_route for row, _ in rows] == ["source", "source"]
+    assert [row.name for row, _ in rows] == ["M.a", "M.b"]
+    assert [row.statement_route for row, _ in rows] == ["fallback", "fallback"]
     assert report.uncovered_modules == ["M"]
+    assert report.fallback_rows == 2
 
 
 @pytest.mark.parametrize(
@@ -203,22 +205,50 @@ def test_module_outside_the_export_keeps_the_parser_route(source_file):
         constant("M.a", module="Other", range=(3, 0, 3, 27)),
     ],
 )
-def test_mismatched_build_keeps_the_parser_route(source_file, changed):
+def test_mismatched_build_falls_back_to_the_parser(source_file, changed):
     """A written declaration elsewhere in the export marks a stale build."""
     constants = [changed] + CONSTANTS[1:]
 
     rows, report = _reconcile(source_file, constants)
 
-    assert [row.statement_route for row, _ in rows] == ["source", "source"]
+    assert [row.name for row, _ in rows] == ["M.a", "M.b"]
+    assert [row.statement_route for row, _ in rows] == ["fallback", "fallback"]
     assert "M.a has range" in report.inconsistent_modules["M"]
+    assert (report.fallback_rows, report.covered_files) == (2, 0)
 
 
 def test_written_declaration_missing_from_the_export(source_file):
     """A declaration the build does not have marks the module as stale."""
     rows, report = _reconcile(source_file, CONSTANTS[1:])
 
-    assert {row.statement_route for row, _ in rows} == {"source"}
+    assert {row.statement_route for row, _ in rows} == {"fallback"}
     assert report.inconsistent_modules == {"M": "M.a is not in the export"}
+
+
+def test_fallback_is_counted_in_the_log(source_file, caplog):
+    """The log summary states how many rows and modules fell back."""
+    _, report = _reconcile(source_file, CONSTANTS[1:])
+
+    with caplog.at_level("INFO"):
+        report.log()
+
+    assert (
+        "Fallback to reconstructed statements: 2 rows from 1 modules "
+        "(0 not in the export, 1 not matching it)"
+    ) in caplog.text
+
+
+def test_consistent_module_has_no_fallback(source_file, caplog):
+    """A package whose modules all match logs a fallback of zero."""
+    _, report = _reconcile(source_file, CONSTANTS)
+
+    with caplog.at_level("INFO"):
+        report.log()
+
+    assert report.fallback_rows == 0
+    assert "Fallback to reconstructed statements: 0 rows from 0 modules" in (
+        caplog.text
+    )
 
 
 def test_constants_without_a_source_file_are_counted(source_file):
@@ -231,7 +261,7 @@ def test_constants_without_a_source_file_are_counted(source_file):
 
 
 def test_unnamed_instance_elsewhere_in_the_export(source_file):
-    """An unnamed instance whose range no exported instance has marks a stale build."""
+    """An unnamed instance whose range no exported constant has marks a stale build."""
     moved = constant(
         "M.instInhabitedNat",
         kind="instance",
@@ -242,10 +272,76 @@ def test_unnamed_instance_elsewhere_in_the_export(source_file):
 
     rows, report = _reconcile(source_file, constants)
 
-    assert {row.statement_route for row, _ in rows} == {"source"}
+    assert {row.statement_route for row, _ in rows} == {"fallback"}
     assert report.inconsistent_modules == {
-        "M": "no exported instance has the range (5, 0, 5, 31)"
+        "M": "no exported constant has the range (5, 0, 5, 31)"
     }
+
+
+def test_local_instance_is_shown_as_an_instance(source_file):
+    """An instance Lean does not register, such as a local one, keeps its keyword."""
+    local = constant(
+        "M.instInhabitedNat",
+        kind="def",
+        info="definition",
+        range=(5, 0, 5, 31),
+        selection=(5, 0, 5, 8),
+        signature="M.instInhabitedNat : Inhabited Nat",
+    )
+    constants = [CONSTANTS[0], local] + CONSTANTS[2:]
+
+    rows, report = _reconcile(source_file, constants)
+
+    by_name = {row.name: row for row, _ in rows}
+    assert report.matched_by_range == 1
+    assert by_name["M.instInhabitedNat"].statement_context == (
+        "instance M.instInhabitedNat : Inhabited Nat := ⟨0⟩"
+    )
+
+
+def test_declaration_private_in_lean_only(source_file):
+    """A written name that Lean keeps private is consistent and left out."""
+    hidden = constant(
+        "_private.M.0.M.a",
+        range=(3, 0, 3, 27),
+        selection=(3, 8, 3, 9),
+        flags=frozenset({"private"}),
+    )
+
+    rows, report = _reconcile(source_file, [hidden] + CONSTANTS[1:])
+
+    assert report.inconsistent_modules == {}
+    assert [row.name for row, _ in rows] == ["M.instInhabitedNat", "M.b", "M.b_real"]
+    assert report.dropped == {"not indexed: private": 1, "not in Lean: gen": 1}
+
+
+def test_private_constant_elsewhere_marks_a_stale_build(source_file):
+    """A private constant with another range than the source is a mismatch."""
+    hidden = constant(
+        "_private.M.0.M.a", range=(4, 0, 4, 27), flags=frozenset({"private"})
+    )
+
+    _, report = _reconcile(source_file, [hidden] + CONSTANTS[1:])
+
+    assert report.inconsistent_modules == {
+        "M": "M.a has range (4, 0, 4, 27) in the export"
+    }
+
+
+def test_unnamed_instance_that_lean_keeps_private(source_file):
+    """An unnamed instance may match a constant that is not indexed."""
+    hidden = constant(
+        "_private.M.0.M.instInhabitedNat",
+        kind="instance",
+        range=(5, 0, 5, 31),
+        flags=frozenset({"private", "instance"}),
+    )
+    constants = [CONSTANTS[0], hidden] + CONSTANTS[2:]
+
+    rows, report = _reconcile(source_file, constants)
+
+    assert report.inconsistent_modules == {}
+    assert [row.name for row, _ in rows] == ["M.a", "M.b", "M.b_real"]
 
 
 def test_constant_past_the_end_of_the_file(source_file):
@@ -254,5 +350,5 @@ def test_constant_past_the_end_of_the_file(source_file):
 
     rows, report = _reconcile(source_file, CONSTANTS + [late])
 
-    assert {row.statement_route for row, _ in rows} == {"source"}
+    assert {row.statement_route for row, _ in rows} == {"fallback"}
     assert report.inconsistent_modules == {"M": "M.late ends past the end of the file"}

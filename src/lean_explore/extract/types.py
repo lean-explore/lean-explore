@@ -37,4 +37,6 @@ class Declaration(BaseModel):
 
     statement_route: str | None = None
     """What wrote ``statement_context``: ``source`` when it is reconstructed
-    from the source, ``environment`` when it is Lean's exported statement."""
+    from the source, ``environment`` when it is Lean's exported statement,
+    ``fallback`` when it is reconstructed in a module that the package's
+    export does not cover or match."""
