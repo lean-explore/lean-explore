@@ -90,6 +90,7 @@ TEST_GRADING = {
         "temperature": None,
         "max_concurrent": 4,
         "price": "test/first-pass",
+        "provider_pin": "test",
         "output_cap": 4096,
     },
     "reviewer": {
@@ -99,6 +100,7 @@ TEST_GRADING = {
         "temperature": None,
         "max_concurrent": 4,
         "price": "test/reviewer",
+        "provider_pin": "test",
         "output_cap": 8192,
     },
     "first_pass_votes": 1,

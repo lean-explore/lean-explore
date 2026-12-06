@@ -24,7 +24,6 @@ from benchmarks.informalizer_v4.tests.openrouter_fakes import (
     completion,
     status_error,
 )
-from benchmarks.informalizer_v4.tokens import character_counter
 from benchmarks.informalizer_v4.verdicts import is_verdict
 from lean_explore.util.codex_app_server import CodexAppServerGenerator
 from lean_explore.util.text_generation import OpenRouterGenerator
@@ -58,11 +57,12 @@ def grader(
         provider="fake",
         model="m",
         price="p",
+        output_cap=10_000,
         attempts_per_call=attempts,
         max_attempts_per_prompt=limit,
     )
     ledger = Ledger({"grading:x": 10.0}, 10.0)
-    pricing = Pricing(Price(input=1.0, output=1.0), settings, character_counter())
+    pricing = Pricing(Price(input=1.0, output=1.0), settings)
     generator = JournaledGenerator(
         inner, CallJournal(directory), ledger, "grading:x", pricing, valid=is_verdict
     )
@@ -107,7 +107,9 @@ def openrouter(
         label="arm",
         provider="openrouter",
         model="test/model",
+        provider_pin="deepseek",
         price="p",
+        output_cap=10_000,
         attempts_per_call=attempts,
         max_attempts_per_prompt=limit,
         transient_retries=transient_retries,
@@ -122,7 +124,7 @@ def openrouter(
     async def pause(seconds: float) -> None:
         pauses.append(seconds)
 
-    pricing = Pricing(Price(input=1.0, output=1.0), settings, character_counter())
+    pricing = Pricing(Price(input=1.0, output=1.0), settings)
     generator = JournaledGenerator(
         inner,
         CallJournal(directory),

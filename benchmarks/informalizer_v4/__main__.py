@@ -16,7 +16,6 @@ from benchmarks.informalizer_v4.estimate import estimate_tiers, project
 from benchmarks.informalizer_v4.gold import load_seeds
 from benchmarks.informalizer_v4.grade import gold_packets
 from benchmarks.informalizer_v4.input_status import DEFAULT_PREFIXES
-from benchmarks.informalizer_v4.journal import SpendCapReached
 from benchmarks.informalizer_v4.plan import CAP_HEADROOM, RefusedToSpend
 from benchmarks.informalizer_v4.report import write_report
 from benchmarks.informalizer_v4.runner import (
@@ -40,6 +39,7 @@ from benchmarks.informalizer_v4.tables import (
     grading_rows,
     table,
 )
+from lean_explore.util.text_generation import ProviderConfigurationError
 
 
 def _databases(values: Sequence[str]) -> dict[str, Path]:
@@ -161,7 +161,6 @@ def _audit(args: argparse.Namespace) -> str:
         setup.root,
         configs.prices,
         configs.tiers,
-        counter_for(setup),
         setup.databases or None,
         export,
     )
@@ -269,7 +268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
         print(COMMANDS[args.command](args))
-    except (RefusedToSpend, SpendCapReached) as stop:
+    except (RefusedToSpend, ProviderConfigurationError) as stop:
         print(f"Stopped: {stop}", file=sys.stderr)
         return 2
     except AuditFailed as failure:

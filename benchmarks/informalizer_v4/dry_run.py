@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from benchmarks.informalizer_v4.calls import reservation_for
+from benchmarks.informalizer_v4.calls import prompt_bytes, reservation_for
 from benchmarks.informalizer_v4.config import (
     Arm,
     GradingConfig,
@@ -52,6 +52,7 @@ class CountingGenerator:
         self.prompt_tokens = 0
         self.declarations = 0
         self.largest_prompt = 0
+        self.largest_prompt_bytes = 0
 
     async def generate(self, prompt: str) -> str | None:
         """Count the prompt and answer it with canned descriptions."""
@@ -60,6 +61,7 @@ class CountingGenerator:
         self.prompt_tokens += tokens
         self.declarations += len(requested_names(prompt))
         self.largest_prompt = max(self.largest_prompt, tokens)
+        self.largest_prompt_bytes = max(self.largest_prompt_bytes, prompt_bytes(prompt))
         return await self.fake.generate(prompt)
 
 
@@ -75,6 +77,7 @@ class PromptCount:
     largest_prompt: int
     targets: int
     graded: int
+    largest_prompt_bytes: int = 0
 
 
 async def count_prompts(
@@ -100,6 +103,7 @@ async def count_prompts(
         generator.largest_prompt,
         len(targets),
         len(graded),
+        generator.largest_prompt_bytes,
     )
 
 
@@ -131,6 +135,7 @@ def generation_estimate(arm: Arm, count: PromptCount, price: Price) -> dict[str,
         "reasoning_tokens": reasoning,
         **_dollars(prompt, visible, reasoning, price),
         "largest_prompt": count.largest_prompt,
+        "largest_prompt_bytes": count.largest_prompt_bytes,
     }
 
 
@@ -142,6 +147,12 @@ class GradingTokens:
     first_prompt_tokens: int
     review_prompt_mean: float
     largest_prompt: int
+    largest_prompt_bytes: int = 0
+    """UTF-8 length of the largest prompt, with room for its description."""
+
+
+DESCRIPTION_BYTES_PER_TOKEN = 4
+"""Bytes allowed per assumed description token when sizing grading prompts."""
 
 
 def count_grading(
@@ -165,22 +176,18 @@ def count_grading(
     """
     first, review = template("first_pass"), template("review")
     names = Counter(name for name in graded if name in export.constants)
-    sizes = {}
-    for name in names:
-        packet = build_packet(name, export, grading.packet).text
-        sizes[name] = (
-            counter(render(first, packet, "")),
-            counter(render(review, packet, "")),
-        )
+    packets = {name: build_packet(name, export, grading.packet).text for name in names}
     for index, packet in enumerate(extras):
-        sizes[f"\x00gold{index}"] = (
-            counter(render(first, packet, "")),
-            counter(render(review, packet, "")),
-        )
+        packets[f"\x00gold{index}"] = packet
         names[f"\x00gold{index}"] += 1
     items = sum(names.values())
     if not items:
         return GradingTokens(0, 0, 0.0, 0)
+    prompts = {
+        name: (render(first, packet, ""), render(review, packet, ""))
+        for name, packet in packets.items()
+    }
+    sizes = {name: tuple(map(counter, pair)) for name, pair in prompts.items()}
     first_total = (
         sum(sizes[n][0] * c for n, c in names.items()) + items * description_tokens
     )
@@ -188,7 +195,16 @@ def count_grading(
         sum(sizes[n][1] * c for n, c in names.items()) + items * description_tokens
     )
     largest = max(max(pair) for pair in sizes.values()) + description_tokens
-    return GradingTokens(items, first_total, review_total / items, largest)
+    largest_bytes = max(
+        prompt_bytes(text) for pair in prompts.values() for text in pair
+    )
+    return GradingTokens(
+        items,
+        first_total,
+        review_total / items,
+        largest,
+        largest_bytes + DESCRIPTION_BYTES_PER_TOKEN * description_tokens,
+    )
 
 
 def grading_estimate(
@@ -267,34 +283,59 @@ def prices_used(
     return rows
 
 
-def caps_for(
+def reservations(
     arms: Sequence[Arm],
     generation: Mapping[str, Mapping[str, Any]],
     grading: GradingConfig,
-    grading_cost: Mapping[str, Any],
     tokens: GradingTokens,
     prices: Prices,
+) -> dict[str, dict[str, Any]]:
+    """Output cap and largest reservation of every account, from the counted prompts.
+
+    A request's reservation is computed from its own prompt when it is sent;
+    the largest counted prompt only sizes the caps' room for concurrent calls.
+    """
+    roles = [
+        (arm.id, arm.model, generation[arm.id]["largest_prompt_bytes"]) for arm in arms
+    ]
+    roles += [
+        (f"grading:{stage}", settings, tokens.largest_prompt_bytes)
+        for stage, settings in (
+            ("first_pass", grading.first_pass),
+            ("reviewer", grading.reviewer),
+        )
+    ]
+    return {
+        account: {
+            "output_cap": settings.output_cap,
+            "concurrency": settings.max_concurrent,
+            "reservation_usd": reservation_for(
+                size, settings, prices.price(settings.price)
+            ),
+        }
+        for account, settings, size in roles
+    }
+
+
+def caps_for(
+    estimates: Mapping[str, Mapping[str, Any]],
+    reserved: Mapping[str, Mapping[str, Any]],
     headroom: float = CAP_HEADROOM,
 ) -> dict[str, float]:
-    """Spending cap of every account the plan allows to spend."""
-    caps = {}
-    for arm in arms:
-        row = generation[arm.id]
-        worst = reservation_for(
-            row["largest_prompt"], arm.model, prices.price(arm.model.price)
+    """Spending cap of every account.
+
+    Each cap is the account's estimate times the headroom, plus room for
+    its concurrent calls' largest reservations.
+    """
+    return {
+        account: cap(
+            estimates[account]["total_usd"],
+            row["reservation_usd"],
+            row["concurrency"],
+            headroom,
         )
-        caps[arm.id] = cap(row["total_usd"], worst, arm.model.max_concurrent, headroom)
-    for stage, settings in (
-        ("first_pass", grading.first_pass),
-        ("reviewer", grading.reviewer),
-    ):
-        worst = reservation_for(
-            tokens.largest_prompt, settings, prices.price(settings.price)
-        )
-        caps[f"grading:{stage}"] = cap(
-            grading_cost[stage]["total_usd"], worst, settings.max_concurrent, headroom
-        )
-    return caps
+        for account, row in reserved.items()
+    }
 
 
 async def estimate_sample(

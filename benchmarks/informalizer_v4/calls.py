@@ -3,10 +3,11 @@
 ``JournaledGenerator`` is a production ``TextGenerator``: the informalization
 step calls it exactly as it calls a provider. A prompt answered in an earlier
 run is answered from the journal at no cost, so a resumed run sends only what
-is missing and rebuilds identical requests. Every attempt reserves an
-estimate of its cost first, and the ledger refuses an attempt whose
-reservation would pass a cap. The estimate is not a limit, so calls already in
-flight can pass a cap by what they cost beyond their reservations.
+is missing and rebuilds identical requests. Every attempt first reserves the
+most it can cost (see ``reservation_for``), and the ledger refuses an attempt
+whose reservation would pass a cap. An attempt that costs more than its
+reservation, which only a price or a provider that ignores the output cap
+can cause, stops the run once it is journaled.
 
 A transient failure (a rate limit, a server error, a timeout, a dropped
 connection) is retried after an exponential pause with jitter, longer when
@@ -32,12 +33,16 @@ from benchmarks.informalizer_v4.providers import (
 )
 from lean_explore.util.text_generation import ProviderConfigurationError, TextGenerator
 
-PROMPT_HEADROOM = 1.25
-"""Factor on the proxy prompt count when reserving, for tokenizer error."""
+PROMPT_MARGIN_TOKENS = 256
+"""Tokens reserved beyond the prompt's own, for the chat template."""
 
 
 class ReplayMissing(ProviderConfigurationError):
     """A replay asked for a prompt that the journal does not hold."""
+
+
+class SpendBoundBroken(ProviderConfigurationError):
+    """An attempt cost more than the most it was reserved to cost."""
 
 
 @dataclass(frozen=True)
@@ -76,19 +81,34 @@ class Attempt:
     retry_after: float | None
 
 
-def reservation_for(prompt_tokens: int, settings: ModelSettings, price: Price) -> float:
-    """Dollars reserved for one attempt whose prompt has ``prompt_tokens``.
+def prompt_bytes(prompt: str) -> int:
+    """UTF-8 length of a prompt, which bounds its tokens."""
+    return len(prompt.encode("utf-8"))
 
-    The prompt count gets headroom for tokenizer error, and the output is
-    the cap sent with the request or, without one, the configured reserve.
+
+def reservation_for(prompt_size: int, settings: ModelSettings, price: Price) -> float:
+    """The most one attempt can cost, in dollars, for a prompt of ``prompt_size`` bytes.
+
+    Input: a byte-level tokenizer makes no token shorter than one byte, so
+    a prompt takes at most one token per UTF-8 byte; ``PROMPT_MARGIN_TOKENS``
+    covers the chat template and ``request_overhead_tokens`` what a tool
+    adds. Output: at most the request's output cap, reasoning included, all
+    at the output price.
+
+    For OpenRouter, which sends the cap as ``max_tokens``, this bounds the
+    attempt's cost at the listed prices. Codex cannot limit a turn, so a
+    ``codex-server`` reservation holds only while the turn stays within the
+    cap and the tool's context within ``request_overhead_tokens``.
+
+    Raises:
+        ValueError: If the settings have no output cap.
     """
+    if settings.output_cap is None:
+        raise ValueError(f"{settings.label}: no output cap, so no reservation")
     tokens = (
-        prompt_tokens * PROMPT_HEADROOM
-        + settings.estimate.request_overhead_tokens
-        + 256
+        prompt_size + PROMPT_MARGIN_TOKENS + settings.estimate.request_overhead_tokens
     )
-    output = settings.output_cap or settings.reserve_output_tokens
-    return (tokens * price.input + output * price.output) / 1e6
+    return (tokens * price.input + settings.output_cap * price.output) / 1e6
 
 
 @dataclass(frozen=True)
@@ -97,11 +117,10 @@ class Pricing:
 
     price: Price
     settings: ModelSettings
-    counter: Callable[[str], int]
 
     def reservation(self, prompt: str) -> float:
-        """Dollars reserved for one attempt, held before it is sent."""
-        return reservation_for(self.counter(prompt), self.settings, self.price)
+        """The most one attempt can cost, held before it is sent."""
+        return reservation_for(prompt_bytes(prompt), self.settings, self.price)
 
     def from_usage(self, usage: dict[str, Any]) -> float:
         """Dollars of recorded token usage at this role's list prices."""
@@ -188,6 +207,7 @@ class JournaledGenerator:
 
         Raises:
             SpendCapReached: If an attempt would pass a spending cap.
+            SpendBoundBroken: If an attempt cost more than its reservation.
             ReplayMissing: If replaying and the journal lacks the prompt.
             ProviderConfigurationError: If the provider rejects the request
                 for a reason no retry can fix.
@@ -258,7 +278,13 @@ class JournaledGenerator:
             CURRENT_CALL.reset(token)
             if self.usable(text):
                 details.pop("transient", None)
-            self._finish(call, details, text, error, reserved, started)
+            cost = self._finish(call, details, text, error, reserved, started)
+        if cost > reserved * (1 + 1e-9):
+            raise SpendBoundBroken(
+                f"{self.account}: call {call} cost ${cost:.6f}, more than the "
+                f"${reserved:.6f} reserved for it; check prices.json and the "
+                "output cap before resuming"
+            )
         return Attempt(text, details.get("transient"), retry_after)
 
     def _finish(
@@ -269,8 +295,8 @@ class JournaledGenerator:
         error: str | None,
         reserved: float,
         started: float,
-    ) -> None:
-        """Journal an attempt's outcome and settle its reservation."""
+    ) -> float:
+        """Journal an attempt's outcome, settle its reservation, return its cost."""
         cost, source = self.pricing.cost(details, reserved)
         self.journal.finish(
             call,
@@ -291,6 +317,7 @@ class JournaledGenerator:
             },
         )
         self.ledger.settle(self.account, reserved, cost)
+        return cost
 
     async def close(self) -> None:
         """Stop the provider, if it keeps a process running."""

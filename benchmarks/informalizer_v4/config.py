@@ -82,13 +82,20 @@ class ModelSettings:
 
     max_concurrent: int = 8
     output_cap: int | None = None
-    """Output limit sent with each request; None sends none, as production."""
+    """Output tokens one request may produce, reasoning included.
 
-    reserve_output_tokens: int = 32768
-    """Output tokens reserved by the spend guard when no cap is sent."""
+    OpenRouter receives it as ``max_tokens``, which bounds reasoning and
+    answer together. Codex cannot limit a turn, so for ``codex-server`` the
+    cap is reserved but not sent. Every paid role needs one; a generation
+    arm's comes from ``output_cap_per_declaration`` in ``arms.json``."""
 
     provider_pin: str | None = None
-    """OpenRouter provider to require, with fallbacks disabled."""
+    """OpenRouter provider slug to require, with fallbacks disabled; every
+    OpenRouter role needs one."""
+
+    provider_name: str | None = None
+    """Provider the response must name; by default the pin. Both are compared
+    without case or punctuation."""
 
     attempts_per_call: int = 1
     """Attempts of one call before it is reported as failed."""
@@ -112,7 +119,6 @@ class ModelSettings:
         positive = (
             self.group_size,
             self.max_concurrent,
-            self.reserve_output_tokens,
             self.attempts_per_call,
             self.max_attempts_per_prompt,
         )
@@ -120,6 +126,23 @@ class ModelSettings:
             raise ValueError(f"{self.label}: counts and limits must be positive")
         if self.transient_retries < 0:
             raise ValueError(f"{self.label}: transient_retries must not be negative")
+
+    def unbounded(self) -> str | None:
+        """Say what keeps a paid role's spending per request unbounded, if anything.
+
+        A paid role needs an output cap, and an OpenRouter role a provider
+        pin, so that each request's cost is known before it is sent.
+        """
+        if self.provider == "fake":
+            return None
+        if self.output_cap is None:
+            return (
+                f"{self.label}: a paid role needs an output cap (output_cap, or "
+                "output_cap_per_declaration for its effort in arms.json)"
+            )
+        if self.provider == "openrouter" and not self.provider_pin:
+            return f"{self.label}: an OpenRouter role needs provider_pin"
+        return None
 
 
 @dataclass(frozen=True)
@@ -195,6 +218,47 @@ def _expand(raw: Mapping[str, Any]) -> list[tuple[str, str, str, int]]:
     return entries
 
 
+def arm_settings(
+    key: str,
+    raw: Mapping[str, Any],
+    effort: str,
+    group_size: int,
+    assumptions: Mapping[str, Any],
+) -> ModelSettings:
+    """Settings of one arm, with an output cap sized for its effort and group.
+
+    A model's ``output_cap_per_declaration`` gives, for each effort, the
+    output tokens one declaration may take, reasoning included; an arm's cap
+    is that figure times its group size.
+
+    Raises:
+        ValueError: If the effort is unknown to the provider, or a paid
+            model has no cap for it.
+    """
+    entry = dict(raw)
+    per_declaration = dict(entry.pop("output_cap_per_declaration", None) or {})
+    if "output_cap" in entry:
+        raise ValueError(f"{key}: give output_cap_per_declaration by effort instead")
+    cap = per_declaration.get(effort)
+    settings = _settings(
+        f"{key}__{effort}__g{group_size}",
+        {
+            **entry,
+            "reasoning_effort": None if effort == "default" else effort,
+            "group_size": group_size,
+            "output_cap": None if cap is None else int(cap) * group_size,
+        },
+    )
+    if effort not in PROVIDER_EFFORTS[settings.provider]:
+        raise ValueError(f"{key}: {settings.provider} does not take effort {effort!r}")
+    problem = settings.unbounded()
+    if problem:
+        raise ValueError(f"arms.json: {problem}")
+    return dataclasses.replace(
+        settings, estimate=generation_assumptions(assumptions, key, effort)
+    )
+
+
 def load_arms(
     path: Path, assumptions: Mapping[str, Any], selected: Sequence[str] | None = None
 ) -> list[Arm]:
@@ -209,12 +273,13 @@ def load_arms(
         The arms, in file order.
 
     Raises:
-        ValueError: If an arm names an unknown input, model or effort, appears
-            twice, or a selected arm does not exist.
+        ValueError: If an arm names an unknown input, model or effort, has no
+            output cap or provider pin it needs, appears twice, or a selected
+            arm does not exist.
     """
     raw = read_json(path)
     models = {
-        label: _settings(label, value)
+        label: value
         for label, value in raw["models"].items()
         if not label.startswith("_")
     }
@@ -222,16 +287,7 @@ def load_arms(
     for input_name, key, effort, group_size in _expand(raw):
         if input_name not in INPUTS or key not in models:
             raise ValueError(f"unknown input or model: {input_name}, {key}")
-        base = models[key]
-        if effort not in PROVIDER_EFFORTS[base.provider]:
-            raise ValueError(f"{key}: {base.provider} does not take effort {effort!r}")
-        settings = dataclasses.replace(
-            base,
-            label=f"{key}__{effort}__g{group_size}",
-            reasoning_effort=None if effort == "default" else effort,
-            group_size=group_size,
-            estimate=generation_assumptions(assumptions, key, effort),
-        )
+        settings = arm_settings(key, models[key], effort, group_size, assumptions)
         arms.append(Arm(input_name, key, effort, settings))
     identifiers = [arm.id for arm in arms]
     if len(set(identifiers)) != len(identifiers):
@@ -291,6 +347,9 @@ def load_grading(path: Path, assumptions: Mapping[str, Any]) -> GradingConfig:
     stages = {}
     for stage in ("first_pass", "reviewer"):
         settings = _settings(stage, raw.pop(stage))
+        problem = settings.unbounded()
+        if problem:
+            raise ValueError(f"grading.json: {problem}")
         estimate = EstimateAssumptions(**figures[stage])
         stages[stage] = dataclasses.replace(settings, estimate=estimate)
     packet = PacketSettings(**raw.pop("packet", {}))

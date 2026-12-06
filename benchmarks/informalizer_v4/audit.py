@@ -20,7 +20,7 @@ It sends nothing: a prompt the journal lacks stops the replay.
 import asyncio
 import json
 import shutil
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -145,7 +145,6 @@ async def replay_problems(
     run_root: Path,
     databases: Mapping[str, Path],
     prices: Prices,
-    counter: Callable[[str], int],
 ) -> list[str]:
     """Replay every arm from a copy of its journal and compare descriptions."""
     sample = load_sample(run_root)
@@ -167,7 +166,6 @@ async def replay_problems(
                 replay_root,
                 ledger,
                 prices,
-                counter,
                 None,
                 summary.get("through"),
             )
@@ -269,7 +267,6 @@ def run_audit(
     run_root: Path,
     prices: Prices,
     tiers: TiersConfig,
-    counter: Callable[[str], int],
     databases: Mapping[str, Path] | None = None,
     export: Export | None = None,
 ) -> dict[str, Any]:
@@ -288,7 +285,7 @@ def run_audit(
         )
     )
     if databases:
-        replayed = asyncio.run(replay_problems(run_root, databases, prices, counter))
+        replayed = asyncio.run(replay_problems(run_root, databases, prices))
         checks.append(check("generation replay", replayed))
     else:
         checks.append(check("generation replay", [], skipped="no databases given"))

@@ -46,6 +46,8 @@ CAP_COLUMNS: tuple[Column, ...] = (
     ("account", "account", ""),
     ("estimate_usd", "estimate $", ",.2f"),
     ("reasoning_usd", "of which reasoning $", ",.2f"),
+    ("output_cap", "output cap tok", ",d"),
+    ("reservation_usd", "largest request $", ",.4f"),
     ("cap_usd", "cap $", ",.2f"),
 )
 
@@ -75,6 +77,7 @@ def table(rows: Sequence[Mapping[str, Any]], columns: Sequence[Column]) -> str:
 def cap_rows(estimate: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Estimate, reasoning share and spending cap of every account, and a total."""
     generation, grading = estimate["generation"], estimate["grading"]
+    reserved = estimate.get("reservations", {})
     rows = []
     for account, cap in estimate["plan"]["caps"].items():
         stage = account.removeprefix("grading:")
@@ -86,6 +89,7 @@ def cap_rows(estimate: Mapping[str, Any]) -> list[dict[str, Any]]:
                 "account": account,
                 "estimate_usd": source["total_usd"],
                 "reasoning_usd": source["reasoning_usd"],
+                **reserved.get(account, {}),
                 "cap_usd": cap,
             }
         )

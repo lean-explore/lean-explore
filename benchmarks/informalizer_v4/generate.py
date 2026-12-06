@@ -206,7 +206,6 @@ async def generate_arm(
     run_root: Path,
     ledger: Ledger,
     prices: Prices,
-    counter: Callable[[str], int],
     build: Callable[[], TextGenerator] | None,
     through: int | None = None,
 ) -> dict[str, Any]:
@@ -219,7 +218,6 @@ async def generate_arm(
         run_root: Root of the run.
         ledger: The run's spending ledger.
         prices: Prices file.
-        counter: Token counter for reservations.
         build: Creates the provider; None replays the journal only.
         through: Graded prefix to cover; None for the whole sample.
 
@@ -235,7 +233,7 @@ async def generate_arm(
         sample, read_rows(database), arm.model.group_size, through
     )
     journal = CallJournal(directory)
-    pricing = Pricing(prices.price(arm.model.price), arm.model, counter)
+    pricing = Pricing(prices.price(arm.model.price), arm.model)
     generator = JournaledGenerator(
         build() if build else None,
         journal,

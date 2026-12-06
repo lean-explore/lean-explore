@@ -1,5 +1,5 @@
 {
-  "_comment": "Generation models and the arm matrix. Each matrix block expands to every combination of its inputs, efforts and group sizes; delete a value or a block to cut arms, or select arms with --arms. Inputs: parser (V4 parser route), exact (V4 exact route), main (current main inputs, run only when that database is given). Efforts are passed as production's --informalize-reasoning-effort: none switches reasoning off for both providers; default (OpenRouter only) sends no effort and leaves the model's own default.",
+  "_comment": "Generation models and the arm matrix. Each matrix block expands to every combination of its inputs, efforts and group sizes; delete a value or a block to cut arms, or select arms with --arms. Inputs: parser (V4 parser route), exact (V4 exact route), main (current main inputs, run only when that database is given). Efforts are passed as production's --informalize-reasoning-effort: none switches reasoning off for both providers; default (OpenRouter only) sends no effort and leaves the model's own default. output_cap_per_declaration gives, per effort, the output tokens one declaration may take, reasoning included; an arm's cap is that times its group size. OpenRouter receives the cap as max_tokens; Codex cannot limit a turn, so for codex-server the cap is only reserved. provider_pin is the OpenRouter provider slug every request must be served by.",
   "models": {
     "terra": {
       "provider": "codex-server",
@@ -7,7 +7,7 @@
       "price": "gpt-6.1-terra",
       "temperature": null,
       "max_concurrent": 8,
-      "reserve_output_tokens": 16384,
+      "output_cap_per_declaration": {"none": 1024, "minimal": 2048, "low": 2048, "medium": 4096, "high": 8192, "xhigh": 12288},
       "attempts_per_call": 1,
       "max_attempts_per_prompt": 3
     },
@@ -17,7 +17,8 @@
       "price": "deepseek/deepseek-v4.1-flash-1017",
       "temperature": 0.3,
       "max_concurrent": 10,
-      "reserve_output_tokens": 32768,
+      "provider_pin": "deepseek",
+      "output_cap_per_declaration": {"none": 1024, "minimal": 4096, "low": 4096, "medium": 4096, "high": 4096, "xhigh": 4096, "default": 4096},
       "attempts_per_call": 3,
       "max_attempts_per_prompt": 4
     }

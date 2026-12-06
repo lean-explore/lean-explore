@@ -6,8 +6,9 @@ the raw response and token usage, which production discards:
 
 - ``RecordingOpenRouterClient`` is passed to production's
   ``OpenRouterGenerator`` as its client. It sends the same request with usage
-  accounting on, an optional provider pin and output cap, and without the
-  SDK's hidden retries, so every attempt is journaled.
+  accounting on, the role's provider pin and output cap, and without the
+  SDK's hidden retries, so every attempt is journaled. A response from any
+  provider but the pinned one stops the run.
 - ``UsageCodexServer`` extends production's ``CodexAppServerGenerator`` to
   keep the token-usage notifications of each turn.
 
@@ -29,7 +30,11 @@ from benchmarks.informalizer_v4.common import sha256_text
 from benchmarks.informalizer_v4.config import ModelSettings
 from lean_explore.util.codex_app_server import CodexAppServerGenerator, _Turn
 from lean_explore.util.openrouter_client import OpenRouterClient
-from lean_explore.util.text_generation import OpenRouterGenerator, TextGenerator
+from lean_explore.util.text_generation import (
+    OpenRouterGenerator,
+    ProviderConfigurationError,
+    TextGenerator,
+)
 
 CURRENT_CALL: ContextVar[dict[str, Any] | None] = ContextVar(
     "informalizer_benchmark_call", default=None
@@ -208,9 +213,9 @@ class RecordingOpenRouterClient:
         request.update(kwargs)
         if self.settings.temperature is not None:
             request["temperature"] = temperature
-        cap = self.settings.output_cap or max_tokens
-        if cap:
-            request["max_tokens"] = cap
+        caps = [cap for cap in (self.settings.output_cap, max_tokens) if cap]
+        if caps:
+            request["max_tokens"] = min(caps)
         return request
 
     async def generate(
@@ -221,18 +226,39 @@ class RecordingOpenRouterClient:
         max_tokens: int | None = None,
         **kwargs: Any,
     ) -> Any:
-        """Send one chat completion and record its response and usage."""
+        """Send one chat completion and record its response and usage.
+
+        Raises:
+            ProviderMismatch: If the settings pin a provider and the response
+                names another or none; its usage is recorded first.
+        """
         request = self.request(model, messages, temperature, max_tokens, **kwargs)
         response = await self._client().chat.completions.create(**request)
         choice = response.choices[0] if response.choices else None
+        served = getattr(response, "provider", None)
         record(
             raw=response.model_dump(mode="json"),
             usage=openrouter_usage(response.usage),
             served_model=getattr(response, "model", None),
-            served_provider=getattr(response, "provider", None),
+            served_provider=served,
             finish_reason=getattr(choice, "finish_reason", None),
         )
+        expected = self.settings.provider_name or self.settings.provider_pin
+        if expected and _plain(served) != _plain(expected.split("/")[0]):
+            raise ProviderMismatch(
+                f"{model}: the response names provider {served!r}, not "
+                f"{expected!r}; its answer is discarded and the run stops"
+            )
         return response
+
+
+class ProviderMismatch(ProviderConfigurationError):
+    """A response came from a provider other than the pinned one."""
+
+
+def _plain(name: object) -> str:
+    """A provider name without case or punctuation, for comparison."""
+    return re.sub(r"[^a-z0-9]", "", name.lower()) if isinstance(name, str) else ""
 
 
 class UsageCodexServer(CodexAppServerGenerator):

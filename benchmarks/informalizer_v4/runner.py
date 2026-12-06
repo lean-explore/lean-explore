@@ -35,6 +35,7 @@ from benchmarks.informalizer_v4.dry_run import (
     graded_by_arm,
     grading_estimate,
     prices_used,
+    reservations,
 )
 from benchmarks.informalizer_v4.generate import (
     arm_directory,
@@ -93,6 +94,7 @@ from benchmarks.informalizer_v4.tokens import TokenCounter, load_counter
 from benchmarks.informalizer_v4.verdicts import is_verdict
 
 OFFLINE_PRICE = "fake"
+STAGES = ("first_pass", "reviewer")
 
 SYNCHRONOUS_NOTE = (
     "Each OpenRouter request is one synchronous chat completion at the listed "
@@ -285,15 +287,14 @@ async def command_dry_run(
         setup.through,
     )
     tokens, grading_cost = _grading_cost(setup, configs, sample, export, counter, gold)
-    caps = caps_for(
-        configs.arms,
-        generation,
-        configs.grading,
-        grading_cost,
-        tokens,
-        configs.prices,
-        headroom,
+    reserved = reservations(
+        configs.arms, generation, configs.grading, tokens, configs.prices
     )
+    estimates = {
+        **generation,
+        **{f"grading:{stage}": grading_cost[stage] for stage in STAGES},
+    }
+    caps = caps_for(estimates, reserved, headroom)
     inputs = current_inputs(setup, sample, export)
     plan = build_plan(inputs, configs.arms, configs.grading, caps, setup.through)
     write_plan(setup.root, plan)
@@ -308,6 +309,7 @@ async def command_dry_run(
         },
         "generation": generation,
         "grading": grading_cost,
+        "reservations": reserved,
         "plan": plan,
     }
     write_json(setup.root / ESTIMATE_FILE, estimate)
@@ -327,8 +329,9 @@ def render_estimate(estimate: dict[str, Any]) -> str:
             table(grading_rows(estimate["grading"]), GRADING_COLUMNS),
             f"Prices charged. {SYNCHRONOUS_NOTE}",
             table(prices.get("used", []), PRICE_COLUMNS),
-            "Spending caps; a call whose reservation would pass its account's cap "
-            "is not sent:",
+            "Spending caps. Each request reserves the most it can cost (prompt "
+            "bytes as tokens, plus its output cap at the output price); one whose "
+            "reservation would pass its account's cap is not sent:",
             table(cap_rows(estimate), CAP_COLUMNS),
             f"Overall cap ${plan['overall_cap']:,.2f}. Plan id {plan['id']}.",
         ]
@@ -389,7 +392,6 @@ async def command_generate(setup: Setup) -> list[dict[str, Any]]:
                     setup.root,
                     ledger,
                     configs.prices,
-                    counter,
                     build,
                     setup.through,
                 )
@@ -433,7 +435,7 @@ def _stage_generator(
         CallJournal(grading_directory(setup.root) / stage),
         ledger,
         f"grading:{stage}",
-        Pricing(configs.prices.price(settings.price), settings, counter),
+        Pricing(configs.prices.price(settings.price), settings),
         valid=is_verdict,
     )
 
