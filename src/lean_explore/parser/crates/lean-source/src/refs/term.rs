@@ -1019,8 +1019,12 @@ impl<'r, 'n, 'a> Reader<'r, 'n, 'a> {
             };
         }
         let saved_cdots = std::mem::replace(&mut self.cdots, has_cdot.then(Vec::new));
-        // In `(∀ i, f i)` or `(∃ x : α, p x)` the comma and colon belong to the binder.
-        let binder = BINDER_HEADS.contains(&&*self.tokens[open + 1].text);
+        // In `(∀ i, f i)` or `(∃ x : α, p x)` the comma and colon belong to the binder, and
+        // in `(if h : p then a else b)` to the term.
+        let first = &self.tokens[open + 1];
+        let binder = BINDER_HEADS.contains(&&*first.text)
+            || (first.is_identifier
+                && ["if", "let", "have", "show", "match"].contains(&&*first.text));
         let (comma, colon) = match binder {
             true => (None, None),
             false => (
@@ -1045,9 +1049,14 @@ impl<'r, 'n, 'a> Reader<'r, 'n, 'a> {
         } else {
             self.term(close, 0)
         };
-        if comma.is_none() && self.pos != close {
-            self.uncertain = true;
-        }
+        // A term read only in part stands for something else.
+        let syn = match comma.is_none() && self.pos != close {
+            true => {
+                self.uncertain = true;
+                Syn::Unknown
+            }
+            false => syn,
+        };
         self.pos = close + 1;
         self.stops = saved_stops;
         let cdots = std::mem::replace(&mut self.cdots, saved_cdots).unwrap_or_default();
@@ -1125,6 +1134,7 @@ impl<'r, 'n, 'a> Reader<'r, 'n, 'a> {
         let uncertain = std::mem::replace(&mut self.uncertain, false);
         // The longest match wins; a notation is preferred to a macro for the same text.
         let mut best: Option<(usize, bool, bool, Syn<'a>)> = None;
+        let mut ambiguous = false;
         let mut known = false;
         for notation in candidates {
             let Some(template) = self.naming.template(notation, atom, self.depth) else {
@@ -1145,14 +1155,24 @@ impl<'r, 'n, 'a> Reader<'r, 'n, 'a> {
                     self.pos > *pos || (self.pos == *pos && *is_macro && !template.is_macro)
                 }
             };
+            // Two notations that read the same text differently are a choice that Lean
+            // settles by elaborating both.
+            let tie = best.as_ref().is_some_and(|(pos, is_macro, _, other)| {
+                self.pos == *pos
+                    && *is_macro == template.is_macro
+                    && format!("{other:?}") != format!("{syn:?}")
+            });
             if better {
                 best = Some((self.pos, template.is_macro, self.uncertain, syn));
+                ambiguous = false;
+            } else if tie {
+                ambiguous = true;
             }
         }
         match best {
             Some((pos, _, was_uncertain, syn)) => {
                 self.pos = pos;
-                self.uncertain = uncertain || was_uncertain;
+                self.uncertain = uncertain || was_uncertain || ambiguous;
                 Some(syn)
             }
             None => {

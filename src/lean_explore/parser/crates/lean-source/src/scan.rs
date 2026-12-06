@@ -3415,7 +3415,8 @@ impl<'a> Reader<'a> {
 
     /// `deriving instance C₁, C₂ for T₁, T₂` in `[p, e)`: an instance of each class for each
     /// type, named as for a `deriving` clause in the current namespace, with the type as its
-    /// range and, when the file declares the type before the command, the type as its parent.
+    /// range, the class as its keyword and, when the file declares the type before the
+    /// command, the type as its parent.
     /// A class or a type with arguments, or one that may stand for a namespace prefix, gives
     /// an approximate name. So does a type the file does not declare: when the class and the
     /// type both come from other projects, Lean adds the project's suffix, as in
@@ -3490,7 +3491,7 @@ impl<'a> Reader<'a> {
                     generated: true,
                     range: span,
                     selection: span,
-                    keyword: span,
+                    keyword: Span::new(toks[c].start, toks[c].end),
                     signature: span,
                     type_: None,
                     body: None,

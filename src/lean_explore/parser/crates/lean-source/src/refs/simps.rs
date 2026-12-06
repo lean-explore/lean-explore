@@ -220,6 +220,33 @@ impl<'s> Body<'s> {
         None
     }
 
+    /// Whether the identifier that heads the term in `[a, b)`, as [`Body::classify`] finds
+    /// it, is applied to arguments.
+    fn head_applied(&self, a: usize, b: usize) -> bool {
+        let (mut a, mut b) = (a, b);
+        while a < b {
+            match (self.toks[a].kind, self.text(a)) {
+                (_, "fun" | "λ") => {
+                    let arrow = self.find(a + 1, b, |i| {
+                        self.toks[i].kind == Kind::FatArrow || self.is(i, "↦")
+                    });
+                    match arrow {
+                        Some(arrow) => a = arrow + 1,
+                        None => return false,
+                    }
+                }
+                (Kind::Open, "(") if self.close[a] == b - 1 => {
+                    a += 1;
+                    b -= 1;
+                }
+                (Kind::Sym, "@") => a += 1,
+                (Kind::Ident, _) => return a + 1 < b,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// The parts of `[a, b)` between commas outside brackets.
     fn split_commas(&self, a: usize, b: usize) -> Vec<(usize, usize)> {
         let mut parts = Vec::new();
@@ -309,6 +336,15 @@ impl<'s> Body<'s> {
                         name,
                         "by" | "if" | "match" | "let" | "have" | "show" | "do" | "letI" | "haveI"
                     );
+                    // A composition `f ∘ g` or `f ≫ g` is headed by its operator, a
+                    // definition that only default transparency unfolds, not by `f`.
+                    let infix = self.find(a + 1, b, |i| {
+                        self.toks[i].kind == Kind::Sym
+                            && matches!(self.text(i), "∘" | "≫" | "⋙" | "≪≫" | "∘ₗ" | "≫ₗ")
+                    });
+                    if infix.is_some() {
+                        return (Written::Applied(false), None);
+                    }
                     return match keyword {
                         true => (Written::Unknown, None),
                         false => (Written::Unknown, Some(name)),
@@ -908,6 +944,8 @@ impl<'a> Simps<'_, '_, 'a> {
                 ty = *body;
             }
             let name = match &ty {
+                // A value under a coercion that was not found may be of any type.
+                Term::AppLocal(head, _) if **head == Term::Unknown => return Err(()),
                 Term::Sort(_) | Term::Local(_) | Term::AppLocal(..) => return Ok(None),
                 Term::App(name, _) | Term::Const(name) => *name,
                 _ => return Err(()),
@@ -919,6 +957,10 @@ impl<'a> Simps<'_, '_, 'a> {
                 return self.hom_structure(elab, &ty);
             }
             if let Some(next) = elab.unfold(&ty) {
+                // A value read with a guess may unfold to another structure.
+                if naming.sig(name).is_some_and(|sig| sig.value_uncertain) {
+                    return Err(());
+                }
                 ty = elab.zonk(&next);
                 continue;
             }
@@ -1059,6 +1101,11 @@ impl<'a> Statement<'_, '_, '_, '_, 'a> {
         };
         let first = head.split('.').next().unwrap_or(head);
         if binders.contains(&first) || self.locals.iter().any(|local| local == first) {
+            // `f x` may need a coercion to the structure, whose instance unfolds to its
+            // constructor when the term is elaborated.
+            if first == head && self.body.head_applied(a, b) {
+                return Written::Unknown;
+            }
             // `e` does not reduce; `e.symm` may be a definition applied to it.
             return match first == head || !self.unfold {
                 true => Written::Stuck,

@@ -38,7 +38,7 @@ Each declaration object has `file`, `module`, `index`, `kind`, `name`, `generate
 - anonymous instances that `--derive-names` names, with no `origin` and the `instance` keyword as selection;
 - syntax declarations without `(name := …)` (`notation`, `infix`, `prefix`, `postfix`, `notation3`, `syntax`, `macro`, `elab`), named as Lean derives them from the pattern (`«term_+ᵥ_»`, `tacticLinear_combination2____`), library notes (`LibraryNote.my_note`) and the attributes of `register_simp_attr`.
 
-`approximate` is true when the name comes from a naming rule rather than from the source: `to_additive` and `to_dual` without a written name (Mathlib's `guessName` and dictionaries, ported in `translate.rs` and generated from Mathlib by `tools/gen_translate_tables.py`) and `mk_iff` without a name (`foo_iff`). Their range is the attribute instance, as Lean records it. Names generated for the target of an `attribute` command are approximate unless the target is declared in the file; otherwise it is taken in the current namespace. Explicit `simps` projections also remain approximate unless their annotated structure and projection naming configuration resolve them. An untyped field under `extends` remains approximate when the imported parent is unknown; `--context` or Python `context_paths` can supply those source declarations. A derived instance name is approximate when a step depended on something only Lean's elaborator knows, such as an instance found by type class resolution, or, for `deriving`, when the class takes arguments; a derived `simps` lemma is approximate when its declaration's type was read with a guess or its name depends on a choice only Lean makes.
+`approximate` is true when the name comes from a naming rule rather than from the source: `to_additive` and `to_dual` without a written name (Mathlib's `guessName` and dictionaries, ported in `translate.rs` and generated from Mathlib by `tools/gen_translate_tables.py`) and `mk_iff` without a name (`foo_iff`). Their range is the attribute instance, as Lean records it. Names generated for the target of an `attribute` command are approximate unless the target is declared in the file; otherwise it is taken in the current namespace. Explicit `simps` projections also remain approximate unless their annotated structure and projection naming configuration resolve them. An untyped field under `extends` remains approximate when the imported parent is unknown; `--context` or Python `context_paths` can supply those source declarations. A derived instance name is approximate when a step depended on something only Lean's elaborator knows, such as an instance found by type class resolution, or, for `deriving`, when the class takes written arguments or, with `--derive-names`, may add to the name: Lean names the instance after its whole type, which shows the class's other explicit arguments and its implicit type arguments unless they are parameters, sorts or the namespace; a derived `simps` lemma is approximate when its declaration's type was read with a guess or its name depends on a choice only Lean makes.
 
 `low_confidence` refines `approximate` for derived names whose guess is often wrong: an anonymous instance whose signature was not read to its end, was read and elaborated with guesses, or needed a guess such as the field of a term of unknown type, and a default `simps` lemma whose name depends on more than its type, such as whether a field is a proof. A consumer that indexes only names it can trust keeps those with `approximate` false, or also those with `low_confidence` false; the measured precision of each class is under [Derived names](#derived-names).
 
@@ -214,14 +214,14 @@ Explicit translation targets can be exact. Projection arguments to `simps` still
 | Category | Indexable | 936c059 | Default | `--derive-names` | Exact |
 |---|---|---|---|---|---|
 | declaration | 230,161 | 100.00% | 100.00% | 100.00% | 100.00% |
-| to_additive | 15,664 | 93.43% | 94.15% | 98.86% | 8.65% |
-| anonymous instance | 14,670 | 0.00% | 0.01% | 82.07% | 42.13% |
+| to_additive | 15,664 | 93.43% | 94.15% | 98.88% | 8.65% |
+| anonymous instance | 14,670 | 0.00% | 0.01% | 82.84% | 50.21% |
 | named instance | 12,176 | 100.00% | 100.00% | 100.00% | 100.00% |
-| simps | 9,728 | 9.62% | 10.36% | 76.34% | 18.95% |
-| simps! | 7,462 | 21.23% | 22.59% | 56.97% | 5.35% |
+| simps | 9,728 | 9.62% | 10.36% | 76.33% | 20.23% |
+| simps! | 7,462 | 21.23% | 22.59% | 57.01% | 5.41% |
 | reassoc | 4,139 | 88.79% | 99.81% | 99.81% | 98.07% |
-| to_dual | 2,915 | 95.99% | 95.99% | 99.21% | 20.75% |
-| other generated | 2,435 | 8.83% | 88.38% | 92.90% | 86.49% |
+| to_dual | 2,915 | 95.99% | 95.99% | 99.35% | 20.75% |
+| other generated | 2,435 | 8.83% | 88.38% | 93.02% | 85.01% |
 | ext | 1,678 | 89.51% | 99.76% | 99.76% | 93.56% |
 | to_fun | 453 | 11.04% | 99.78% | 99.78% | 93.16% |
 | mk_iff | 310 | 96.13% | 98.71% | 98.71% | 9.03% |
@@ -229,17 +229,17 @@ Explicit translation targets can be exact. Projection arguments to `simps` still
 | other attributes | 191 | 2.09% | 72.25% | 72.25% | 72.25% |
 | higher_order | 20 | 60.00% | 60.00% | 60.00% | 60.00% |
 | inside an anonymous instance | 2 | 100.00% | 100.00% | 100.00% | 100.00% |
-| all | 302,219 | 88.75% | 89.88% | 97.15% | 86.44% |
+| all | 302,219 | 88.75% | 89.88% | 97.19% | 86.87% |
 
 Precision with `--derive-names`, measured against the constants of the environment, by confidence:
 
 | Names | Exact | Approximate | Approximate, low confidence |
 |---|---|---|---|
-| anonymous instance | 6,271 / 6,301 (99.52%) | 5,184 / 6,070 (85.40%) | 748 / 2,505 (29.86%) |
-| `simps` and `simps!` | 2,325 / 2,328 (99.87%) | 4,786 / 4,920 (97.28%) | 5,120 / 7,020 (72.93%) |
-| all names | 265,383 / 265,468 (99.97%) | 26,926 / 28,141 (95.68%) | 5,902 / 9,655 (61.13%) |
+| anonymous instance | 7,470 / 7,470 (100.00%) | 3,973 / 4,751 (83.62%) | 873 / 2,655 (32.88%) |
+| `simps` and `simps!` | 2,460 / 2,460 (100.00%) | 4,595 / 4,713 (97.50%) | 5,174 / 7,143 (72.43%) |
+| all names | 266,664 / 266,695 (99.99%) | 25,580 / 26,680 (95.88%) | 6,089 / 9,937 (61.28%) |
 
-The `simps` rows include the lemmas of written projections, which are never of low confidence. All names give 97.15% recall at 98.33% precision (298,211 / 303,264); without the names of low confidence, 95.27% recall at 99.56%; exact names alone, 86.44% recall at 99.97%. Main at 936c059 gave 88.75% recall at 99.86%, and this parser without `--derive-names` gives 89.88% at 99.89%. The authored-declaration gate of `compare.py` stays exact.
+The `simps` rows include the lemmas of written projections, which are never of low confidence. All names give 97.19% recall at 98.36% precision (298,333 / 303,312); without the names of low confidence, 95.25% recall at 99.61%; exact names alone, 86.87% recall at 99.99%. Main at 936c059 gave 88.75% recall at 99.86%, and this parser without `--derive-names` gives 89.88% at 99.89%. The authored-declaration gate of `compare.py` stays exact.
 
 ### Held-out packages
 
