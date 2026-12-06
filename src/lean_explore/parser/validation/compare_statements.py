@@ -113,7 +113,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import indexable as index
+import indexable as rules
 
 OPENING = "([{⦃⟨"
 CLOSING = ")]}⦄⟩"
@@ -2373,14 +2373,14 @@ def is_indexable(record: dict[str, Any]) -> bool:
     The ``toFoo`` duplicate rule needs the other constants; see
     ``indexable_keys``.
     """
-    return index.kept(record["kind"], record["flags"], "range" in record)
+    return rules.kept(record["kind"], record["flags"], "range" in record)
 
 
 def indexable_keys(environment: list[dict[str, Any]]) -> set[tuple[str, str]]:
     """The keys of the indexable constants of a dump (see ``indexable.py``)."""
     return {
         lean_key(record)
-        for record in index.indexable(
+        for record in rules.indexable(
             environment,
             lambda r: (
                 r["name"],

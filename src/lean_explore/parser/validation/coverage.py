@@ -26,7 +26,7 @@ import json
 import os
 import re
 
-import indexable as index
+import indexable as rules
 from compare import Sources, classify, norm, user_name
 
 ATTRIBUTES = (
@@ -59,7 +59,7 @@ def confidence(p: dict) -> str:
 
 def indexable(refs: list[dict]) -> list[dict]:
     """Return the reference constants that the index should hold."""
-    return index.indexable(
+    return rules.indexable(
         refs,
         lambda r: (
             r["n"],
