@@ -1,0 +1,13 @@
+{
+  "_comment": "Scaled-down tiers for the offline fixture: the same designs and code paths on a database of a few Mathlib files.",
+  "target_wrong_rate": 0.0001,
+  "confidence": 0.95,
+  "population_declarations": 302000,
+  "population_files": 8264,
+  "futility_minimum": 50,
+  "tiers": {
+    "pilot": {"design": "files", "size": 2, "min_declarations": 60, "seed": 20261206, "stage_size": 100000},
+    "screening": {"design": "declarations", "size": 120, "seed": 2000, "supplement_per_class": 5, "stage_size": 60, "input_allocation": {"wrong": 40, "additions": 10, "exact": 70}},
+    "certification": {"design": "declarations", "size": 300, "seed": 30000, "looks": [[200, 0], [300, 1]], "stage_size": 100}
+  }
+}

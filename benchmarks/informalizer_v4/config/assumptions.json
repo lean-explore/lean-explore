@@ -1,0 +1,21 @@
+{
+  "_comment": "ASSUMPTIONS, used only by the dry run to estimate tokens a model will produce. Replace every figure with the pilot's measurements (analyze reports them per arm) before planning a larger tier. DeepSeek Flash 1017 reasoning: about 1,400 tokens per declaration at every effort, from the earlier comparison, where reasoning could not be shortened and was about three quarters of the bill. Terra reasoning figures are guesses: no measurement exists. Codex request overhead (the tool's own context per request) is a guess to be measured.",
+  "generation": {
+    "terra": {
+      "output_tokens_per_declaration": 180,
+      "request_overhead_tokens": 3000,
+      "reasoning_tokens_per_declaration": {"none": 0, "minimal": 100, "low": 300, "medium": 800, "high": 2000, "xhigh": 4000}
+    },
+    "deepseek-flash-1017": {
+      "output_tokens_per_declaration": 180,
+      "request_overhead_tokens": 0,
+      "reasoning_tokens_per_declaration": {"none": 0, "minimal": 1400, "low": 1400, "medium": 1400, "high": 1400, "xhigh": 1400, "default": 1400}
+    }
+  },
+  "grading": {
+    "first_pass": {"output_tokens_per_request": 220, "reasoning_tokens_per_request": 700},
+    "reviewer": {"output_tokens_per_request": 350, "reasoning_tokens_per_request": 2500},
+    "flag_rate": 0.12,
+    "escalation_rate": 0.4
+  }
+}

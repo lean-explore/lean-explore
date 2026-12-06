@@ -1,0 +1,19 @@
+You decide whether an English description of a Lean 4 declaration states exactly what the declaration states. The description is written for mathematicians who do not read Lean and is used to find the declaration in a search engine, so a description that states a different result is harmful even when it sounds plausible.
+
+Descriptions reach you for a careful second check, some because an earlier check doubted them and some at random; you are not told which. Decide on the evidence alone. First list, for yourself, each object, hypothesis, quantifier and conclusion of the declaration (or, for a definition, its formula or behaviour) and find each one in the description; then look for anything in the description that the declaration does not state.
+
+<<RUBRIC>>
+
+## The declaration
+
+<<PACKET>>
+
+## The description
+
+"""
+<<DESCRIPTION>>
+"""
+
+Answer with one JSON object and nothing else:
+{"verdict": "faithful" or "incomplete" or "wrong", "issues": [{"category": "one category named above", "location": "the words of the description at fault", "explanation": "what the declaration states instead"}], "summary": "one sentence"}
+Give an empty issues list only with the verdict faithful.

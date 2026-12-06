@@ -1,0 +1,163 @@
+"""Analysis helpers: stopping rule, paired tests, interaction, inputs, frontier."""
+
+from typing import Any
+
+import pytest
+
+from benchmarks.informalizer_v4.analyze import stopping_status
+from benchmarks.informalizer_v4.breakdowns import (
+    input_breakdown,
+    weighted_estimate,
+    weighted_status,
+)
+from benchmarks.informalizer_v4.compare import (
+    interaction_tests,
+    interactions_by_input,
+    one_factor_pairs,
+    paired_comparison,
+)
+from benchmarks.informalizer_v4.config import Tier, TiersConfig
+from benchmarks.informalizer_v4.costs import frontier
+from benchmarks.informalizer_v4.sample import Sample, sample_from_body
+from benchmarks.informalizer_v4.stats import upper_bound
+
+TIERS = TiersConfig(0.0001, 0.95, 302000, 500, {"x": Tier("x", "declarations", 1, 1)})
+
+
+def sample_with(looks: list[list[int]], **extra: Any) -> Sample:
+    """A sample with the given looks and attributes, and nothing else."""
+    frame_counts = extra.pop("frame_counts", {})
+    return sample_from_body(
+        {
+            "tier": "x",
+            "design": "declarations",
+            "seed": 1,
+            "graded": [],
+            "supplement": [],
+            "files": [],
+            "strata": {},
+            "modules": {},
+            "looks": looks,
+            "stage_size": 1,
+            "frame": {
+                "size": 0,
+                "sha256": "",
+                "excluded": {},
+                "databases": {},
+                "input_status": frame_counts,
+            },
+            **extra,
+        }
+    )
+
+
+def test_stopping_rule() -> None:
+    """Futility, certification at a look, continuation and failure."""
+    plan = sample_with([[32188, 0], [57737, 1]])
+    assert stopping_status(1, 500, plan, TIERS).startswith("futile")
+    assert stopping_status(1, 600, plan, TIERS) == "continue"
+    assert stopping_status(0, 32188, plan, TIERS) == "certified at 32188"
+    assert stopping_status(1, 57737, plan, TIERS) == "certified at 57737"
+    assert stopping_status(2, 40000, plan, TIERS) == "cannot certify"
+    single = sample_with([])
+    assert stopping_status(0, 2000, single, TIERS) == "not ruled out"
+    assert stopping_status(0, 30000, single, TIERS) == "within target"
+
+
+def test_paired_comparison_counts_discordant_pairs() -> None:
+    """Only declarations both arms graded count; the test is exact."""
+    first = {"a": "wrong", "b": "wrong", "c": "faithful", "d": "wrong"}
+    second = {"a": "faithful", "b": "wrong", "c": "faithful", "d": "incomplete"}
+    first["e"], second["e"] = "no_reference", "wrong"
+    result = paired_comparison(first, second)
+    counts = [result[k] for k in ("pairs", "only_first", "only_second", "both")]
+    assert counts == [4, 2, 0, 1]
+    assert result["p_value"] == pytest.approx(0.5)
+
+
+def summary(route: str, effort: str) -> dict[str, Any]:
+    """A generation summary with the factors that matter here."""
+    return {"input": route, "model_key": "m", "effort": effort, "group_size": 8}
+
+
+def four_arms() -> dict[str, dict[str, Any]]:
+    """Parser and exact routes, reasoning off and high."""
+    return {
+        f"{route}__m__{effort}__g8": summary(route, effort)
+        for route in ("parser", "exact")
+        for effort in ("none", "high")
+    }
+
+
+def test_one_factor_pairs_and_interaction() -> None:
+    """Pairs differ in one factor; the interaction contrasts reasoning across routes."""
+    summaries = four_arms()
+    pairs = one_factor_pairs(summaries)
+    assert len(pairs) == 4
+    assert {factor for _, _, factor in pairs} == {"input", "effort"}
+    names = [f"d{i}" for i in range(10)]
+    table = {arm: dict.fromkeys(names, "faithful") for arm in summaries}
+    for name in names[:6]:
+        table["parser__m__none__g8"][name] = "wrong"
+    (test,) = interaction_tests(table, summaries)
+    wrong = test["wrong"]
+    assert wrong == {"parser_off": 6, "parser_on": 0, "exact_off": 0, "exact_on": 0}
+    assert test["reasoning_helps_more_on_parser"] == 6
+    assert test["p_value"] == pytest.approx(2 / 64)
+    assert "by_file" not in test
+    modules = {name: "A" if name < "d3" else "B" for name in names}
+    (by_file,) = interaction_tests(table, summaries, modules)
+    assert by_file["by_file"]["files_reasoning_helps_more_on_parser"] == 2
+    assert by_file["by_file"]["p_value"] == pytest.approx(0.5)
+
+
+def test_interaction_within_input_labels() -> None:
+    """Restricted to one input label, the test sees only that label's names."""
+    summaries = four_arms()
+    names = [f"d{i}" for i in range(10)]
+    table = {arm: dict.fromkeys(names, "faithful") for arm in summaries}
+    for name in names[:4]:
+        table["parser__m__none__g8"][name] = "wrong"
+    labels = {n: "wrong" if n < "d5" else "exact" for n in names}
+    sample = sample_with([], input_status=labels)
+    result = interactions_by_input(table, summaries, sample)
+    assert result["wrong"][0]["declarations"] == 5
+    assert result["wrong"][0]["reasoning_helps_more_on_parser"] == 4
+    assert result["exact"][0]["reasoning_helps_more_on_parser"] == 0
+
+
+def test_input_breakdown_and_weighted_rate() -> None:
+    """Per-label rates are exact; the overall rate is weighted to the frame."""
+    names = [f"w{i}" for i in range(100)] + [f"e{i}" for i in range(100)]
+    labels = {n: "wrong" if n.startswith("w") else "exact" for n in names}
+    verdicts = dict.fromkeys(names, "faithful")
+    for name in names[:10]:
+        verdicts[name] = "wrong"
+    sample = sample_with(
+        [],
+        input_status=labels,
+        input_allocation={"wrong": 100, "exact": 100},
+        frame_counts={"wrong": 1000, "exact": 9000},
+    )
+    by_label = input_breakdown(verdicts, sample, 0.95)
+    assert (by_label["wrong"]["wrong"], by_label["exact"]["wrong"]) == (10, 0)
+    estimate = weighted_estimate(by_label, sample, 0.95)
+    assert estimate is not None
+    assert estimate["rate"] == pytest.approx(0.1 * 0.1)
+    expected = 0.1 * upper_bound(10, 100, 0.975) + 0.9 * upper_bound(0, 100, 0.975)
+    assert estimate["upper"] == pytest.approx(expected)
+    assert weighted_status(by_label, estimate, TIERS) == "not ruled out"
+    strict = TiersConfig(0.0001, 0.95, 302000, 50, TIERS.tiers)
+    assert weighted_status(by_label, estimate, strict).startswith("futile")
+    assert weighted_estimate(by_label, sample_with([]), 0.95) is None
+
+
+def test_frontier_keeps_non_dominated_arms() -> None:
+    """An arm that is both dearer and less accurate than another is dropped."""
+    points = [
+        {"arm": "cheap", "wrong_rate": 0.01, "cost_per_1000": 0.1},
+        {"arm": "good", "wrong_rate": 0.0, "cost_per_1000": 1.0},
+        {"arm": "bad", "wrong_rate": 0.02, "cost_per_1000": 2.0},
+        {"arm": "unpriced", "wrong_rate": 0.0, "cost_per_1000": None},
+    ]
+    assert frontier(points) == ["cheap", "good"]
