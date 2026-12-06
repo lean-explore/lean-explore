@@ -376,12 +376,16 @@ def ledger_for(setup: Setup, configs: Configs, arm_ids: list[str]) -> Ledger:
 
 
 async def command_generate(setup: Setup) -> list[dict[str, Any]]:
-    """Generate every selected arm; an arm stopped by its cap leaves the rest."""
+    """Generate every selected arm; an arm stopped by its cap leaves the rest.
+
+    The run lock is taken before the ledger sums the journals, so no other
+    process can add a call that the ledger would not see.
+    """
     configs = load_configs(setup)
     sample, counter = load_sample(setup.root), counter_for(setup)
-    ledger = ledger_for(setup, configs, [arm.id for arm in configs.arms])
     summaries = []
     with run_lock(setup.root):
+        ledger = ledger_for(setup, configs, [arm.id for arm in configs.arms])
         for arm in configs.arms:
             build = functools.partial(build_generator, arm.model, counter)
             try:
@@ -441,18 +445,25 @@ def _stage_generator(
 
 
 async def command_grade(setup: Setup, gold: bool = True) -> dict[str, Any]:
-    """Grade every arm's descriptions, with the gold items mixed in."""
+    """Grade every arm's descriptions, with the gold items mixed in.
+
+    Everything that reads or writes the run root happens under the run lock,
+    the ledger's sum of the journals included.
+    """
     configs = load_configs(setup)
     export, counter = reference(setup), counter_for(setup)
-    summaries = load_arm_summaries(setup.root)
-    descriptions = {arm: load_descriptions(setup.root, arm) for arm in summaries}
     records = gold_packets(load_seeds(), export, configs.grading) if gold else []
-    items, assignments = collect_items(descriptions, export, configs.grading, records)
-    ledger = ledger_for(setup, configs, list(summaries))
-    write_json(
-        grading_directory(setup.root) / SETTINGS_FILE, grading_settings(configs.grading)
-    )
     with run_lock(setup.root):
+        summaries = load_arm_summaries(setup.root)
+        descriptions = {arm: load_descriptions(setup.root, arm) for arm in summaries}
+        items, assignments = collect_items(
+            descriptions, export, configs.grading, records
+        )
+        ledger = ledger_for(setup, configs, list(summaries))
+        write_json(
+            grading_directory(setup.root) / SETTINGS_FILE,
+            grading_settings(configs.grading),
+        )
         first = _stage_generator(setup, configs, "first_pass", ledger, counter)
         reviewer = _stage_generator(setup, configs, "reviewer", ledger, counter)
         try:
@@ -460,7 +471,7 @@ async def command_grade(setup: Setup, gold: bool = True) -> dict[str, Any]:
         finally:
             await first.close()
             await reviewer.close()
-    return write_grading(setup.root, items, assignments, outcomes)
+        return write_grading(setup.root, items, assignments, outcomes)
 
 
 def command_analyze(setup: Setup) -> dict[str, Any]:

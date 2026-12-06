@@ -2,9 +2,11 @@
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from benchmarks.informalizer_v4 import runner
 from benchmarks.informalizer_v4.__main__ import main
 from benchmarks.informalizer_v4.plan import (
     CONFIRM_VARIABLE,
@@ -15,6 +17,8 @@ from benchmarks.informalizer_v4.plan import (
 ARM = "exact__deepseek-flash-1017__none__g8"
 FIRST_PAID_ARM = "exact__deepseek-flash-1017__high__g8"
 """The arm the runbook launches first, alone, on the pilot tier."""
+
+LOCK_FILE = ".paid-run.lock"
 
 
 def common(
@@ -132,6 +136,38 @@ def test_paid_run_needs_plan_confirmed_prices_and_confirmation(
         "grading:first_pass",
         "grading:reviewer",
     }
+
+
+@pytest.mark.usefixtures("no_network")
+def test_the_run_lock_is_taken_before_the_ledger_is_loaded(
+    tmp_path: Path,
+    databases: dict[str, Path],
+    export: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No journal is summed, and no run file written, outside the lock."""
+    root = tmp_path / "locked"
+    args = [*common(config_dir, databases, export, root), "--arms", ARM]
+    offline = ["--provider-override", "fake", *args]
+    assert main(["sample", "--tier", "pilot", *args]) == 0
+    (root / LOCK_FILE).write_text("4242")
+    for command in ("generate", "grade"):
+        with pytest.raises(RuntimeError, match="another run"):
+            main([command, *offline])
+    assert not (root / "run_mode.json").exists()
+    (root / LOCK_FILE).unlink()
+    held = []
+    real = runner.ledger_for
+
+    def ledger_for(*arguments: Any) -> Any:
+        held.append((root / LOCK_FILE).exists())
+        return real(*arguments)
+
+    monkeypatch.setattr(runner, "ledger_for", ledger_for)
+    for command in ("generate", "grade"):
+        assert main([command, *offline]) == 0
+    assert held == [True, True] and not (root / LOCK_FILE).exists()
 
 
 @pytest.mark.usefixtures("no_network")
