@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Informalization can send its requests through the OpenRouter API, the Codex
   command-line tool or the Claude Code command-line tool
   (`--informalize-provider`, `--informalize-reasoning-effort`).
+- A `codex-server` provider that sends every request to one long-running
+  `codex app-server` process, which uses far less memory than a process per
+  request when many run at once.
 - Source extraction records each declaration's statement together with the
   section variables and included hypotheses it uses, and informalization shows
   that to the model in place of the declaration's own source.
