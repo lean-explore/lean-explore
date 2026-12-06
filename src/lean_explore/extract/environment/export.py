@@ -100,9 +100,24 @@ class ExportedConstant:
     selection: Range | None = None
     docstring: str | None = None
     signature: str | None = None
-    """``Name binders : type``, as ``#check`` prints the constant."""
+    """``Name binders : type``, as ``#check`` prints the constant, or printed
+    again with more detail when two of its parts would print the same."""
 
     signature_truncated: bool = False
+    signature_plain: str | None = None
+    """The signature as ``#check`` prints it, when ``signature`` is printed
+    again with more detail."""
+
+    ambiguity: tuple[str, ...] = ()
+    """Which parts print the same without the detail: ``sides``,
+    ``hypothesis_conclusion``, ``hypotheses``, ``binder_types`` or
+    ``subterms``."""
+
+    disambiguation: str | None = None
+    """The detail ``signature`` adds, from ``universe_or_binder`` through
+    ``explicit_signature`` in the order the exporter tries them, or
+    ``unresolved`` when none separates the parts."""
+
     extends: str | None = None
     """The parents of a structure, comma-separated."""
 
@@ -154,6 +169,9 @@ def _constant(record: dict[str, Any]) -> ExportedConstant:
         docstring=record.get("doc"),
         signature=record.get("signature"),
         signature_truncated=record.get("signature_truncated", False),
+        signature_plain=record.get("signature_plain"),
+        ambiguity=tuple(record.get("ambiguity", ())),
+        disambiguation=record.get("disambiguation"),
         extends=record.get("extends"),
         value=record.get("value"),
         value_truncated=record.get("value_truncated", False),

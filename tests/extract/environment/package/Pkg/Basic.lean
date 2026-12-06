@@ -36,6 +36,57 @@ section
 local instance : Inhabited Point3 := ⟨{ x := 1, y := 1, z := 1 }⟩
 end
 
+/-- Multiplication of natural numbers given by addition. -/
+@[reducible] def addMul : Mul Nat := ⟨Nat.add⟩
+
+/-- A property of a function that depends on a multiplication. -/
+def Good {β : Type} [inst : Mul β] (f : β → β) : Prop := ∀ x, f (x * x) = f x
+
+theorem mul_eq_add (a b : Nat) :
+    @HMul.hMul Nat Nat Nat (@instHMul Nat addMul) a b = @HMul.hMul Nat Nat Nat ⟨Nat.add⟩ a b :=
+  rfl
+
+theorem good_congr (f : Nat → Nat) (h : Good (inst := addMul) f) : Good (inst := ⟨Nat.add⟩) f :=
+  h
+
+/-- A synonym of `Nat`. -/
+abbrev Wrap := Nat
+
+theorem add_wrap (a b : Nat) : @HAdd.hAdd Wrap Wrap Wrap instHAdd a b = a + b := rfl
+
+theorem ulift_nonempty (_ : Nonempty (ULift.{1} Nat)) : Nonempty (ULift.{2} Nat) := ⟨⟨0⟩⟩
+
+theorem refl_ok (n : Nat) : n = n := rfl
+
+/-- The sum of the coordinates. -/
+def Point.total (p : Point) : Nat := p.x + p.y
+
+/-- The sum of the three coordinates. -/
+def Point3.total (p : Point3) : Nat := p.x + p.y + p.z
+
+theorem total_le (p : Point3) : p.toPoint.total ≤ p.total := Nat.le_add_right _ _
+
+/-- Zero, given that some number has a property. -/
+def zeroOf {p : Nat → Prop} (_ : ∃ n, p n) : Nat := 0
+
+theorem zeroOf_congr (p q : Nat → Prop) (hp : p 0) (hq : q 0) :
+    zeroOf ⟨0, hp⟩ = zeroOf ⟨0, hq⟩ := rfl
+
+/-- A number seen through a function, written `⟪n⟫`. -/
+def seen (f : Nat → Nat) (n : Nat) : Nat := f n
+
+syntax "⟪" term "⟫" : term
+
+macro_rules
+  | `(⟪$n⟫) => `(seen _ $n)
+
+/-- Print `seen f n` as `⟪n⟫`, leaving `f` out. -/
+@[app_unexpander seen] def unexpandSeen : Lean.PrettyPrinter.Unexpander
+  | `($_ $_ $n) => `(⟪$n⟫)
+  | _ => throw ()
+
+theorem seen_id (n : Nat) (h : seen (fun k => k) n = n) : seen id n = n := h
+
 private theorem hidden : True := trivial
 
 end Pkg

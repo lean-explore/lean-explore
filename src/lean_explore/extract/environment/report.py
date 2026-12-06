@@ -38,6 +38,10 @@ class Reconciliation:
     exporter_repeated_names: int = 0
     """Lines the exporter left out for the same reason."""
 
+    disambiguated: Counter[str] = field(default_factory=Counter)
+    """Rows whose signature Lean printed again with more detail, by the
+    detail added."""
+
     def log(self) -> None:
         """Log what was combined."""
         self._log_rows()
@@ -54,6 +58,13 @@ class Reconciliation:
             sum(self.export_only.values()),
             ", ".join(f"{k} {v}" for k, v in self.export_only.most_common()),
         )
+        if self.disambiguated:
+            logger.info(
+                "Signatures printed again to tell apart parts that print the "
+                "same: %d (%s)",
+                sum(self.disambiguated.values()),
+                ", ".join(f"{k} {v}" for k, v in self.disambiguated.most_common()),
+            )
         if self.repeated_names or self.exporter_repeated_names:
             logger.info(
                 "One row per name, from the module Lean assigns it to: %d "

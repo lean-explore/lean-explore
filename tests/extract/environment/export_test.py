@@ -27,6 +27,23 @@ INDEXED = {
     "Pkg.double",
     "Pkg.instNonemptyPoint",
     "Pkg.instInhabitedPoint3",
+    "Pkg.addMul",
+    "Pkg.Good",
+    "Pkg.mul_eq_add",
+    "Pkg.good_congr",
+    "Pkg.Wrap",
+    "Pkg.add_wrap",
+    "Pkg.ulift_nonempty",
+    "Pkg.refl_ok",
+    "Pkg.Point.total",
+    "Pkg.Point3.total",
+    "Pkg.total_le",
+    "Pkg.zeroOf",
+    "Pkg.zeroOf_congr",
+    "Pkg.seen",
+    "Pkg.«term⟪_⟫»",
+    "Pkg.unexpandSeen",
+    "Pkg.seen_id",
 }
 """The constants of the fixture package that are indexed."""
 
@@ -64,6 +81,88 @@ class TestReadStatementExport:
         assert "instance" in scoped.flags
         assert (local.kind, local.range) == ("def", (36, 0, 36, 65))
         assert "instance" not in local.flags
+
+    @pytest.mark.parametrize(
+        ("name", "ambiguity", "disambiguation", "plain", "shown"),
+        [
+            (
+                "Pkg.mul_eq_add",
+                ("sides",),
+                "named_argument",
+                "a * b = a * b",
+                "HMul.hMul (self := @instHMul Nat Pkg.addMul) a b = "
+                "HMul.hMul (self := { hMul := Nat.add }) a b",
+            ),
+            (
+                "Pkg.good_congr",
+                ("hypothesis_conclusion",),
+                "named_argument",
+                "(h : Pkg.Good f) : Pkg.Good f",
+                "(h : Pkg.Good (inst := Pkg.addMul) f) :\n"
+                "  Pkg.Good (inst := { mul := Nat.add }) f",
+            ),
+            (
+                "Pkg.add_wrap",
+                ("sides",),
+                "type_ascription",
+                "a + b = a + b",
+                "(a + b : Pkg.Wrap) = (a + b : Nat)",
+            ),
+            (
+                "Pkg.ulift_nonempty",
+                ("hypothesis_conclusion",),
+                "universe_or_binder",
+                "Nonempty (ULift Nat) → Nonempty (ULift Nat)",
+                "Nonempty (ULift.{1, 0} Nat) → Nonempty (ULift.{2, 0} Nat)",
+            ),
+            (
+                "Pkg.total_le",
+                ("sides",),
+                "function_name",
+                "p.total ≤ p.total",
+                "Pkg.Point.total p.toPoint ≤ Pkg.Point3.total p",
+            ),
+            (
+                "Pkg.zeroOf_congr",
+                ("sides",),
+                "named_argument",
+                "Pkg.zeroOf ⋯ = Pkg.zeroOf ⋯",
+                "Pkg.zeroOf (p := p) ⋯ = Pkg.zeroOf (p := q) ⋯",
+            ),
+            (
+                "Pkg.seen_id",
+                ("hypothesis_conclusion",),
+                "function_name",
+                "(h : ⟪n⟫ = n) : ⟪n⟫ = n",
+                "(h : Pkg.seen (fun k => k) n = n) : Pkg.seen id n = n",
+            ),
+        ],
+    )
+    def test_parts_that_print_the_same(
+        self, name, ambiguity, disambiguation, plain, shown
+    ):
+        """A signature whose parts print alike is printed again to tell them apart."""
+        export = read_statement_export(EXPORT, include_pkg)
+        by_name = {c.name: c for c in export.constants}
+
+        found = by_name[name]
+        assert (found.ambiguity, found.disambiguation) == (ambiguity, disambiguation)
+        assert found.signature_plain is not None
+        assert found.signature_plain.endswith(plain)
+        assert found.signature is not None
+        assert found.signature.endswith(shown)
+
+    def test_reflexivity_is_not_ambiguous(self):
+        """Two sides that are the same term are left as printed."""
+        export = read_statement_export(EXPORT, include_pkg)
+        by_name = {c.name: c for c in export.constants}
+
+        refl = by_name["Pkg.refl_ok"]
+        assert (refl.signature, refl.disambiguation) == (
+            "Pkg.refl_ok (n : Nat) : n = n",
+            None,
+        )
+        assert export.duplicates_dropped == 0
 
     def test_other_packages_are_left_out(self, tmp_path):
         """A module outside the package contributes nothing."""

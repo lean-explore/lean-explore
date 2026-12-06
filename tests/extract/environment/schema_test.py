@@ -57,9 +57,38 @@ OPTIONAL_FIELDS = {
     "value",
     "value_truncated",
     "errors",
+    "signature_plain",
+    "ambiguity",
+    "ambiguity_causes",
+    "disambiguation",
     "also_in",
 }
 BINDER_KINDS = {"default", "implicit", "strict_implicit", "instance"}
+AMBIGUITIES = {
+    "sides",
+    "hypothesis_conclusion",
+    "hypotheses",
+    "binder_types",
+    "subterms",
+}
+CAUSES = {
+    "universe",
+    "binder_type",
+    "instance",
+    "implicit",
+    "notation",
+    "numeral",
+    "coercion",
+}
+DISAMBIGUATIONS = {
+    "universe_or_binder",
+    "type_ascription",
+    "named_argument",
+    "function_name",
+    "explicit_application",
+    "explicit_signature",
+    "unresolved",
+}
 INFOS = {
     "theorem",
     "definition",
@@ -107,6 +136,8 @@ EXPECTED: dict[str, str | None] = {
     "Relation.EqvGen": None,
     "AddCommMagma": None,
     AUX: None,
+    "MonCat.mul_of": None,
+    "Subgroup.fg_iff_submonoid_fg": None,
     "CategoryTheory.Abelian.instIsStableUnderCobaseChangeMonomorphisms": None,
 }
 """Each sampled constant and why it is left out, or None if it is indexed: a
@@ -114,7 +145,8 @@ theorem, structures and classes with parents, a definition and its
 ``to_additive`` twin, a ``simps`` lemma, a ``reassoc`` lemma, a deprecated
 alias, instances, constructors, inductive types, a definition whose value was
 too large to print, one whose value failed to print, one of each kind of
-auxiliary constant, and an instance that two modules declare."""
+auxiliary constant, two theorems whose signatures are printed again, and an
+instance that two modules declare."""
 
 
 def _exporter_block(name: str) -> str:
@@ -185,6 +217,30 @@ def test_sample_line(record):
         assert isinstance(record.get(key, ""), str)
     for error in record.get("errors", ()):
         assert set(error) == {"stage", "message"}
+    disambiguated = {"signature_plain", "ambiguity", "ambiguity_causes"}
+    if "disambiguation" in record:
+        assert record["disambiguation"] in DISAMBIGUATIONS
+        assert disambiguated <= set(record)
+        assert set(record["ambiguity"]) <= AMBIGUITIES
+        assert set(record["ambiguity_causes"]) <= CAUSES
+    else:
+        assert not disambiguated & set(record)
+
+
+def test_exporter_ambiguity_names_are_the_readers():
+    """The kinds, causes and levels the exporter writes are those listed here."""
+    text = EXPORTER.read_text(encoding="utf-8")
+    levels = set(re.findall(r'\| \d+ => "(\w+)"', _exporter_block("levelName")))
+    levels |= set(re.findall(r'\| _ => "(\w+)"', _exporter_block("levelName")))
+
+    assert levels - {"none"} == DISAMBIGUATIONS
+    assert all(f'"{kind}"' in text for kind in AMBIGUITIES)
+    assert all(f'"{cause}"' in text for cause in CAUSES)
+
+
+def test_sample_has_a_disambiguated_line():
+    """The sample pins the fields of a signature printed again."""
+    assert any("disambiguation" in record for record in _lines()[1:])
 
 
 def test_sample_has_a_constant_that_another_module_lists():

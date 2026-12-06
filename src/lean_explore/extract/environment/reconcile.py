@@ -243,6 +243,8 @@ def _covered_rows(
             report.matched_by_range += 1
         else:
             report.export_only[constant.kind] += 1
+        if constant.disambiguation:
+            report.disambiguated[constant.disambiguation] += 1
         rows.append(_row(file, constant, declaration, link_base))
     return rows
 

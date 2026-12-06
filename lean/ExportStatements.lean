@@ -44,6 +44,17 @@ reader that writes mathematics from them:
 - no abbreviation of deep terms (`pp.deepTerms`, `pp.maxSteps`): the text is cut only by the
   length caps below, and a cut is recorded in `signature_truncated` or `value_truncated`.
 
+A signature in which two parts are different terms that print the same, such as the sides of
+`a * b = a * b` when the two products use different structures, is printed again with the least
+detail that tells them apart (see "Statements that print ambiguously" below). Its line then also
+has `signature_plain`, the signature printed as above; `ambiguity`, which parts print the same
+(`sides`, `hypothesis_conclusion`, `hypotheses`, `binder_types` or `subterms`);
+`ambiguity_causes`, what tells them apart (`universe`, `binder_type`, `instance`, `implicit`,
+`notation`, `numeral` or `coercion`); and `disambiguation`, the detail added
+(`universe_or_binder`, `type_ascription`, `named_argument`, `function_name`,
+`explicit_application`, `explicit_signature`, or `unresolved` when even that leaves them alike
+and the plain signature is kept).
+
 A failure on one constant is recorded in its `errors` and does not stop the export. Only the
 core `Lean` API is used, so the script runs in the workspace of any package; it has been run
 with Lean 4.25.0 through 4.37.0-rc1.
@@ -51,6 +62,7 @@ with Lean 4.25.0 through 4.37.0-rc1.
 import Lean
 
 open Lean Meta PrettyPrinter Delaborator
+open Lean.PrettyPrinter.Delaborator.SubExpr (getExpr descend)
 
 namespace ExportStatements
 
@@ -68,6 +80,10 @@ def valueNodes : Nat := 4000
 
 /-- Heartbeats (in thousands, as `maxHeartbeats`) allowed for each printing step. -/
 def stepHeartbeats : Nat := 20000
+
+/-- Heartbeats (in thousands) allowed for looking for terms that print alike and printing the
+signature again, which also prints parts of the signature on their own. -/
+def ambiguityHeartbeats : Nat := 4 * stepHeartbeats
 
 /-- Line width of the printed text. -/
 def width : Nat := 100
@@ -211,6 +227,684 @@ def parents (name : Name) : MetaM Format := do
       PrettyPrinter.ppExpr body)
   return Format.joinSep parts.toList ", "
 
+/-! ### Statements that print ambiguously
+
+Two parts of a statement can be different terms that print the same, when what tells them
+apart is something the printer leaves out: an implicit or instance argument, a universe level,
+the binder type of a `fun`, or which of two functions sharing a notation is meant.
+`MonCat.mul_of` then prints as `a * b = a * b`, and `Measurable.le` with a hypothesis that reads
+like its conclusion. The parts compared are the binder types and the conclusion, each against
+every other, with hypotheses and conclusion compared as printed; the explicit arguments of every
+application in them, such as the two sides of an equation; and any two subterms whose printed
+parts are the same terms, which finds `MeasurableSet s ↔ ∀ i, MeasurableSet s` with a different
+structure on each side. When two parts differ but print the same, the signature is printed again
+with the least detail that separates them, tried in this order, and showing one of several
+differences when that is enough:
+- `universe_or_binder`: only the universe levels or `fun` binder types that differ;
+- `type_ascription`: each part with its type, `(a * b : ↑(MonCat.of A)) = (a * b : A)`, when
+  the types print differently;
+- `named_argument`: the hidden arguments by name, `UniformEquicontinuous (uβ := ⨅ k, u k) F`;
+- `function_name`: two different functions by their names instead of the notation, field
+  notation or coercion arrow they share, `Subgroup.FG P ↔ Submonoid.FG P.toSubmonoid`;
+- `explicit_application`: every argument of the applications that hide the difference, without
+  field notation there;
+- `explicit_signature`: every argument in the whole signature, without field notation.
+A notation can also leave out an explicit argument, as `⟦a⟧` leaves out the setoid of
+`Quotient.mk s a`; `function_name` and `explicit_application` then also apply to the
+application around it.
+-/
+
+/-- A subterm's position, as the child indices `SubExpr.Pos` pushes from the root: function
+and argument of an application, domain and body of a binder, type, value and body of a `let`.
+The type of a printed signature is child 1 of its root. -/
+abbrev Path := Array Nat
+
+/-- The position of argument `i` of an application with `n` arguments at `path`. -/
+def argPath (path : Path) (n i : Nat) : Path := Id.run do
+  let mut p := path
+  for _ in [0:n - i - 1] do
+    p := p.push 0
+  return p.push 1
+
+/-- A printing option set at one position. -/
+structure Annotation where
+  path : Path
+  key : Name
+  value : Bool := true
+
+/-- The annotations at or below `base`, as options per position relative to it. -/
+def optionsBelow (annotations : Array Annotation) (base : Path) : OptionsPerPos :=
+  annotations.foldl (init := {}) fun acc a =>
+    if base.isPrefixOf a.path then
+      acc.insertAt (SubExpr.Pos.ofArray (a.path.extract base.size a.path.size)) a.key
+        (DataValue.ofBool a.value)
+    else acc
+
+/-- Every argument, and no field notation, which can print two functions alike: `x.f`
+for both `A.f x` and `B.f x.toB`. -/
+def withExplicit (o : Options) : Options :=
+  pp.fieldNotation.set (pp.explicit.set o true) false
+
+/-- A step on the way from a compared part to a difference that the printer hides: an
+implicit or instance argument, or the binder type of a `fun`. -/
+structure Hidden where
+  /-- The application or `fun` on each side. -/
+  left : Path
+  right : Path
+  /-- The hidden argument on each side. -/
+  leftArg : Path
+  rightArg : Path
+  /-- The parameter's name, anonymous for the binder type of a `fun`. -/
+  name : Name
+  binder : Bool
+  inst : Bool
+  /-- Whether the types of the two applications print differently. -/
+  typesDiffer : Bool
+
+/-- Two corresponding subterms of the compared parts that are not the same term. -/
+structure Difference where
+  left : Path
+  right : Path
+  hidden : Array Hidden
+  /-- The same constant with other universe levels. -/
+  levels : Bool
+  /-- Whether the types of the two subterms print differently. -/
+  typesDiffer : Bool
+  /-- Whether each subterm is an instance applied to arguments, which a named or explicit
+  argument would show by its name only, so its arguments are shown too. -/
+  leftInstance : Bool := false
+  rightInstance : Bool := false
+  /-- The innermost applications that the subterms are explicit arguments of, whose notation
+  can leave them out, as `⟦a⟧` leaves out the setoid of `Quotient.mk s a`. -/
+  enclosing : Option (Path × Path) := none
+
+/-- Two parts of a signature that print the same, and what tells them apart. -/
+structure Ambiguity where
+  kind : String
+  left : Path
+  right : Path
+  leftTerm : Expr
+  rightTerm : Expr
+  differences : Array Difference
+
+/-- Name and binder kind of each parameter, as far as a function's type shows them. -/
+partial def binderList (type : Expr) (found : Array (Name × BinderInfo)) :
+    Array (Name × BinderInfo) :=
+  match type with
+  | .forallE n _ body info => binderList body (found.push (n, info))
+  | _ => found
+
+/-- The parameters of the head of an application, none when its type cannot be inferred. -/
+def parameters (f : Expr) : MetaM (Array (Name × BinderInfo)) :=
+  try return binderList (← inferType f) #[] catch _ => return #[]
+
+/-- A term printed on its own, with options at some of its positions. -/
+def printTerm (e : Expr) (options : OptionsPerPos) (explicit : Bool := false) : MetaM String := do
+  let print : MetaM String := do
+    let (stx, _) ← delabCore e options
+      (delab := withOptions (pp.piBinderTypes.set · true) Delaborator.delab)
+    return (← ppTerm ⟨stx⟩).pretty 1000000
+  if explicit then withOptions withExplicit print else print
+
+/-- Whether two terms have types that print differently. -/
+def typesDiffer (a b : Expr) : MetaM Bool := do
+  try
+    return (← printTerm (← inferType a) {}) != (← printTerm (← inferType b) {})
+  catch _ => return false
+
+/-- Whether a term is a proof, `false` when that cannot be decided. -/
+def proofTerm (e : Expr) : MetaM Bool := try isProof e catch _ => return false
+
+/-- The position of the head of an application with `n` arguments at `path`. -/
+def headPath (path : Path) (n : Nat) : Path := Id.run do
+  let mut p := path
+  for _ in [0:n] do
+    p := p.push 0
+  return p
+
+/-- The differences between two terms, found by walking both in step. A proof is never a
+difference, since any two proofs of one proposition are equal, and neither are two local
+variables reached without a hidden step, which the signature names apart. -/
+partial def differences (a b : Expr) (pa pb : Path) (hidden : Array Hidden) :
+    MetaM (Array Difference) := do
+  if a == b then return #[]
+  if ← proofTerm a then return #[]
+  let here : MetaM (Array Difference) := do
+    if hidden.isEmpty && a.isFVar && b.isFVar then return #[]
+    let typed ← if hidden.any (!·.binder) then pure false else typesDiffer a b
+    let env ← getEnv
+    let instanceApp (e : Expr) := e.isApp && e.getAppFn.isConst &&
+      isInstanceCore env e.getAppFn.constName!
+    let found : Difference :=
+      { left := pa, right := pb, hidden, levels := false, typesDiffer := typed,
+        leftInstance := instanceApp a, rightInstance := instanceApp b }
+    return #[found]
+  match a, b with
+  | .mdata _ a', _ => differences a' b pa pb hidden
+  | _, .mdata _ b' => differences a b' pa pb hidden
+  | .app .., .app .. =>
+    let fa := a.getAppFn
+    let fb := b.getAppFn
+    let n := a.getAppNumArgs
+    let sameConst := fa.isConst && fb.isConst && fa.constName! == fb.constName!
+    if !(fa == fb || sameConst) || n != b.getAppNumArgs then return ← here
+    let params ← parameters fa
+    let xs := a.getAppArgs
+    let ys := b.getAppArgs
+    let mut found : Array Difference := #[]
+    -- Other universe levels of the head usually follow from other arguments, which then
+    -- tell the terms apart by themselves.
+    if fa != fb && (List.range n).all (fun i => xs[i]! == ys[i]!) then
+      found := found.push
+        { left := headPath pa n, right := headPath pb n, hidden, levels := true,
+          typesDiffer := false }
+    let hiddenArg := (List.range n).any fun i =>
+      !(xs[i]! == ys[i]!) && !((params[i]?.map (·.2.isExplicit)).getD true)
+    let typed ← if hiddenArg && !hidden.any (!·.binder) then typesDiffer a b else pure false
+    for i in [0:n] do
+      if xs[i]! == ys[i]! then continue
+      let (name, info) := params[i]?.getD (.anonymous, .default)
+      let la := argPath pa n i
+      let lb := argPath pb n i
+      let steps := if info.isExplicit then hidden else hidden.push
+        { left := pa, right := pb, leftArg := la, rightArg := lb, name, binder := false,
+          inst := info.isInstImplicit, typesDiffer := typed }
+      let inside ← differences xs[i]! ys[i]! la lb steps
+      found := found ++ inside.map fun d =>
+        if d.enclosing.isNone then { d with enclosing := some (pa, pb) } else d
+    return found
+  | .const n _, .const m _ =>
+    if n == m then
+      return #[{ left := pa, right := pb, hidden, levels := true, typesDiffer := false }]
+    here
+  | .lam n t body info, .lam _ t' body' _ =>
+    let step : Hidden :=
+      { left := pa, right := pb, leftArg := pa.push 0, rightArg := pb.push 0,
+        name := .anonymous, binder := true, inst := false, typesDiffer := false }
+    let inDomain ← differences t t' (pa.push 0) (pb.push 0) (hidden.push step)
+    let inBody ← withLocalDecl n info t fun x =>
+      differences (body.instantiate1 x) (body'.instantiate1 x) (pa.push 1) (pb.push 1) hidden
+    return inDomain ++ inBody
+  | .forallE n t body info, .forallE _ t' body' _ =>
+    let inDomain ← differences t t' (pa.push 0) (pb.push 0) hidden
+    let inBody ← withLocalDecl n info t fun x =>
+      differences (body.instantiate1 x) (body'.instantiate1 x) (pa.push 1) (pb.push 1) hidden
+    return inDomain ++ inBody
+  | .letE n t v body _, .letE _ t' v' body' _ =>
+    let inType ← differences t t' (pa.push 0) (pb.push 0) hidden
+    let inValue ← differences v v' (pa.push 1) (pb.push 1) hidden
+    let inBody ← withLetDecl n t v fun x =>
+      differences (body.instantiate1 x) (body'.instantiate1 x) (pa.push 2) (pb.push 2) hidden
+    return inType ++ inValue ++ inBody
+  | .proj s i x, .proj s' i' y =>
+    if s == s' && i == i' then differences x y (pa.push 0) (pb.push 0) hidden else here
+  | _, _ => here
+
+/-- The differences of two parts that print the same. -/
+def hiddenDifferences (a b : Expr) (pa pb : Path) : MetaM (Array Difference) :=
+  differences a b pa pb #[]
+
+/-- Whether a term is a proposition, `false` when that cannot be decided. -/
+def proposition (e : Expr) : MetaM Bool := try isProp e catch _ => return false
+
+/-- Whether each of `n` arguments of `f` is explicit, so printed, as far as the type of `f` shows;
+an argument beyond its parameters, or of a head whose type is not at hand, counts as explicit. -/
+def shownArgs (f : Expr) (n : Nat) : MetaM (Array Bool) := do
+  let params ← match f with
+    | .const c _ =>
+      pure ((((← getEnv).find? c).map fun info => binderList info.type #[]).getD #[])
+    | .fvar _ => parameters f
+    | _ => pure #[]
+  return (Array.range n).map fun i => (params[i]?.map (·.2.isExplicit)).getD true
+
+/-- Placeholder for what the printer leaves out. -/
+def hole : Expr := .const `_ []
+
+/-- Whether a constant projects a structure onto one of its parents. Field notation leaves such a
+projection out, printing `x.toB.f` as `x.f`. -/
+def parentProjection (env : Environment) (c : Name) : Bool :=
+  match env.getProjectionFnInfo? c with
+  | some info =>
+    match getStructureInfo? env info.ctorName.getPrefix with
+    | some s => s.fieldInfo.any fun field => field.projFn == c && field.subobject?.isSome
+    | none => false
+  | none => false
+
+/-- Whether an argument prints as `⋯`: a proof that is not a variable or a constant. A term with
+loose bound variables has no type to check and counts as no proof. -/
+def omittedProof (e : Expr) : MetaM Bool := do
+  let e := e.consumeMData
+  if e.isFVar || e.isConst || e.hasLooseBVars then return false
+  proofTerm e
+
+/-- What the printer shows of a term, as a term: the heads of applications, which notation can
+hide, become a placeholder, and hidden arguments, proofs, universe levels, the binder types of
+`fun` and projections onto a parent structure are left out. Two terms that print the same have
+the same skeleton, except when a notation hides an explicit argument or stands for applications
+of different shapes. -/
+partial def skeleton (e : Expr) (cache : IO.Ref (Std.HashMap Expr Expr)) : MetaM Expr := do
+  if let some k := (← cache.get)[e]? then return k
+  let k ← match e with
+    | .app .. => do
+      let f := e.getAppFn
+      let args := e.getAppArgs
+      let shown ← shownArgs f args.size
+      let explicit := (List.range args.size).filter (shown[·]!)
+      let collapsed ← if f.isConst && explicit.length == 1 &&
+          parentProjection (← getEnv) f.constName! then
+        -- A projection that is also a coercion prints as `↑x`.
+        pure (← getCoeFnInfo? f.constName!).isNone
+      else pure false
+      if collapsed then
+        skeleton args[explicit[0]!]! cache
+      else
+        let head ← if f.isConst then pure hole else skeleton f cache
+        let mut keys := #[]
+        for i in explicit do
+          let arg := args[i]!
+          keys := keys.push (← if ← omittedProof arg then pure hole else skeleton arg cache)
+        pure (mkAppN head keys)
+    | .const .. => pure hole
+    | .lam n t b bi =>
+      withLocalDecl n bi t fun x => do
+        return .lam n hole ((← skeleton (b.instantiate1 x) cache).abstract #[x]) bi
+    | .forallE n t b bi => do
+      let kt ← skeleton t cache
+      withLocalDecl n bi t fun x => do
+        return .forallE n kt ((← skeleton (b.instantiate1 x) cache).abstract #[x]) bi
+    | .letE n t v b nd => do
+      let kt ← skeleton t cache
+      let kv ← skeleton v cache
+      withLetDecl n t v fun x => do
+        return .letE n kt kv ((← skeleton (b.instantiate1 x) cache).abstract #[x]) nd
+    | .mdata _ b => skeleton b cache
+    | .proj s i b => return .proj s i (← skeleton b cache)
+    | _ => pure e
+  cache.modify (·.insert e k)
+  return k
+
+/-- The last component of the name of a proposition's head, which is what field notation prints
+of it: `FG` for both `Subgroup.FG P` and `Submonoid.FG P.toSubmonoid`. Two propositions with
+different words at the head are taken to print differently. -/
+def headWord (e : Expr) : String :=
+  match e.consumeMData.getAppFn with
+  | .const (.str _ word) _ => word
+  | .const c _ => c.toString
+  | .fvar _ => "variable"
+  | _ => ""
+
+/-- Compare two corresponding parts, and visit them as an ambiguity of `kind` when they differ
+but print the same. They are printed only when their skeletons agree. -/
+def comparePair (kind : String) (a b : Expr) (pa pb : Path)
+    (cache : IO.Ref (Std.HashMap Expr Expr)) (visit : Ambiguity → MetaM Unit) : MetaM Unit := do
+  if a == b then return
+  if (← skeleton a cache) != (← skeleton b cache) then return
+  if (← printTerm a {}) != (← printTerm b {}) then return
+  let diffs ← hiddenDifferences a b pa pb
+  unless diffs.isEmpty do
+    visit { kind, left := pa, right := pb, leftTerm := a, rightTerm := b, differences := diffs }
+
+/-- Visit the pairs of explicit arguments of one application inside `e` that differ but print the
+same, such as the two sides of an equation, each in its local context. Hidden arguments are not
+searched, since they are not printed; `budget` bounds the number of terms visited. -/
+partial def sides (e : Expr) (path : Path) (cache : IO.Ref (Std.HashMap Expr Expr))
+    (visit : Ambiguity → MetaM Unit) (budget : IO.Ref Nat) : MetaM Unit := do
+  if (← budget.get) == 0 then return
+  budget.modify (· - 1)
+  match e with
+  | .app .. =>
+    let f := e.getAppFn
+    let args := e.getAppArgs
+    let shown ← shownArgs f args.size
+    let explicit := (List.range args.size).filter (shown[·]!)
+    if f.isConst then
+      for i in explicit do
+        for j in explicit do
+          if i < j then
+            comparePair "sides" args[i]! args[j]! (argPath path args.size i)
+              (argPath path args.size j) cache visit
+    for i in explicit do
+      sides args[i]! (argPath path args.size i) cache visit budget
+  | .lam n t body info | .forallE n t body info =>
+    sides t (path.push 0) cache visit budget
+    withLocalDecl n info t fun x =>
+      sides (body.instantiate1 x) (path.push 1) cache visit budget
+  | .letE n t v body _ =>
+    sides v (path.push 1) cache visit budget
+    withLetDecl n t v fun x => sides (body.instantiate1 x) (path.push 2) cache visit budget
+  | .mdata _ body => sides body path cache visit budget
+  | .proj _ _ body => sides body (path.push 0) cache visit budget
+  | _ => return
+
+/-- A subterm seen while looking for others that print the same. -/
+structure Seen where
+  term : Expr
+  path : Path
+  deriving Inhabited
+
+/-- The key of what the printer shows of `e`: the heads of applications and their printed
+arguments, with a placeholder for each hidden argument and proof, computed for every subterm below
+`e`. Each subterm whose key is that of an earlier, different
+subterm is visited with it as an ambiguity of kind `subterms`, once it is confirmed that the two
+print the same. Pairs whose paths are in `reported` were visited already. -/
+partial def subterms (e : Expr) (path : Path) (seen : IO.Ref (Std.HashMap Expr (Array Seen)))
+    (reported : Std.HashSet (Path × Path)) (visit : Ambiguity → MetaM Unit)
+    (budget : IO.Ref Nat) : MetaM Expr := do
+  if (← budget.get) == 0 then return e
+  budget.modify (· - 1)
+  let recur (e : Expr) (path : Path) := subterms e path seen reported visit budget
+  let key ← match e with
+    | .app .. => do
+      let f := e.getAppFn
+      let args := e.getAppArgs
+      let n := args.size
+      let shown ← shownArgs f n
+      let head ← if f.isConst then pure (Expr.const f.constName! [])
+        else recur f (headPath path n)
+      let mut keys := #[]
+      for i in [0:n] do
+        let printed := shown[i]! && !(← omittedProof args[i]!)
+        keys := keys.push (← if printed then recur args[i]! (argPath path n i) else pure hole)
+      pure (mkAppN head keys)
+    | .const c _ => pure (.const c [])
+    | .lam n t b bi =>
+      withLocalDecl n bi t fun x => do
+        let kb ← recur (b.instantiate1 x) (path.push 1)
+        return .lam n hole (kb.abstract #[x]) bi
+    | .forallE n t b bi => do
+      let kt ← recur t (path.push 0)
+      withLocalDecl n bi t fun x => do
+        let kb ← recur (b.instantiate1 x) (path.push 1)
+        return .forallE n kt (kb.abstract #[x]) bi
+    | .letE n t v b nd => do
+      let kt ← recur t (path.push 0)
+      let kv ← recur v (path.push 1)
+      withLetDecl n t v fun x => do
+        let kb ← recur (b.instantiate1 x) (path.push 2)
+        return .letE n kt kv (kb.abstract #[x]) nd
+    | .mdata _ b => recur b path
+    | .proj s i b => return .proj s i (← recur b (path.push 0))
+    | _ => pure e
+  if e.isApp || e.isLambda || e.isProj || (e.isConst && !e.constLevels!.isEmpty) then
+    match (← seen.get)[key]? with
+    | none => seen.modify (·.insert key #[⟨e, path⟩])
+    | some earlier =>
+      unless earlier.any (·.term == e) do
+        let first := earlier[0]!
+        let lctx ← getLCtx
+        let inScope := !first.term.hasAnyFVar (!lctx.contains ·)
+        if inScope && !reported.contains (first.path, path) then
+          try
+            if (← printTerm first.term {}) == (← printTerm e {}) then
+              let diffs ← hiddenDifferences first.term e first.path path
+              unless diffs.isEmpty do
+                visit
+                  { kind := "subterms", left := first.path, right := path,
+                    leftTerm := first.term, rightTerm := e, differences := diffs }
+          catch _ => pure ()
+        if earlier.size < 4 then seen.modify (·.insert key (earlier.push ⟨e, path⟩))
+  return key
+
+/-- Visit every pair of parts of a signature that differ but print the same, each in its local
+context: binder types and the conclusion against each other, the explicit arguments of each
+application in them, and any two subterms that the printer shows alike. -/
+def forAmbiguities (type : Expr) (visit : Ambiguity → MetaM Unit) : MetaM Unit :=
+  forallTelescope type fun xs body => do
+    -- The signature names binders apart, as `x✝` and `x✝¹`, but parts printed on their own
+    -- would show both as `x✝`; such binders get names that stay apart.
+    let mut lctx ← getLCtx
+    let mut names : Std.HashSet Name := {}
+    for i in [0:xs.size] do
+      let id := xs[i]!.fvarId!
+      let n := (← id.getDecl).userName
+      if n.hasMacroScopes || names.contains n then
+        lctx := lctx.setUserName id (Name.mkSimple s!"{n.eraseMacroScopes}✝{i}")
+      names := names.insert n
+    withLCtx lctx (← getLocalInstances) do
+      let mut parts : Array (Path × Expr × Bool) := #[]
+      let mut spine : Path := #[1]
+      for x in xs do
+        let domain ← inferType x
+        parts := parts.push (spine.push 0, domain, ← proposition domain)
+        spine := spine.push 1
+      parts := parts.push (spine, body, ← proposition body)
+      let reported ← IO.mkRef ({} : Std.HashSet (Path × Path))
+      let record (a : Ambiguity) : MetaM Unit := do
+        reported.modify (·.insert (a.left, a.right))
+        visit a
+      let cache ← IO.mkRef ({} : Std.HashMap Expr Expr)
+      -- Hypotheses and the conclusion are compared as printed, since a notation such as `⟦a⟧`
+      -- can hide an explicit argument, which the skeleton keeps. Each is printed once.
+      let printed ← IO.mkRef ({} : Std.HashMap Nat String)
+      let text (i : Nat) : MetaM String := do
+        if let some t := (← printed.get)[i]? then return t
+        let t ← printTerm parts[i]!.2.1 {}
+        printed.modify (·.insert i t)
+        return t
+      let last := parts.size - 1
+      for i in [0:parts.size] do
+        for j in [i + 1:parts.size] do
+          let (pi, ei, propI) := parts[i]!
+          let (pj, ej, propJ) := parts[j]!
+          if !(propI && propJ) then
+            comparePair "binder_types" ei ej pi pj cache record
+            continue
+          let kind := if j == last then "hypothesis_conclusion" else "hypotheses"
+          if ei == ej || headWord ei != headWord ej then continue
+          if (← text i) != (← text j) then continue
+          let diffs ← hiddenDifferences ei ej pi pj
+          unless diffs.isEmpty do
+            record { kind, left := pi, right := pj, leftTerm := ei, rightTerm := ej,
+                     differences := diffs }
+      let budget ← IO.mkRef 4000
+      for (path, e, _) in parts do
+        sides e path cache record budget
+      let seen ← IO.mkRef ({} : Std.HashMap Expr (Array Seen))
+      let budget ← IO.mkRef 4000
+      let reported ← reported.get
+      for (path, e, _) in parts do
+        discard <| subterms e path seen reported visit budget
+
+/-- What tells two parts apart, for counting: `universe`, `binder_type`, `instance`,
+`implicit`, or `notation` when they are different functions printed with one notation. -/
+def causesOf (d : Difference) : Array String :=
+  let steps := d.hidden.filter (!·.binder)
+  let base := if d.levels then #["universe"] else #[]
+  let base := if d.hidden.any (·.binder) then base.push "binder_type" else base
+  if steps.any (·.inst) then base.push "instance"
+  else if !steps.isEmpty then base.push "implicit"
+  else if base.isEmpty then #["notation"] else base
+
+/-- One option at the positions of two corresponding subterms. -/
+def onBoth (left right : Path) (key : Name) (value : Bool := true) : Array Annotation :=
+  #[⟨left, key, value⟩, ⟨right, key, value⟩]
+
+/-- The functions of two applications by name, without the notation, field notation or coercion
+arrow that can print two functions alike. -/
+def namedFunctions (left right : Path) : Array Annotation :=
+  onBoth left right `pp.notation false ++ onBoth left right `pp.fieldNotation false ++
+    onBoth left right `pp.coercions false
+
+/-- Every argument of two applications, without field notation. -/
+def explicitApplications (left right : Path) : Array Annotation :=
+  onBoth left right `pp.explicit ++ onBoth left right `pp.fieldNotation false
+
+/-- The annotations for one difference at a level, or `none` when the level cannot show it:
+`1` universe levels and `fun` binder types only, `2` type ascriptions, `3` named arguments, `4`
+functions by name, `5` explicit applications. Universe levels and binder types are shown at
+every level. -/
+def annotate (level : Nat) (d : Difference) : Option (Array Annotation) := Id.run do
+  let mut notes : Array Annotation := #[]
+  for h in d.hidden do
+    if h.binder then notes := notes ++ onBoth h.left h.right `pp.funBinderTypes
+  if d.levels then notes := notes ++ onBoth d.left d.right `pp.universes
+  let steps := d.hidden.filter (!·.binder)
+  let shownAlready := steps.isEmpty && (d.levels || !d.hidden.isEmpty)
+  if shownAlready then return some notes
+  match level with
+  | 2 =>
+    match steps[0]? with
+    | some s =>
+      if !s.typesDiffer then return none
+      return some (notes ++ onBoth s.left s.right `pp.analysis.needsType)
+    | none =>
+      if !d.typesDiffer then return none
+      return some (notes ++ onBoth d.left d.right `pp.analysis.needsType)
+  | 3 =>
+    if steps.isEmpty then return none
+    if d.leftInstance then notes := notes.push ⟨d.left, `pp.explicit, true⟩
+    if d.rightInstance then notes := notes.push ⟨d.right, `pp.explicit, true⟩
+    for s in steps do
+      if s.name.isAnonymous || s.name.hasMacroScopes then return none
+      notes := notes ++ onBoth s.leftArg s.rightArg `pp.analysis.namedArg
+    return some notes
+  | 4 =>
+    if !steps.isEmpty then return none
+    return some (notes ++ namedFunctions d.left d.right)
+  | 5 =>
+    if steps.isEmpty then return some (notes ++ explicitApplications d.left d.right)
+    if d.leftInstance then notes := notes.push ⟨d.left, `pp.explicit, true⟩
+    if d.rightInstance then notes := notes.push ⟨d.right, `pp.explicit, true⟩
+    for s in steps do
+      notes := notes ++ onBoth s.left s.right `pp.explicit
+    return some notes
+  | _ => return none
+
+/-- Whether two parts print differently under some annotations. -/
+def separated (a : Ambiguity) (notes : Array Annotation) (explicit : Bool) : MetaM Bool := do
+  let l ← printTerm a.leftTerm (optionsBelow notes a.left) explicit
+  let r ← printTerm a.rightTerm (optionsBelow notes a.right) explicit
+  return l != r
+
+/-- The lowest level that separates two parts, with its annotations: `6` is the whole
+signature with every argument, `7` none of them. -/
+def chooseLevel (a : Ambiguity) : MetaM (Nat × Array Annotation) := do
+  for level in [1, 2, 3, 4, 5] do
+    -- One difference is often enough, as when a hidden argument differs and so do terms
+    -- inside the explicit arguments that depend on it.
+    for d in a.differences do
+      if let some notes := annotate level d then
+        if ← separated a notes false then return (level, notes)
+    let notes := a.differences.filterMap (annotate level)
+    if notes.size == a.differences.size then
+      let notes := notes.foldl (· ++ ·) #[]
+      if ← separated a notes false then return (level, notes)
+    -- A notation can leave out the argument that differs, as `⟦a⟧` leaves out the setoid, so
+    -- the application around it is printed the same way.
+    if level ≥ 4 then
+      for d in a.differences do
+        if let (some notes, some (l, r)) := (annotate level d, d.enclosing) then
+          let around := if level == 4 then namedFunctions l r else explicitApplications l r
+          if ← separated a (notes ++ around) false then return (level, notes ++ around)
+  if ← separated a #[] true then return (6, #[]) else return (7, #[])
+
+/-- The names of the levels, by number. -/
+def levelName : Nat → String
+  | 0 => "none"
+  | 1 => "universe_or_binder"
+  | 2 => "type_ascription"
+  | 3 => "named_argument"
+  | 4 => "function_name"
+  | 5 => "explicit_application"
+  | 6 => "explicit_signature"
+  | _ => "unresolved"
+
+/-- The signature printed with options at chosen positions. `delabForallParamsWithSignature`
+drops options below the colon, so the type after it is printed again with them. -/
+def signatureWith (name : Name) (notes : Array Annotation) (explicit : Bool) : MetaM Format := do
+  let info ← getConstInfo name
+  let e := Expr.const name (info.levelParams.map mkLevelParam)
+  let options := optionsBelow notes #[]
+  let withNotes : Delab := do
+    let c ← getExpr
+    let idStx ← descend c 0 <|
+      withOptions (fun o => pp.explicit.set (pp.fullNames.set (pp.universes.set o false) true)
+        false) delabConst
+    descend (← inferType c) 1 <|
+      delabForallParamsWithSignature fun groups _ => do
+        let merged (ctx : Delaborator.Context) :=
+          { ctx with optionsPerPos := ctx.optionsPerPos.merge options }
+        let type ← withReader merged
+          (withOptions (pp.piBinderTypes.set · true) Delaborator.delab)
+        let sig ← `(declSigWithId| $idStx:term $groups* : $type)
+        return ⟨sig.raw⟩
+  let print : MetaM Format := do
+    let (stx, _) ← delabCore e options (delab := withNotes)
+    ppTerm ⟨stx⟩
+  if explicit then withOptions withExplicit print else print
+
+/-- A signature printed again so that parts that printed the same tell apart. -/
+structure Disambiguated where
+  text : Format
+  kinds : Array String
+  causes : Array String
+  level : Nat
+
+/-- What kind of term both parts are, for counting: `numeral` or `coercion`, if either. -/
+def termCauses (a : Ambiguity) : MetaM (Array String) := do
+  let head (e : Expr) := e.consumeMData.getAppFn.constName?
+  let numeral (e : Expr) :=
+    [``OfNat.ofNat, ``One.one, ``Zero.zero].contains ((head e).getD .anonymous)
+  let coercion (e : Expr) : MetaM Bool := do
+    let some c := head e | return false
+    return (← getCoeFnInfo? c).isSome
+  if numeral a.leftTerm && numeral a.rightTerm then return #["numeral"]
+  if (← coercion a.leftTerm) && (← coercion a.rightTerm) then return #["coercion"]
+  return #[]
+
+/-- A pair of parts that print the same, with the level and annotations that separate it. -/
+structure Found where
+  kind : String
+  left : Path
+  right : Path
+  causes : Array String
+  level : Nat
+  notes : Array Annotation
+
+/-- Find the parts of a constant's signature that print the same, and print it again with the
+least detail that separates them, or `none` when no parts print the same. -/
+def disambiguate (name : Name) : MetaM (Option Disambiguated) := do
+  let info ← getConstInfo name
+  let found ← IO.mkRef (#[] : Array Found)
+  forAmbiguities info.type fun a => do
+    let (level, notes) ← chooseLevel a
+    let causes := a.differences.foldl (fun acc d => acc ++ causesOf d) (← termCauses a)
+    found.modify (·.push
+      { kind := a.kind, left := a.left, right := a.right, causes, level, notes })
+  let found ← found.get
+  if found.isEmpty then return none
+  -- A pair inside another pair, such as two arguments of the two sides of an equation, is
+  -- usually told apart by the annotations of the outer pair.
+  let inside (f g : Found) :=
+    (f.left != g.left || f.right != g.right) && g.left.isPrefixOf f.left &&
+      g.right.isPrefixOf f.right
+  let outer := found.filter fun f => !found.any (inside f)
+  let combine (fs : Array Found) : Array Annotation × Nat :=
+    (fs.foldl (fun acc f => acc ++ f.notes) #[], fs.foldl (fun acc f => max acc f.level) 0)
+  -- The annotations of all pairs together must still separate each pair.
+  let allApart (notes : Array Annotation) (explicit : Bool) : MetaM Bool := do
+    let apart ← IO.mkRef true
+    forAmbiguities info.type fun a => do
+      unless ← separated a notes explicit do apart.set false
+    apart.get
+  let (outerNotes, outerLevel) := combine outer
+  let mut notes := outerNotes
+  let mut level := outerLevel
+  if level ≤ 5 && !(← allApart notes false) then
+    let (allNotes, allLevel) := combine found
+    if allLevel ≤ 5 && (← allApart allNotes false) then
+      notes := allNotes
+      level := allLevel
+    else level := 6
+  if level == 6 && !(← allApart #[] true) then level := 7
+  -- Printing every argument does not help when it leaves the parts alike.
+  let text ← if level == 7 then signatureWith name #[] false
+    else signatureWith name notes (level == 6)
+  let kinds := outer.map (·.kind)
+  let causes := outer.foldl (fun acc f => acc ++ f.causes) #[]
+  let sorted (xs : Array String) := xs.toList.eraseDups.toArray.qsort fun x y => decide (x < y)
+  return some { text, kinds := sorted kinds, causes := sorted causes, level }
+
 /-- The scope a declaration is written in, as the source writes it: its namespace and the
 `open` commands in effect. -/
 structure Scope where
@@ -299,6 +993,14 @@ def runMeta (env : Environment) (x : MetaM Format) : IO String := do
   let (text, _) ← (x.run' {} {}).toIO context { env }
   return text.pretty width
 
+/-- Run a step under the export's options and a heartbeat limit, keeping its result. -/
+def runMetaValue (env : Environment) (x : MetaM α) (heartbeats := stepHeartbeats) : IO α := do
+  let context : Core.Context := {
+    fileName := "<export>", fileMap := default, options := ppOptions,
+    maxHeartbeats := heartbeats * 1000 }
+  let (value, _) ← (x.run' {} {}).toIO context { env }
+  return value
+
 /-- Cut a text to a length, recording whether it was cut. -/
 def capped (text : String) (limit : Nat) : String × Bool :=
   if text.length ≤ limit then (text, false)
@@ -349,9 +1051,18 @@ def exportConstant (env printEnv : Environment) (scopedNames : NameSet) (module 
       fields := fields ++ [("doc", toJson doc)]
   catch e => errors := errors.push { stage := "doc", message := toString e }
   match ← attempt printEnv "signature" (signature name) with
-  | .ok text =>
-    let (text, cut) := capped text signatureCharacters
-    fields := fields ++ [("signature", toJson text)]
+  | .ok plain =>
+    let mut text := plain
+    if ranges.isSome && !isPrivateName name && !name.isInternal then
+      try
+        if let some found ← runMetaValue printEnv (disambiguate name) ambiguityHeartbeats then
+          text := found.text.pretty width
+          fields := fields ++ [("signature_plain", toJson (capped plain signatureCharacters).1),
+            ("ambiguity", toJson found.kinds), ("ambiguity_causes", toJson found.causes),
+            ("disambiguation", toJson (levelName found.level))]
+      catch e => errors := errors.push { stage := "ambiguity", message := toString e }
+    let (shown, cut) := capped text signatureCharacters
+    fields := fields ++ [("signature", toJson shown)]
     if cut then fields := fields ++ [("signature_truncated", toJson true)]
   | .error step => errors := errors.push step
   if isStructure env name && !(getStructureParentInfo env name).isEmpty then
@@ -469,8 +1180,9 @@ unsafe def main (argv : List String) : IO UInt32 := do
   let (repeated, duplicates) := repeatedNames env args.prefixes
   let handle ← IO.FS.Handle.mk args.output IO.FS.Mode.write
   handle.putStrLn (headerJson args modules duplicates).compress
-  let mut constants := 0
-  let mut failed := 0
+  let constants ← IO.mkRef 0
+  let failed ← IO.mkRef 0
+  let levels ← IO.mkRef ({} : Std.HashMap String Nat)
   let active ← IO.mkRef ((default : Scope), env)
   let nearby ← IO.mkRef (none : Option Scope)
   for index in [0:names.size] do
@@ -487,9 +1199,13 @@ unsafe def main (argv : List String) : IO UInt32 := do
           line.setObjVal! "also_in" (toJson (others.map fun (m : Name) => m.toString))
         | none => line
       handle.putStrLn line.compress
-      constants := constants + 1
-      if hasErrors then failed := failed + 1
+      constants.modify (· + 1)
+      if hasErrors then failed.modify (· + 1)
+      if let .ok level := line.getObjValAs? String "disambiguation" then
+        levels.modify fun m => m.insert level (m.getD level 0 + 1)
   handle.flush
-  IO.eprintln (s!"ExportStatements: {constants} constants from {modules.size} modules, " ++
-    s!"{failed} with errors, {duplicates} repeated names left out")
+  let shown := (← levels.get).toList.map fun (level, count) => s!"{level} {count}"
+  IO.eprintln (s!"ExportStatements: {← constants.get} constants from {modules.size} modules, " ++
+    s!"{← failed.get} with errors, {duplicates} repeated names left out; " ++
+    s!"printed again to tell apart parts that print the same: {", ".intercalate shown}")
   return 0

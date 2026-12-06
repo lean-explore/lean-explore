@@ -63,6 +63,13 @@ def test_constants_the_parser_cannot_name(rows):
     assert rows["Pkg.Point.ext_iff"].source_link == f"{LINK_BASE}Pkg/Basic.lean#L11-L11"
 
 
+def test_ambiguous_statement_is_shown_disambiguated(rows):
+    """The row shows the signature printed again, not the ambiguous one."""
+    assert rows["Pkg.add_wrap"].statement_context == (
+        "theorem Pkg.add_wrap (a b : Nat) : (a + b : Pkg.Wrap) = (a + b : Nat)"
+    )
+
+
 def test_scoped_and_local_instances_are_instances(rows):
     """Scoped and local instances are rows under Lean's names, as instances."""
     assert rows["Pkg.instNonemptyPoint"].statement_context == (
