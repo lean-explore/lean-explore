@@ -3,8 +3,10 @@
 ``JournaledGenerator`` is a production ``TextGenerator``: the informalization
 step calls it exactly as it calls a provider. A prompt answered in an earlier
 run is answered from the journal at no cost, so a resumed run sends only what
-is missing and rebuilds identical requests. Every attempt reserves its
-worst-case cost first, and the ledger stops the run before a cap is passed.
+is missing and rebuilds identical requests. Every attempt reserves an
+estimate of its cost first, and the ledger refuses an attempt whose
+reservation would pass a cap. The estimate is not a limit, so calls already in
+flight can pass a cap by what they cost beyond their reservations.
 """
 
 import time
@@ -28,7 +30,7 @@ class ReplayMissing(ProviderConfigurationError):
 
 
 def reservation_for(prompt_tokens: int, settings: ModelSettings, price: Price) -> float:
-    """Worst-case dollars of one attempt whose prompt has ``prompt_tokens``.
+    """Dollars reserved for one attempt whose prompt has ``prompt_tokens``.
 
     The prompt count gets headroom for tokenizer error, and the output is
     the cap sent with the request or, without one, the configured reserve.
@@ -51,36 +53,28 @@ class Pricing:
     counter: Callable[[str], int]
 
     def reservation(self, prompt: str) -> float:
-        """Worst-case dollars of one attempt, held before it is sent."""
+        """Dollars reserved for one attempt, held before it is sent."""
         return reservation_for(self.counter(prompt), self.settings, self.price)
 
     def from_usage(self, usage: dict[str, Any]) -> float:
         """Dollars of recorded token usage at this role's list prices."""
         return list_cost(usage, self.price)
 
-    def cost(
-        self, call: dict[str, Any], reserved: float, prompt: str, text: str | None
-    ) -> tuple[float, str]:
+    def cost(self, call: dict[str, Any], reserved: float) -> tuple[float, str]:
         """Return a finished call's cost and where the figure comes from.
 
         A cost the provider reports is used as is. Recorded token usage is
         priced at list prices, which is how plan-based usage is converted.
-        An answer without usage is priced from proxy token counts. A failed
-        call without usage keeps its reservation, since it may have been
-        billed.
+        A call whose usage lacks the prompt or the completion count keeps its
+        reservation: the visible text says nothing of the reasoning tokens
+        billed, and a failed call may have been billed too.
         """
-        usage = call.get("usage")
-        if usage and usage.get("reported_cost") is not None:
+        usage = call.get("usage") or {}
+        if usage.get("reported_cost") is not None:
             return float(usage["reported_cost"]), "reported"
-        if usage and usage.get("prompt_tokens") is not None:
+        counted = ("prompt_tokens", "completion_tokens")
+        if all(usage.get(name) is not None for name in counted):
             return self.from_usage(usage), "list_prices"
-        if text is not None:
-            estimate = {
-                "prompt_tokens": self.counter(prompt)
-                + self.settings.estimate.request_overhead_tokens,
-                "completion_tokens": self.counter(text),
-            }
-            return self.from_usage(estimate), "estimated"
         return reserved, "reservation"
 
 
@@ -173,21 +167,20 @@ class JournaledGenerator:
             raise
         finally:
             CURRENT_CALL.reset(token)
-            self._finish(call, details, (prompt, text), error, reserved, started)
+            self._finish(call, details, text, error, reserved, started)
         return text
 
     def _finish(
         self,
         call: str,
         details: dict[str, Any],
-        exchange: tuple[str, str | None],
+        text: str | None,
         error: str | None,
         reserved: float,
         started: float,
     ) -> None:
         """Journal an attempt's outcome and settle its reservation."""
-        prompt, text = exchange
-        cost, source = self.pricing.cost(details, reserved, prompt, text)
+        cost, source = self.pricing.cost(details, reserved)
         self.journal.finish(
             call,
             {

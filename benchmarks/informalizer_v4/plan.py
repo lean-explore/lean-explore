@@ -11,8 +11,8 @@ A paid command runs only when all of these hold:
 
 The plan also fixes the spending caps: each arm and grading stage may spend
 its estimate times a headroom factor (``CAP_HEADROOM`` unless the dry run is
-given another), plus room for the worst-case reservations of its concurrent
-calls. The caps are part of the plan id, so raising one needs a new dry run
+given another), plus room for the reservations of its concurrent calls. The
+caps are part of the plan id, so raising one needs a new dry run
 and a new confirmation. Offline runs (the ``fake`` provider) need none of
 this and never share a run root with a paid run.
 """

@@ -29,7 +29,7 @@ $B sample --tier pilot $IN $RUN
 $B dry-run $IN $RUN
 ```
 
-With `--arms`, the plan, its caps and its confirmation cover this arm and the two grading stages only. The dry run prints the arm's generation line, with input, visible output and reasoning in separate token and dollar columns; the grading stages; the price entry charged to each account; and a cap table with a cap for the arm, one per grading stage, and the run total. A call that could pass its account's cap is not sent.
+With `--arms`, the plan, its caps and its confirmation cover this arm and the two grading stages only. The dry run prints the arm's generation line, with input, visible output and reasoning in separate token and dollar columns; the grading stages; the price entry charged to each account; and a cap table with a cap for the arm, one per grading stage, and the run total. A call whose reservation would pass its account's cap is not sent; calls already in flight can pass the cap by what they cost beyond their reservations.
 
 Production sends effort high to OpenRouter as `"reasoning": {"effort": "high"}` in the body of a synchronous chat completion. The pipeline has no batch route, so the dry run charges the synchronous list price in `config/prices.json`: $0.14 input and $0.42 output per million tokens for this model, recorded on 2026-11-27 and not yet confirmed. Reasoning tokens are charged at the output price. A price of $0.27 per 1,000 declarations with reasoning, as quoted for a batch route, is not what the dry run uses; DESIGN.md shows what it would imply.
 

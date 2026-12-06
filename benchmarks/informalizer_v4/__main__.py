@@ -254,7 +254,7 @@ def _other_arguments(main: argparse.ArgumentParser) -> None:
         type=float,
         default=CAP_HEADROOM,
         help="dry run: each cap is this factor times its estimate, plus "
-        "room for the concurrent calls' worst cases",
+        "room for the concurrent calls' reservations",
     )
     main.add_argument("--out", type=Path, default=Path("informalizer-estimate"))
     main.add_argument("--mathlib", type=Path, help="Mathlib checkout for the fixture")

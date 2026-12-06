@@ -79,6 +79,25 @@ def test_a_call_that_would_pass_the_cap_is_never_sent(
     assert fake.calls == 0
 
 
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        ({"reported_cost": 0.5}, (0.5, "reported")),
+        ({"prompt_tokens": 1000, "completion_tokens": 2000}, (0.003, "list_prices")),
+        ({"prompt_tokens": 1000}, (0.25, "reservation")),
+        (None, (0.25, "reservation")),
+    ],
+)
+def test_a_call_without_full_usage_keeps_its_reservation(
+    config_dir: Path, usage: dict[str, Any] | None, expected: tuple[float, str]
+) -> None:
+    """Visible text says nothing of reasoning tokens, so it is not priced."""
+    arm = offline_arm(config_dir)
+    pricing = Pricing(Price(input=1.0, output=1.0), arm.model, character_counter())
+    cost, source = pricing.cost({"usage": usage}, 0.25)
+    assert (cost, source) == (pytest.approx(expected[0]), expected[1])
+
+
 def test_cap_stops_production_and_resume_pays_once(
     tmp_path: Path, databases: dict[str, Path], export: Path, config_dir: Path
 ) -> None:

@@ -39,7 +39,7 @@ The group size is the number of declarations production describes in one request
 
 For each arm the input database is copied, every declaration outside the arm's targets is marked as already described, and production's `informalize_declarations` describes the rest with its own prompts, groups and answer handling. The cache lookup points at an empty directory, so no earlier description is reused. Targets are whole files for the files design, and the request groups that hold a sampled declaration for the declarations design.
 
-A wrapper around the production provider journals every call (prompt digest, raw response, token usage, cost) and reserves the call's worst-case cost before it is sent. A resumed run starts from a fresh copy and answers journaled prompts from the journal, so it rebuilds the same requests and pays only for the missing ones.
+A wrapper around the production provider journals every call (prompt digest, raw response, token usage, cost) and reserves an estimate of the call's cost before it is sent. A resumed run starts from a fresh copy and answers journaled prompts from the journal, so it rebuilds the same requests and pays only for the missing ones.
 
 ## Grading reference
 
@@ -144,9 +144,9 @@ The gold set has 40 seeds on real Mathlib declarations, 10 each of dropped hypot
 
 `dry-run` runs production offline with a counting provider, so it counts the exact prompts a paid run would send. It prices them with `config/prices.json` and the output-token assumptions in `config/assumptions.json`, then prints generation per arm (input, visible output and reasoning, each in tokens and dollars), grading per stage, the price entry charged to each account, and each account's spending cap, and writes `plan.json`.
 
-Each account (an arm, a grading stage) may spend its estimate times a headroom of 1.5 (`--cap-headroom`), plus the worst-case reservations of its concurrent calls; the overall cap is their sum. The caps are part of the plan id.
+Each account (an arm, a grading stage) may spend its estimate times a headroom of 1.5 (`--cap-headroom`), plus the reservations of its concurrent calls; the overall cap is their sum. The caps are part of the plan id.
 
-A paid command runs only when `prices.json` has `"status": "confirmed"`, `plan.json` matches the current sample, configuration, prices, databases and reference, and `INFORMALIZER_BENCH_CONFIRM` equals the plan id. Before the first call the ledger sums every journal in the run root, and it refuses any reservation that would pass a cap. A call that started and never ended keeps its reservation as its cost. Offline runs (`--provider-override fake`) and paid runs never share a run root.
+A paid command runs only when `prices.json` has `"status": "confirmed"`, `plan.json` matches the current sample, configuration, prices, databases and reference, and `INFORMALIZER_BENCH_CONFIRM` equals the plan id. Before the first call the ledger sums the journals of the plan's arms and of the two grading stages, and it refuses any reservation that would pass a cap. A call that started and never ended keeps its reservation as its cost, and so does a call whose usage lacks the prompt or the completion count. A reservation is an estimate, not a limit: generation requests carry no output cap, prompts are counted by a proxy tokenizer with headroom, and a cost the provider reports is taken as reported. Calls in flight when a cap is reached can therefore pass it by what they cost beyond their reservations. Offline runs (`--provider-override fake`) and paid runs never share a run root.
 
 The dry run charges the per-token list rates in `prices.json`, with all input at the full input rate. OpenRouter requests are synchronous chat completions; the pipeline has no batch route, so a batch price cannot apply to it. Plan-based usage is converted at the list price of the same model through OpenRouter, so that arms can be compared; what a plan actually costs is different.
 

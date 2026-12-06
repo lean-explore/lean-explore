@@ -311,7 +311,8 @@ def render_estimate(estimate: dict[str, Any]) -> str:
             table(grading_rows(estimate["grading"]), GRADING_COLUMNS),
             f"Prices charged. {SYNCHRONOUS_NOTE}",
             table(prices.get("used", []), PRICE_COLUMNS),
-            "Spending caps; a call that could pass its account's cap is not sent:",
+            "Spending caps; a call whose reservation would pass its account's cap "
+            "is not sent:",
             table(cap_rows(estimate), CAP_COLUMNS),
             f"Overall cap ${plan['overall_cap']:,.2f}. Plan id {plan['id']}.",
         ]
