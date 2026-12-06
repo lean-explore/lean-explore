@@ -207,12 +207,16 @@ AUTHORED = (
 DERIVED = ("generated-constructor", "generated-parent", "generated-attribute")
 
 
-def is_anonymous_instance(p: dict) -> bool:
-    """True for a parser record of an instance without a written name."""
+def is_anonymous_instance(p: dict, src: Sources) -> bool:
+    """True for a parser record of an instance without a written name.
+
+    Its selection is the `instance` keyword, unlike an instance a `deriving` command asks for.
+    """
     return (
         p["kind"] == "instance"
         and p["parent"] is None
         and (p["name"] is None or p["generated"])
+        and src.text(p["module"], list(span_lc(p["selection"]))) == "instance"
     )
 
 
@@ -258,7 +262,7 @@ def main() -> int:
     by_name: dict[tuple[str, str], list[dict]] = collections.defaultdict(list)
     anon_by_pos: dict[tuple[str, int, int], dict] = {}
     for p in parsed:
-        if is_anonymous_instance(p):
+        if is_anonymous_instance(p, src):
             anon_by_pos[(p["module"], p["range"][1], p["range"][2])] = p
         elif p["name"] is not None:
             by_name[(p["module"], norm(p["name"]))].append(p)
@@ -317,7 +321,7 @@ def main() -> int:
     for p in parsed:
         if p["kind"] in ("example", "proof_wanted") or p["module"] not in ref_modules:
             continue
-        anonymous = is_anonymous_instance(p)
+        anonymous = is_anonymous_instance(p, src)
         key = "generated" if p["generated"] and not anonymous else "authored"
         prec[key + "_total"] += 1
         if p["name"] is None or anonymous:

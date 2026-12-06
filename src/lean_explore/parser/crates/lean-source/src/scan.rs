@@ -960,6 +960,69 @@ fn components(s: &str) -> Vec<&str> {
     out
 }
 
+/// A name component as Lean prints it: in `«»` unless it reads as an identifier.
+fn escape_component(s: &str) -> String {
+    use crate::chars::{ASCII, ID_FIRST, ID_REST, is_id_first_wide, is_id_rest_wide};
+    let first = |c: char| match c.is_ascii() {
+        true => ASCII[c as usize] & ID_FIRST != 0,
+        false => is_id_first_wide(c as u32),
+    };
+    let rest = |c: char| match c.is_ascii() {
+        true => ASCII[c as usize] & ID_REST != 0,
+        false => is_id_rest_wide(c as u32),
+    };
+    let mut chars = s.chars();
+    let identifier = chars.next().is_some_and(first) && chars.all(rest);
+    match identifier {
+        true => s.to_string(),
+        false => format!("«{s}»"),
+    }
+}
+
+/// `text` without `«»` and with its first letter in ASCII upper case, as Lean's
+/// `String.capitalize`.
+fn capitalize_ascii(text: &str) -> String {
+    let text = text.replace(['«', '»'], "");
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_ascii_uppercase().to_string() + chars.as_str()
+    })
+}
+
+/// The namespace `namespace` and its prefixes, shortest first.
+fn namespace_prefixes(namespace: &str) -> Vec<&str> {
+    namespace
+        .match_indices('.')
+        .map(|(at, _)| &namespace[..at])
+        .chain((!namespace.is_empty()).then_some(namespace))
+        .collect()
+}
+
+/// The value of a string literal's contents: `\\`, `\"`, `\'`, `\n`, `\t` and `\r` decoded,
+/// other escapes kept as written.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(e @ ('\\' | '"' | '\'')) => out.push(e),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// Last component of a dotted name, with `«»` removed.
 fn last_component(s: &str) -> String {
     let c = components(s);
@@ -1222,8 +1285,47 @@ impl<'a> Reader<'a> {
                     self.register(k, a, b);
                 }
             }
+            // `library_note «my note»` defines `LibraryNote.my_note` whatever the namespace.
+            b"library_note" if h + 1 < e && toks[h + 1].kind == Kind::Ident => {
+                let note = self.text(h + 1).replace(['«', '»'], "").replace(' ', "_");
+                let name = format!("LibraryNote.{}", escape_component(&note));
+                self.command_decl(DeclKind::Def, name, h, e);
+            }
+            // `register_simp_attr foo` declares the attributes `foo` and `foo_proc`.
+            b"register_simp_attr" if h + 1 < e && toks[h + 1].kind == Kind::Ident => {
+                let attr = self.text(h + 1);
+                for suffix in ["", "_proc"] {
+                    let name = self.qualify(&format!("Parser.Attr.{attr}{suffix}"));
+                    self.command_decl(DeclKind::Syntax, name, h, e);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Pushes the declaration `name` that the command in `[h, e)` generates; the token after
+    /// the command's name is its selection.
+    fn command_decl(&mut self, kind: DeclKind, name: String, h: usize, e: usize) {
+        let toks = self.toks;
+        let range = Span::new(toks[h].start, toks[e - 1].end);
+        self.push(Decl {
+            kind,
+            name: Some(name),
+            generated: true,
+            range,
+            selection: Span::new(toks[h + 1].start, toks[h + 1].end),
+            keyword: Span::new(toks[h].start, toks[h].end),
+            signature: range,
+            type_: None,
+            body: None,
+            doc: None,
+            attrs: (0, 0),
+            modifiers: 0,
+            parent: None,
+            origin: None,
+            approximate: false,
+            low_confidence: false,
+        });
     }
 
     /// Reads the doc comment, attributes and modifiers in `[s, h)`.
@@ -1472,9 +1574,8 @@ impl<'a> Reader<'a> {
                     }
                     return;
                 }
-                DeclKw::Recall | DeclKw::MacroRules | DeclKw::ElabRules | DeclKw::Deriving => {
-                    return;
-                }
+                DeclKw::Deriving => return self.deriving_command(p, e),
+                DeclKw::Recall | DeclKw::MacroRules | DeclKw::ElabRules => return,
             },
             _ => return,
         };
@@ -2440,29 +2541,256 @@ impl<'a> Reader<'a> {
             self.simple(kind, p, range, keyword, doc, attrs, mods, e);
             return;
         }
+        // `macro` expands to `syntax` and `macro_rules`; Lean records the range from the keyword
+        // on.
+        let range = if d == DeclKw::Macro {
+            Span::new(keyword.start, range.end)
+        } else {
+            range
+        };
         let mut j = p;
         while j + 3 < e {
             let t = toks[j];
             if t.kind == Kind::Str {
-                return;
+                break;
             }
             if t.kind == Kind::Open
                 && self.ident_is(j + 1, b"name")
                 && toks[j + 2].kind == Kind::Assign
                 && toks[j + 3].kind == Kind::Ident
             {
-                // `macro` expands to `syntax` and `macro_rules`; Lean records the range from the
-                // keyword on.
-                let range = if d == DeclKw::Macro {
-                    Span::new(keyword.start, range.end)
-                } else {
-                    range
-                };
                 self.simple(kind, j + 3, range, keyword, doc, attrs, mods, e);
                 return;
             }
             j += 1;
         }
+        let Some((short, approximate)) = self.syntax_name(self.span_text(keyword), p, e) else {
+            return;
+        };
+        let mut name = self.qualify(&short);
+        // Lean numbers a name that is taken, as `mkUnusedBaseName` does.
+        let mut number = 0;
+        while self
+            .parsed
+            .decls
+            .iter()
+            .any(|d| d.name.as_deref() == Some(&name))
+        {
+            number += 1;
+            name = self.qualify(&format!("{short}_{number}"));
+        }
+        self.push(Decl {
+            kind,
+            name: Some(name),
+            generated: true,
+            range,
+            selection: keyword,
+            keyword,
+            signature: Span::new(keyword.start, toks[e - 1].end),
+            type_: None,
+            body: None,
+            doc,
+            attrs,
+            modifiers: mods,
+            parent: None,
+            origin: None,
+            approximate,
+            low_confidence: false,
+        });
+    }
+
+    /// The name Lean derives for a syntax declaration without `(name := …)` from the pattern in
+    /// `[p, e)` after `keyword`, as `mkNameFromParserSyntax` does: the category, then each atom
+    /// trimmed, with spaces as `_` and its first letter capitalized, and `_` for each category
+    /// or parser the pattern refers to. A notation's identifiers stand for terms. The name is
+    /// approximate when the pattern holds a construct read here only in part.
+    fn syntax_name(&self, keyword: &str, p: usize, e: usize) -> Option<(String, bool)> {
+        let toks = self.toks;
+        let mut j = p;
+        // Precedence and options before the pattern.
+        loop {
+            if j < e && toks[j].kind == Kind::Colon {
+                j = self.skip_precedence(j + 1, e);
+            } else if j + 2 < e && toks[j].kind == Kind::Open && toks[j + 2].kind == Kind::Assign {
+                j = matching_close(toks, j, e) + 1;
+            } else {
+                break;
+            }
+        }
+        let mixfix = matches!(
+            keyword,
+            "infix" | "infixl" | "infixr" | "prefix" | "postfix"
+        );
+        let notation = mixfix || matches!(keyword, "notation" | "notation3");
+        let top = |kind: Kind| (j..e).find(|&q| toks[q].kind == kind && self.depth_zero(j, q));
+        // The end of the pattern and the category.
+        let (end, category) = if notation {
+            (top(Kind::FatArrow)?, "term".to_string())
+        } else {
+            let end = match keyword {
+                "syntax" => e,
+                _ => top(Kind::FatArrow)?,
+            };
+            if end < j + 2 || toks[end - 1].kind != Kind::Ident || toks[end - 2].kind != Kind::Colon
+            {
+                return None;
+            }
+            let category = self.text(end - 1);
+            let category = category.rsplit('.').next().unwrap_or(category);
+            (end - 2, category.to_string())
+        };
+        let atom = |q: usize| {
+            let text = self.text(q);
+            let inner = unescape(text.get(1..text.len().saturating_sub(1)).unwrap_or(""));
+            let inner: String = inner
+                .trim()
+                .chars()
+                .map(|c| if c.is_whitespace() { '_' } else { c })
+                .collect();
+            let mut chars = inner.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_ascii_uppercase().to_string() + chars.as_str()
+            })
+        };
+        let mut out = category;
+        let mut approximate = false;
+        if mixfix {
+            let op = (j..end).find(|&q| toks[q].kind == Kind::Str)?;
+            approximate = op != j || op + 1 != end;
+            let op = atom(op);
+            out += &match keyword {
+                "prefix" => format!("{op}_"),
+                "postfix" => format!("_{op}"),
+                _ => format!("_{op}_"),
+            };
+            return Some((escape_component(&out), approximate));
+        }
+        let macro_args = matches!(keyword, "macro" | "elab");
+        let mut q = j;
+        while q < end {
+            let t = toks[q];
+            match t.kind {
+                Kind::Str => out += &atom(q),
+                Kind::Ident => {
+                    let next_open = q + 1 < end
+                        && toks[q + 1].kind == Kind::Open
+                        && toks[q + 1].start == t.end
+                        && self.src[t.end as usize] == b'(';
+                    // `x:stx` in a macro, unless the colon starts a precedence, as in `term:max`.
+                    let binder = macro_args
+                        && q + 2 < end
+                        && toks[q + 1].kind == Kind::Colon
+                        && !(self.is_precedence(q + 2) && toks[q + 2].kind != Kind::Open);
+                    if binder {
+                        q += 2;
+                        continue;
+                    }
+                    if next_open {
+                        // A parser that takes arguments, as `sepBy(term, ",")`, names nothing
+                        // itself; `unicode(" ≥ ", " >= ")` names its first atom only.
+                        if self.text(q) == "unicode" {
+                            let close = matching_close(toks, q + 1, end);
+                            if let Some(s) = (q + 2..close).find(|&s| toks[s].kind == Kind::Str) {
+                                out += &atom(s);
+                            }
+                            q = close + 1;
+                            continue;
+                        }
+                        approximate |= notation;
+                    } else if self.text(q) != "allowTrailingSep" {
+                        out.push('_');
+                    }
+                    // A precedence, as in `term:max`, and in `notation3` a scoped term, as in
+                    // `r:67:(scoped f => sum f)`.
+                    q += 1;
+                    while q + 1 < end && toks[q].kind == Kind::Colon {
+                        if toks[q + 1].kind == Kind::Open && self.ident_is(q + 2, b"scoped") {
+                            q = matching_close(toks, q + 1, end) + 1;
+                        } else if self.is_precedence(q + 1) {
+                            q = self.skip_precedence(q + 1, end);
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // `notation3` items in parentheses: binders, or `(x ", " * => foldr …)`.
+                Kind::Open if keyword == "notation3" => {
+                    let close = matching_close(toks, q, end);
+                    let arrow = (q + 1..close).find(|&a| toks[a].kind == Kind::FatArrow);
+                    out.push('_');
+                    if let Some(arrow) = arrow {
+                        for s in q + 1..arrow {
+                            if toks[s].kind == Kind::Str {
+                                out += &atom(s);
+                            }
+                        }
+                    }
+                    q = close + 1;
+                    continue;
+                }
+                Kind::Open if notation => approximate = true,
+                // `p,*` and `p,+` separate repetitions with commas, which name as `,,`.
+                Kind::Comma
+                    if q + 1 < end
+                        && toks[q + 1].start == t.end
+                        && matches!(self.text(q + 1), "*" | "+") =>
+                {
+                    out += ",,";
+                    q += 2;
+                    continue;
+                }
+                _ => {}
+            }
+            q += 1;
+        }
+        Some((escape_component(&out), approximate))
+    }
+
+    /// Whether the token at `q` is a precedence: a number, `max`, `arg`, `lead`, `min`,
+    /// `min1` or a parenthesized expression.
+    fn is_precedence(&self, q: usize) -> bool {
+        let t = self.toks[q];
+        t.kind == Kind::Num
+            || t.kind == Kind::Open && self.src[t.start as usize] == b'('
+            || t.kind == Kind::Ident
+                && matches!(
+                    self.text(q),
+                    "max" | "arg" | "lead" | "min" | "min1" | "prec"
+                )
+    }
+
+    /// The token after a precedence that starts at `q`, as `65`, `max` or `(max + 1)`.
+    fn skip_precedence(&self, q: usize, e: usize) -> usize {
+        if q >= e || !self.is_precedence(q) {
+            return q;
+        }
+        let mut q = match self.toks[q].kind {
+            Kind::Open => matching_close(self.toks, q, e) + 1,
+            _ => q + 1,
+        };
+        // `max+1`, `arg-1`.
+        while q + 1 < e
+            && self.toks[q].kind == Kind::Sym
+            && matches!(self.text(q), "+" | "-")
+            && self.toks[q + 1].kind == Kind::Num
+        {
+            q += 2;
+        }
+        q
+    }
+
+    /// Whether no bracket opened at or after `a` is still open at `q`.
+    fn depth_zero(&self, a: usize, q: usize) -> bool {
+        let mut depth = 0i32;
+        for t in &self.toks[a..q] {
+            match t.kind {
+                Kind::Open => depth += 1,
+                Kind::Close => depth -= 1,
+                _ => {}
+            }
+        }
+        depth == 0
     }
 
     /// `toParent` projections from `extends` entries in `[a, b)`. Entries that are not a plain
@@ -3023,6 +3351,85 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// `deriving instance C₁, C₂ for T₁, T₂` in `[p, e)`: an instance of each class for each
+    /// type, named as for a `deriving` clause in the current namespace, with the type as its
+    /// range. A class or a type with arguments, or one that may stand for a namespace prefix,
+    /// gives an approximate name.
+    fn deriving_command(&mut self, p: usize, e: usize) {
+        let toks = self.toks;
+        if !self.ident_is(p, b"instance") {
+            return;
+        }
+        let Some(for_) = (p + 1..e).find(|&q| self.ident_is(q, b"for") && self.depth_zero(p, q))
+        else {
+            return;
+        };
+        // The comma-separated items in `[a, b)` that start with a name, and whether arguments
+        // follow it.
+        let items = |a: usize, b: usize| {
+            let mut out = Vec::new();
+            let (mut start, mut depth) = (a, 0i32);
+            for q in a..=b {
+                if q == b || depth == 0 && toks[q].kind == Kind::Comma {
+                    if start < q && toks[start].kind == Kind::Ident {
+                        out.push((start, q > start + 1));
+                    }
+                    start = q + 1;
+                    continue;
+                }
+                match toks[q].kind {
+                    Kind::Open => depth += 1,
+                    Kind::Close => depth -= 1,
+                    _ => {}
+                }
+            }
+            out
+        };
+        let classes = items(p + 1, for_);
+        let types = items(for_ + 1, e);
+        let namespace = self.prefix.clone();
+        let prefixes = namespace_prefixes(&namespace);
+        // The part a name gives an instance name: empty if it may be a namespace prefix, which
+        // is certain only if it is one as written.
+        let part = |written: &str| {
+            let last = written.rsplit('.').next().unwrap_or(written);
+            let seen = prefixes.contains(&written);
+            let may_be_seen = prefixes.iter().any(|p| p.rsplit('.').next() == Some(last));
+            match may_be_seen {
+                true => (String::new(), !seen),
+                false => (capitalize_ascii(last), false),
+            }
+        };
+        for &(t, type_arguments) in &types {
+            let (type_part, type_unsure) = part(self.text(t));
+            let span = Span::new(toks[t].start, toks[t].end);
+            for &(c, class_arguments) in &classes {
+                let (class_part, class_unsure) = part(self.text(c));
+                let short = format!("inst{class_part}{type_part}");
+                let name = self.qualify(&short);
+                let approximate = type_arguments || class_arguments || type_unsure || class_unsure;
+                self.push(Decl {
+                    kind: DeclKind::Instance,
+                    name: Some(name),
+                    generated: true,
+                    range: span,
+                    selection: span,
+                    keyword: span,
+                    signature: span,
+                    type_: None,
+                    body: None,
+                    doc: None,
+                    attrs: (0, 0),
+                    modifiers: 0,
+                    parent: None,
+                    origin: None,
+                    approximate,
+                    low_confidence: false,
+                });
+            }
+        }
+    }
+
     /// The instances that the `deriving` clause of the type `full` in `[a, b)` asks for,
     /// named as Lean names an instance after its type `C T`: `inst`, then the class and the
     /// type, each capitalized and left out if it is the namespace or one of its prefixes. The
@@ -3051,21 +3458,10 @@ impl<'a> Reader<'a> {
         let (opened, last) = full.rsplit_once('.').unwrap_or(("", full));
         let enclosing = self.prefix.clone();
         let namespace = if rooted { enclosing.as_str() } else { opened };
-        let capitalize = |text: &str| {
-            let text = text.replace(['«', '»'], "");
-            let mut chars = text.chars();
-            chars.next().map_or_else(String::new, |first| {
-                first.to_ascii_uppercase().to_string() + chars.as_str()
-            })
-        };
-        let prefixes: Vec<&str> = namespace
-            .match_indices('.')
-            .map(|(at, _)| &namespace[..at])
-            .chain((!namespace.is_empty()).then_some(namespace))
-            .collect();
+        let prefixes = namespace_prefixes(namespace);
         let type_part = match prefixes.contains(&full) {
             true => String::new(),
-            false => capitalize(last),
+            false => capitalize_ascii(last),
         };
         let definition = matches!(
             self.parsed.decls[parent as usize].kind,
@@ -3090,7 +3486,7 @@ impl<'a> Reader<'a> {
             approximate |= may_be_seen && !seen;
             let class_part = match may_be_seen {
                 true => String::new(),
-                false => capitalize(class_last),
+                false => capitalize_ascii(class_last),
             };
             let short = format!("inst{class_part}{type_part}");
             let name = match namespace.is_empty() {

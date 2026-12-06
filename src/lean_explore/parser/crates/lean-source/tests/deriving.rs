@@ -119,6 +119,27 @@ end RatFunc
     );
 }
 
+#[test]
+fn a_deriving_command_names_each_class_for_each_type() {
+    let names = derived(
+        "namespace NNReal
+
+deriving instance LinearOrder, Module S for NNReal, ENat
+
+end NNReal
+",
+    );
+    assert_eq!(
+        names,
+        [
+            found("NNReal.instLinearOrder", false, "NNReal"),
+            found("NNReal.instModule", true, "NNReal"),
+            found("NNReal.instLinearOrderENat", false, "ENat"),
+            found("NNReal.instModuleENat", true, "ENat"),
+        ]
+    );
+}
+
 /// The auxiliary definitions that deriving handlers add.
 fn auxiliaries(source: &str) -> Vec<String> {
     parse(source.as_bytes())
