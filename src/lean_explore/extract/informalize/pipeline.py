@@ -423,13 +423,21 @@ async def informalize_declarations(
         await _ensure_fingerprint_table(session)
         remaining = await _apply_cache_phase(session, targets, cache, commit_batch_size)
         if remaining:
+            own = generator is None
             if generator is None:
                 generator = create_text_generator(provider, model, reasoning_effort)
-            await _generate_phase(
-                session,
-                remaining,
-                generator,
-                group_size=group_size,
-                max_concurrent=max_concurrent,
-                commit_batch_size=commit_batch_size,
-            )
+            try:
+                await _generate_phase(
+                    session,
+                    remaining,
+                    generator,
+                    group_size=group_size,
+                    max_concurrent=max_concurrent,
+                    commit_batch_size=commit_batch_size,
+                )
+            finally:
+                # A provider that keeps a server running is stopped here; one
+                # passed in belongs to the caller.
+                close = getattr(generator, "close", None)
+                if own and close is not None:
+                    await close()
