@@ -236,6 +236,100 @@ end Foo
     );
 }
 
+/// `(name, origin, approximate)` of every declaration that an attribute generates.
+fn generated(src: &str) -> Vec<(String, String, bool)> {
+    parse(src.as_bytes())
+        .decls
+        .iter()
+        .filter(|d| d.generated && d.origin.is_some())
+        .map(|d| {
+            let origin = d.origin.unwrap();
+            (
+                d.name.clone().unwrap(),
+                src[origin.start as usize..origin.end as usize].to_string(),
+                d.approximate,
+            )
+        })
+        .collect()
+}
+
+fn named(name: &str, origin: &str, approximate: bool) -> (String, String, bool) {
+    (name.to_string(), origin.to_string(), approximate)
+}
+
+#[test]
+fn inner_attributes_apply_to_the_source_and_what_is_generated() {
+    let src = "namespace C
+@[to_additive (attr := reassoc) add_comp] theorem mul_comp : True := trivial
+@[to_app (attr := reassoc (attr := simp))] theorem map_comp : True := trivial
+@[to_additive (attr := ext)] structure Mul where
+  x : Nat
+@[simp] theorem plain : True := trivial
+end C
+";
+    assert_eq!(
+        generated(src),
+        [
+            named("C.add_comp", "to_additive", false),
+            named("C.mul_comp_assoc", "reassoc", false),
+            named("C.add_comp_assoc", "reassoc", false),
+            named("C.map_comp_app", "to_app", false),
+            named("C.map_comp_assoc", "reassoc", false),
+            named("C.map_comp_app_assoc", "reassoc", false),
+            named("C.Add", "to_additive", true),
+            named("C.Mul.ext", "ext", false),
+            named("C.Mul.ext_iff", "ext", false),
+            named("C.Add.ext", "ext", true),
+            named("C.Add.ext_iff", "ext", true),
+        ]
+    );
+}
+
+#[test]
+fn eta_expansions_and_aliases_are_named_from_the_source() {
+    let src = "namespace Topology
+@[fun_prop, to_fun] theorem Continuous.mul : True := trivial
+@[alias_in CWComplex] theorem RelCWComplex.isClosed : True := trivial
+@[alias_in Other.Space 0] theorem RelCWComplex.isOpen : True := trivial
+end Topology
+";
+    assert_eq!(
+        generated(src),
+        [
+            named("Topology.Continuous.fun_mul", "to_fun", false),
+            named("Topology.CWComplex.isClosed", "alias_in", false),
+            named(
+                "Topology.RelCWComplex.Other.Space.isOpen",
+                "alias_in",
+                false
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_attribute_command_names_a_declaration_of_the_file_or_of_the_namespace() {
+    let src = "namespace CategoryTheory
+theorem Iso.hom_inv : True := trivial
+namespace Limits
+attribute [reassoc] Iso.hom_inv NatTrans.naturality _root_.Root.thing
+end Limits
+end CategoryTheory
+";
+    assert_eq!(
+        generated(src),
+        [
+            named("CategoryTheory.Iso.hom_inv_assoc", "reassoc", false),
+            named(
+                "CategoryTheory.Limits.NatTrans.naturality_assoc",
+                "reassoc",
+                true
+            ),
+            named("Root.thing_assoc", "reassoc", false),
+        ]
+    );
+}
+
 #[test]
 fn escaped_names_print_like_lean() {
     let src = "namespace P
