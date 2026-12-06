@@ -12,15 +12,18 @@ Layers: CLI resolution (``resolve_*``), orchestration (``run_pipeline``), steps.
 import asyncio
 import logging
 import os
+from collections.abc import Mapping
 from pathlib import Path
 
 import click
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from lean_explore.config import Config
+from lean_explore.extract.environment.options import statement_export_option
 from lean_explore.extract.settings import (
     EmbeddingSettings,
     InformalizeSettings,
+    ParseSettings,
     PipelineSteps,
 )
 from lean_explore.models import create_schema
@@ -128,16 +131,20 @@ async def _run_doc_gen4_step(fresh: bool = False) -> None:
     logger.info("doc-gen4 complete")
 
 
-async def _run_extract_step(engine: AsyncEngine) -> None:
+async def _run_extract_step(
+    engine: AsyncEngine, settings: ParseSettings | None = None
+) -> None:
     """Extract declarations from doc-gen4 output.
 
     Args:
         engine: SQLAlchemy async engine instance.
+        settings: Parse settings, with the statement exports to use.
     """
     from lean_explore.extract.docgen.parser import extract_declarations
 
     logger.info("Step 1: Extracting declarations from doc-gen4...")
-    await extract_declarations(engine)
+    exports = settings.statement_exports if settings else {}
+    await extract_declarations(engine, statement_exports=dict(exports))
     logger.info("Declaration extraction complete")
 
 
@@ -210,6 +217,7 @@ async def _run_steps(
     steps: PipelineSteps,
     informalize_settings: InformalizeSettings,
     embedding_settings: EmbeddingSettings,
+    parse_settings: ParseSettings | None = None,
 ) -> None:
     """Run the enabled enrichment steps in pipeline order.
 
@@ -219,9 +227,10 @@ async def _run_steps(
         steps: Which steps to run.
         informalize_settings: Settings for the informalization step.
         embedding_settings: Settings for the embeddings step.
+        parse_settings: Settings for the step that reads declarations.
     """
     if steps.parse_docs:
-        await _run_extract_step(engine)
+        await _run_extract_step(engine, parse_settings)
     if steps.informalize:
         await _run_informalize_step(engine, informalize_settings)
     if steps.embeddings:
@@ -253,6 +262,7 @@ async def run_pipeline(
     informalize_provider: str = "openrouter",
     informalize_reasoning_effort: str | None = None,
     informalize_group_size: int = 8,
+    statement_exports: Mapping[str, Path] | None = None,
 ) -> None:
     """Run the Lean declaration extraction and enrichment pipeline.
 
@@ -282,6 +292,8 @@ async def run_pipeline(
         informalize_reasoning_effort: Reasoning effort to request, or None for
             the provider's default
         informalize_group_size: Declarations asked for in one request
+        statement_exports: Exported statements of source packages, by package
+            name, from ``lean/ExportStatements.lean``
 
     Raises:
         RuntimeError: If informalization runs through OpenRouter but
@@ -321,6 +333,7 @@ async def run_pipeline(
                 max_seq_length=embedding_max_seq_length,
                 server_url=embedding_server_url,
             ),
+            ParseSettings(dict(statement_exports or {})),
         )
         logger.info("Pipeline completed successfully!")
     finally:
@@ -358,6 +371,7 @@ async def run_pipeline(
     default=None,
     help="Run FAISS index building step (uses latest extraction)",
 )
+@statement_export_option
 @click.option(
     "--informalize-provider",
     type=click.Choice(["openrouter", "codex", "codex-server", "claude"]),
@@ -428,6 +442,7 @@ def main(
     informalize: bool | None,
     embeddings: bool | None,
     index: bool | None,
+    statement_exports: dict[str, Path],
     informalize_provider: str,
     informalize_model: str | None,
     informalize_reasoning_effort: str | None,
@@ -470,6 +485,7 @@ def main(
             embedding_max_seq_length=embedding_max_seq_length,
             embedding_server_url=embedding_server_url,
             verbose=verbose,
+            statement_exports=statement_exports,
         )
     )
 

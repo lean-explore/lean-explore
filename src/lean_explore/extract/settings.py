@@ -1,6 +1,8 @@
 """Settings of the extraction pipeline's steps."""
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,20 @@ class PipelineSteps:
             "index": self.index,
         }
         return [name for name, enabled in flags.items() if enabled]
+
+
+@dataclass(frozen=True)
+class ParseSettings:
+    """Settings for the step that reads declarations into the database.
+
+    Attributes:
+        statement_exports: For each package that has one, the file that
+            ``lean/ExportStatements.lean`` wrote from a build of it. The
+            exact statements in it replace the reconstructed ones wherever it
+            covers the package's sources.
+    """
+
+    statement_exports: Mapping[str, Path] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -17,6 +17,7 @@ from lean_explore.extract import __main__ as pipeline
 from lean_explore.extract.__main__ import (
     EmbeddingSettings,
     InformalizeSettings,
+    ParseSettings,
     PipelineSteps,
     database_url_for,
     main,
@@ -162,6 +163,43 @@ class TestCli:
         assert captured_pipeline["embedding_limit"] == 7
         assert captured_pipeline["embedding_batch_size"] == 3
         assert captured_pipeline["verbose"] is True
+
+    def test_statement_exports_forwarded(
+        self, data_directory, captured_pipeline, tmp_path
+    ):
+        """Each --statement-export names a package and its export file."""
+        export = tmp_path / "mathlib.jsonl"
+        export.write_text("{}\n")
+
+        _invoke(["--parse-docs", f"--statement-export=mathlib={export}"])
+
+        assert captured_pipeline["statement_exports"] == {"mathlib": export}
+
+    def test_no_statement_export_by_default(self, data_directory, captured_pipeline):
+        """Without the option no package has an export."""
+        _invoke(["--parse-docs"])
+
+        assert captured_pipeline["statement_exports"] == {}
+
+    @pytest.mark.parametrize(
+        ("value", "message"),
+        [
+            ("mathlib", "expected PACKAGE=FILE"),
+            ("nosuch=x.jsonl", "unknown package"),
+            ("mathlib=missing.jsonl", "no such file"),
+        ],
+    )
+    def test_bad_statement_export(
+        self, data_directory, captured_pipeline, value, message
+    ):
+        """A malformed value, an unknown package or a missing file is refused."""
+        result = CliRunner().invoke(
+            main, ["--parse-docs", f"--statement-export={value}"]
+        )
+
+        assert result.exit_code == 2
+        assert message in result.output
+        assert captured_pipeline == {}
 
     def test_later_steps_reuse_latest_extraction(
         self, data_directory, captured_pipeline
@@ -356,7 +394,42 @@ class TestSteps:
         calls: list = []
         monkeypatch.setattr(parser, "extract_declarations", _recorder(calls, "extract"))
         await pipeline._run_extract_step("engine")
-        assert calls == [("extract", ("engine",), {})]
+        assert calls == [("extract", ("engine",), {"statement_exports": {}})]
+
+    async def test_extract_step_with_statement_exports(self, monkeypatch, tmp_path):
+        """Statement exports reach the extraction."""
+        from lean_explore.extract.docgen import parser
+
+        calls: list = []
+        monkeypatch.setattr(parser, "extract_declarations", _recorder(calls, "extract"))
+        settings = ParseSettings({"mathlib": tmp_path / "m.jsonl"})
+        await pipeline._run_extract_step("engine", settings)
+        assert calls == [
+            (
+                "extract",
+                ("engine",),
+                {"statement_exports": {"mathlib": tmp_path / "m.jsonl"}},
+            )
+        ]
+
+    async def test_statement_exports_reach_the_extract_step(
+        self, tmp_path, recorded_steps
+    ):
+        """run_pipeline hands its statement exports to the parse step."""
+        exports = {"mathlib": tmp_path / "m.jsonl"}
+
+        await run_pipeline(
+            database_url=database_url_for(tmp_path),
+            extraction_path=tmp_path,
+            informalize=False,
+            embeddings=False,
+            index=False,
+            statement_exports=exports,
+        )
+
+        [(name, args, _)] = recorded_steps
+        assert name == "_run_extract_step"
+        assert args[1] == ParseSettings(exports)
 
     async def test_informalize_step(self, monkeypatch):
         """Informalization settings map onto informalize_declarations kwargs."""
