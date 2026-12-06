@@ -357,6 +357,7 @@ syntax (name := named) "named" : tactic
 notation "ℤ" => Int
 macro "existsi " es:term,+ : tactic => `(tactic| skip)
 infixl:74 " \\\\ " => Finset.diffs
+syntax "bound" (" [" term,* "]")? : tactic
 end N
 "##;
     let found: Vec<_> = parse(src.as_bytes())
@@ -382,6 +383,7 @@ end N
             derived("N.termℤ_1"),
             derived("N.«tacticExistsi_,,»"),
             derived(r"N.«term_\\_»"),
+            derived("N.«tacticBound[_]»"),
         ]
     );
 }

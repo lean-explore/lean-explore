@@ -2788,13 +2788,17 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 Kind::Open if notation => approximate = true,
-                // `p,*` and `p,+` separate repetitions with commas, which name as `,,`.
+                // `p,*` and `p,+` separate repetitions with commas. `macro` and `elab`
+                // expand them to `sepBy(p, ",", ", ")` first, whose two atoms name as `,,`;
+                // a `syntax` command names them unexpanded, and they add nothing.
                 Kind::Comma
                     if q + 1 < end
                         && toks[q + 1].start == t.end
                         && matches!(self.text(q + 1), "*" | "+") =>
                 {
-                    out += ",,";
+                    if macro_args {
+                        out += ",,";
+                    }
                     q += 2;
                     continue;
                 }
