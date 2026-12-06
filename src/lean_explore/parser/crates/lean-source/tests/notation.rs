@@ -456,3 +456,12 @@ fn tactic_blocks_and_antiquotations_are_not_read() {
                   theorem t : Good 1 (by exact helper) := sorry\n";
     assert_eq!(package(source).of("t"), ["Good"]);
 }
+
+#[test]
+fn a_notation_pattern_can_go_on_at_the_start_of_a_line() {
+    let source = "structure Opposite (α : Type) where\n  unop : α\n\
+                  notation:max -- the pattern follows\n\
+                  α \"ᵒᵖ\" => Opposite α\n\
+                  theorem t (α : Type) (a : αᵒᵖ) : True := sorry\n";
+    assert_eq!(package(source).of("t"), ["Opposite"]);
+}

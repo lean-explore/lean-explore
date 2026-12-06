@@ -560,6 +560,9 @@ fn segment(src: &[u8], toks: &[Token]) -> Vec<Seg> {
     let mut prefix_cmd = false;
     let mut col0_block = false;
     let mut watch_block = false;
+    // Whether the command is a notation whose `=>` is still to come: its pattern can go on
+    // at the start of a line, as `notation:max` followed by `α "ᵒᵖ" => Opposite α` does.
+    let mut before_arrow = false;
     let mut i = 0usize;
 
     while i < n {
@@ -570,9 +573,17 @@ fn segment(src: &[u8], toks: &[Token]) -> Vec<Seg> {
                 col0_block = true;
             }
         }
+        let continues_pattern = before_arrow
+            && match t.kind {
+                Kind::Ident => matches!(classify(t.text(src)), Kw::None),
+                Kind::Str => true,
+                _ => false,
+            };
         // Commands begin a line; a token after others on its line starts one only after
         // `in`, which is handled below, or when it is a module doc.
-        let start = if t.lead || t.kind == Kind::ModDoc {
+        let start = if continues_pattern {
+            None
+        } else if t.lead || t.kind == Kind::ModDoc {
             let at_base = t.lead && t.col <= base_col;
             let prev_ends = i == 0 || ends_term_at(src, toks, i - 1);
             start_at(src, toks, i, depth, at_base, prev_ends, col0_block)
@@ -587,10 +598,12 @@ fn segment(src: &[u8], toks: &[Token]) -> Vec<Seg> {
             depth = 0;
             col0_block = false;
             prefix_cmd = takes_in(src, &toks[head]);
+            before_arrow = awaits_arrow(src, &toks[head]);
             i = head + 1;
             continue;
         }
         match t.kind {
+            Kind::FatArrow if depth == 0 => before_arrow = false,
             Kind::Open => depth += 1,
             Kind::Close => {
                 if depth > 0 {
@@ -606,6 +619,7 @@ fn segment(src: &[u8], toks: &[Token]) -> Vec<Seg> {
                         depth = 0;
                         col0_block = false;
                         prefix_cmd = takes_in(src, &toks[head]);
+                        before_arrow = awaits_arrow(src, &toks[head]);
                         i = head + 1;
                         continue;
                     }
@@ -630,6 +644,15 @@ fn is_block_content(src: &[u8], t: &Token) -> bool {
         Kind::Open => !t.attr,
         _ => true,
     }
+}
+
+/// Notation commands, whose pattern runs up to `=>`.
+fn awaits_arrow(src: &[u8], t: &Token) -> bool {
+    t.kind == Kind::Ident
+        && matches!(
+            t.text(src),
+            b"notation" | b"notation3" | b"infix" | b"infixl" | b"infixr" | b"prefix" | b"postfix"
+        )
 }
 
 /// Commands that can prefix another command with `in`.
