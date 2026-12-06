@@ -11,9 +11,7 @@ from typing import Any
 from benchmarks.informalizer_v4 import design_numbers, fixture, review_sheet
 from benchmarks.informalizer_v4.audit import run_audit
 from benchmarks.informalizer_v4.common import write_json
-from benchmarks.informalizer_v4.config import (
-    CONFIG_DIRECTORY,
-)
+from benchmarks.informalizer_v4.config import CONFIG_DIRECTORY
 from benchmarks.informalizer_v4.estimate import estimate_tiers, project
 from benchmarks.informalizer_v4.gold import load_seeds
 from benchmarks.informalizer_v4.grade import gold_packets
@@ -57,8 +55,8 @@ def _databases(values: Sequence[str]) -> dict[str, Path]:
     return databases
 
 
-def setup_from(args: argparse.Namespace) -> Setup:
-    """Shared settings from the parsed arguments."""
+def setup_from(args: argparse.Namespace, arm_default: str = "every") -> Setup:
+    """Shared settings from the parsed arguments; see ``Setup.arm_default``."""
     return Setup(
         config_directory=args.config_dir,
         tiers_path=args.tiers,
@@ -66,6 +64,7 @@ def setup_from(args: argparse.Namespace) -> Setup:
         reference=args.reference,
         run_root=args.run_root,
         arm_ids=tuple(a for a in (args.arms or "").split(",") if a),
+        arm_default=arm_default,
         through=args.through,
         tokenizer=args.tokenizer,
         offline=args.provider_override == "fake",
@@ -178,11 +177,15 @@ COMMANDS: dict[str, Callable[[argparse.Namespace], Any]] = {
     "fixture": _fixture,
     "sample": lambda a: dump(command_sample(setup_from(a), a.tier)),
     "dry-run": lambda a: render_estimate(
-        asyncio.run(command_dry_run(setup_from(a), not a.no_gold, a.cap_headroom))
+        asyncio.run(
+            command_dry_run(setup_from(a, "tier"), not a.no_gold, a.cap_headroom)
+        )
     ),
     "estimate": _estimate,
-    "generate": lambda a: dump(asyncio.run(command_generate(setup_from(a)))),
-    "grade": lambda a: dump(asyncio.run(command_grade(setup_from(a), not a.no_gold))),
+    "generate": lambda a: dump(asyncio.run(command_generate(setup_from(a, "plan")))),
+    "grade": lambda a: dump(
+        asyncio.run(command_grade(setup_from(a, "plan"), not a.no_gold))
+    ),
     "review-export": _review_export,
     "review-fold": lambda a: dump(review_sheet.fold_back(setup_from(a).root, a.marks)),
     "analyze": lambda a: dump(
@@ -222,7 +225,10 @@ def _run_arguments(main: argparse.ArgumentParser) -> None:
     main.add_argument("--reference", type=Path, help="exact export, JSON Lines")
     main.add_argument("--run-root", type=Path)
     main.add_argument(
-        "--arms", help="comma-separated arm identifiers; default every arm"
+        "--arms",
+        help="comma-separated arm identifiers, or all; by default dry-run takes "
+        "the sample tier's arms from tiers.json, generate and grade the plan's "
+        "arms, and the other commands every arm",
     )
     main.add_argument(
         "--through", type=int, help="graded prefix of the sample to cover"

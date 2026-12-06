@@ -16,14 +16,16 @@ An item whose grading never yields a usable answer is unresolved, and a target f
 
 ## Arms
 
-An arm fixes one input route, one model, one reasoning effort and one group size. `config/arms.json` expands a matrix into 17 arms, named `{input}__{model}__{effort}__g{group size}`:
+An arm fixes one input route, one model, one reasoning effort and one group size. `config/arms.json` expands a matrix into 21 arms, named `{input}__{model}__{effort}__g{group size}`:
 
 | model key | provider | inputs | efforts | group sizes |
 |---|---|---|---|---|
-| `terra` | `codex-server` (plan-based) | exact, parser | none, low | 8, 16 |
-| `deepseek-flash-1017` | `openrouter` | exact, parser | none, low, high | 8 |
+| `deepseek-flash-1017` | `openrouter` | exact, parser | high, low, none | 8 |
+| `terra` | `codex-server` (plan-based) | exact, parser | none, low, high | 8, 16 |
+| `deepseek-flash-1017` | `openrouter` | main | high, none | 8 |
 | `terra` | `codex-server` | main | none | 8 |
-| `deepseek-flash-1017` | `openrouter` | main | none, high | 8 |
+
+A tier may list its default arms in `tiers.json`. Without `--arms`, `dry-run` plans the sample tier's list, or every arm when the tier has none, and `generate` and `grade` run the plan's arms in the order listed. `--arms all` names every arm. The pilot lists `exact__deepseek-flash-1017__high__g8` first, then Terra at none, low and high on the exact route with groups of 8, so the first paid requests go to the arm whose cost is best known.
 
 The inputs are three extraction databases:
 

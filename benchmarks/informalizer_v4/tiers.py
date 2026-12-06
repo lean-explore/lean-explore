@@ -33,6 +33,10 @@ class Tier:
     (``wrong``, ``additions``, ``exact``) instead of proportional allocation;
     they sum to ``size``."""
 
+    arms: tuple[str, ...] = ()
+    """Arms the tier runs when ``--arms`` is not given, in launch order;
+    empty runs every arm."""
+
 
 @dataclass(frozen=True)
 class TiersConfig:
@@ -53,7 +57,8 @@ def load_tiers(path: Path) -> TiersConfig:
     tiers = {}
     for name, value in raw["tiers"].items():
         looks = tuple((int(n), int(a)) for n, a in value.pop("looks", ()))
-        tier = Tier(name=name, looks=looks, **value)
+        arms = tuple(str(arm) for arm in value.pop("arms", ()))
+        tier = Tier(name=name, looks=looks, arms=arms, **value)
         if tier.design not in ("files", "declarations") or tier.size < 1:
             raise ValueError(f"tier {name}: unknown design or empty size")
         allocation = tier.input_allocation

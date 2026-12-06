@@ -1,5 +1,5 @@
 {
-  "_comment": "Generation models and the arm matrix. Each matrix block expands to every combination of its inputs, efforts and group sizes; delete a value or a block to cut arms, or select arms with --arms. Inputs: parser (V4 parser route), exact (V4 exact route), main (current main inputs, run only when that database is given). Efforts are passed as production's --informalize-reasoning-effort: none switches reasoning off for both providers; default (OpenRouter only) sends no effort and leaves the model's own default. output_cap_per_declaration gives, per effort, the output tokens one declaration may take, reasoning included; an arm's cap is that times its group size. OpenRouter receives the cap as max_tokens; Codex cannot limit a turn, so for codex-server the cap is only reserved. provider_pin is the OpenRouter provider slug every request must be served by.",
+  "_comment": "Generation models and the arm matrix. An arm is one input route, model, reasoning effort and group size, named route__model__effort__gN. Each matrix block expands to every combination of its inputs, efforts and group sizes; delete a value or a block to cut arms. Commands run a tier's default arms from tiers.json, or the arms named with --arms (--arms all for every arm). Inputs: parser (V4 parser route), exact (V4 exact route), main (current main inputs, run only when that database is given). Efforts are passed as production's --informalize-reasoning-effort: none switches reasoning off for both providers; default (OpenRouter only) sends no effort and leaves the model's own default. output_cap_per_declaration gives, per effort, the output tokens one declaration may take, reasoning included; an arm's cap is that times its group size. OpenRouter receives the cap as max_tokens; Codex cannot limit a turn, so for codex-server the cap is only reserved. provider_pin is the OpenRouter provider slug every request must be served by.",
   "models": {
     "terra": {
       "provider": "codex-server",
@@ -24,9 +24,9 @@
     }
   },
   "matrix": [
-    {"model": "terra", "inputs": ["exact", "parser"], "efforts": ["none", "low"], "group_sizes": [8, 16]},
-    {"model": "deepseek-flash-1017", "inputs": ["exact", "parser"], "efforts": ["none", "low", "high"], "group_sizes": [8]},
-    {"model": "terra", "inputs": ["main"], "efforts": ["none"], "group_sizes": [8]},
-    {"model": "deepseek-flash-1017", "inputs": ["main"], "efforts": ["none", "high"], "group_sizes": [8]}
+    {"model": "deepseek-flash-1017", "inputs": ["exact", "parser"], "efforts": ["high", "low", "none"], "group_sizes": [8]},
+    {"model": "terra", "inputs": ["exact", "parser"], "efforts": ["none", "low", "high"], "group_sizes": [8, 16]},
+    {"model": "deepseek-flash-1017", "inputs": ["main"], "efforts": ["high", "none"], "group_sizes": [8]},
+    {"model": "terra", "inputs": ["main"], "efforts": ["none"], "group_sizes": [8]}
   ]
 }

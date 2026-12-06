@@ -269,7 +269,7 @@ def load_arms(
         selected: Arm identifiers to keep; None keeps every arm.
 
     Returns:
-        The arms, in file order.
+        The selected arms in the order given, or every arm in file order.
 
     Raises:
         ValueError: If an arm names an unknown input, model or effort, has no
@@ -295,7 +295,8 @@ def load_arms(
         missing = set(selected) - set(identifiers)
         if missing:
             raise ValueError(f"no such arms: {sorted(missing)}")
-        arms = [arm for arm in arms if arm.id in selected]
+        by_id = {arm.id: arm for arm in arms}
+        arms = [by_id[arm_id] for arm_id in dict.fromkeys(selected)]
     return arms
 
 

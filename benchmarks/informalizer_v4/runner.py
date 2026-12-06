@@ -15,7 +15,7 @@ from benchmarks.informalizer_v4.analyze import (
     load_arm_summaries,
 )
 from benchmarks.informalizer_v4.calls import JournaledGenerator, Pricing
-from benchmarks.informalizer_v4.common import write_json
+from benchmarks.informalizer_v4.common import read_json, write_json
 from benchmarks.informalizer_v4.config import (
     Arm,
     GradingConfig,
@@ -47,6 +47,7 @@ from benchmarks.informalizer_v4.journal import (
 )
 from benchmarks.informalizer_v4.plan import (
     CONFIG_FILES,
+    PLAN_FILE,
     SpendApproval,
     check_plan,
     config_digests,
@@ -62,6 +63,7 @@ from benchmarks.informalizer_v4.population import (
 from benchmarks.informalizer_v4.providers import build_generator
 from benchmarks.informalizer_v4.reference import Export, load_export
 from benchmarks.informalizer_v4.sample import (
+    SAMPLE_FILE,
     Sample,
     freeze_sample,
     load_sample,
@@ -88,6 +90,12 @@ class Setup:
     reference: Path | None = None
     run_root: Path | None = None
     arm_ids: tuple[str, ...] = ()
+    """Arms named with ``--arms``; ``("all",)`` names every arm."""
+
+    arm_default: str = "every"
+    """Arms to run when none are named: ``every`` arm, the sample ``tier``'s
+    default list, or the ``plan``'s arms (the tier's list without a plan)."""
+
     through: int | None = None
     tokenizer: str | None = None
     offline: bool = False
@@ -117,6 +125,31 @@ class Configs:
     tiers: TiersConfig
 
 
+ALL_ARMS = "all"
+
+
+def selected_arm_ids(setup: Setup, tiers: TiersConfig) -> list[str] | None:
+    """Arms a command works on, in launch order; None means every arm.
+
+    ``--arms all`` names every arm and ``--arms a,b`` those arms. Without
+    ``--arms`` the command's default applies: the plan's arms for
+    ``generate`` and ``grade``, the sample tier's list from ``tiers.json``
+    for ``dry-run`` and for a command without a plan, every arm otherwise.
+    """
+    named = list(setup.arm_ids)
+    if named:
+        return None if named == [ALL_ARMS] else named
+    root = setup.run_root
+    if setup.arm_default == "every" or root is None:
+        return None
+    if setup.arm_default == "plan" and (root / PLAN_FILE).exists():
+        return list(read_json(root / PLAN_FILE)["arms"])
+    if not (root / SAMPLE_FILE).exists():
+        return None
+    tier = tiers.tiers.get(read_json(root / SAMPLE_FILE)["tier"])
+    return list(tier.arms) if tier and tier.arms else None
+
+
 def load_configs(setup: Setup) -> Configs:
     """Load the configuration; keep arms whose input database is given.
 
@@ -134,8 +167,10 @@ def load_configs(setup: Setup) -> Configs:
             f"{directory} lacks {', '.join(missing)}; the README's configuration "
             "table says what each file holds"
         )
+    tiers = load_tiers(setup.tiers_path)
     assumptions = load_assumptions(directory / "assumptions.json")
-    arms = load_arms(directory / "arms.json", assumptions, list(setup.arm_ids) or None)
+    selected = selected_arm_ids(setup, tiers)
+    arms = load_arms(directory / "arms.json", assumptions, selected)
     arms = [arm for arm in arms if arm.input in setup.databases or not setup.databases]
     grading = load_grading(directory / "grading.json", assumptions)
     if setup.offline:
@@ -149,7 +184,7 @@ def load_configs(setup: Setup) -> Configs:
         arms,
         grading,
         load_prices(directory / "prices.json"),
-        load_tiers(setup.tiers_path),
+        tiers,
     )
 
 

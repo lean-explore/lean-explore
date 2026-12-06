@@ -18,20 +18,36 @@ from benchmarks.informalizer_v4.tiers import (
 
 
 def test_default_matrix_has_every_arm(config_dir: Path) -> None:
-    """Terra at none and low with groups of 8 and 16, DeepSeek at three efforts."""
+    """Terra at three efforts with groups of 8 and 16, DeepSeek at three efforts."""
     arms = load_arms(
         config_dir / "arms.json", load_assumptions(config_dir / "assumptions.json")
     )
     identifiers = [arm.id for arm in arms]
-    assert len(identifiers) == 17
+    assert len(identifiers) == 21
+    assert identifiers[0] == "exact__deepseek-flash-1017__high__g8"
     for expected in (
         "exact__terra__none__g16",
         "parser__terra__low__g8",
+        "exact__terra__high__g16",
         "exact__deepseek-flash-1017__none__g8",
         "parser__deepseek-flash-1017__high__g8",
         "main__deepseek-flash-1017__high__g8",
     ):
         assert expected in identifiers
+
+
+def test_the_pilot_starts_with_deepseek_at_high_effort() -> None:
+    """The shipped pilot list names real arms, DeepSeek high first, then Terra."""
+    pilot = load_tiers(CONFIG_DIRECTORY / "tiers.json").tiers["pilot"].arms
+    assert pilot == (
+        "exact__deepseek-flash-1017__high__g8",
+        "exact__terra__none__g8",
+        "exact__terra__low__g8",
+        "exact__terra__high__g8",
+    )
+    assumptions = load_assumptions(CONFIG_DIRECTORY / "assumptions.json")
+    arms = load_arms(CONFIG_DIRECTORY / "arms.json", assumptions, list(pilot))
+    assert [arm.id for arm in arms] == list(pilot)
 
 
 def test_efforts_and_reasoning_assumptions(config_dir: Path) -> None:
@@ -102,7 +118,7 @@ def test_selection_rejects_unknown_arms(config_dir: Path) -> None:
     (arm,) = load_arms(config_dir / "arms.json", assumptions, ["exact__terra__low__g8"])
     assert arm.effort == "low"
     with pytest.raises(ValueError, match="no such arms"):
-        load_arms(config_dir / "arms.json", assumptions, ["exact__terra__high__g8"])
+        load_arms(config_dir / "arms.json", assumptions, ["exact__terra__xhigh__g8"])
 
 
 def test_grading_prices_and_tiers(config_dir: Path) -> None:

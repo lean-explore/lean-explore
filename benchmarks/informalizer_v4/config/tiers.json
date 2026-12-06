@@ -1,12 +1,12 @@
 {
-  "_comment": "Sample tiers; see DESIGN.md for what each can show. Sizes count graded declarations (files for the files design). Certification looks are (cumulative graded declarations, acceptance number), computed by stats.design_plan for a 0.01% target at 95% confidence with alpha shares 0.8 and 0.2. input_allocation fixes the graded declarations per parser-route input label (wrong, additions, exact) and needs --input-status; a tier without it is proportional.",
+  "_comment": "Sample tiers; see DESIGN.md for what each can show. Sizes count graded declarations (files for the files design). Certification looks are (cumulative graded declarations, acceptance number), computed by stats.design_plan for a 0.01% target at 95% confidence with alpha shares 0.8 and 0.2. input_allocation fixes the graded declarations per parser-route input label (wrong, additions, exact) and needs --input-status; a tier without it is proportional. arms is the tier's default arm list, in launch order, used when --arms is not given; a tier without it runs every arm.",
   "target_wrong_rate": 0.0001,
   "confidence": 0.95,
   "population_declarations": 302000,
   "population_files": 8264,
   "futility_minimum": 500,
   "tiers": {
-    "pilot": {"design": "files", "size": 26, "min_declarations": 700, "seed": 20261206, "stage_size": 100000},
+    "pilot": {"design": "files", "size": 26, "min_declarations": 700, "seed": 20261206, "stage_size": 100000, "arms": ["exact__deepseek-flash-1017__high__g8", "exact__terra__none__g8", "exact__terra__low__g8", "exact__terra__high__g8"]},
     "screening": {"design": "declarations", "size": 2000, "seed": 2000, "supplement_per_class": 50, "stage_size": 500, "input_allocation": {"wrong": 800, "additions": 200, "exact": 1000}},
     "certification": {"design": "declarations", "size": 57737, "seed": 30000, "looks": [[32188, 0], [57737, 1]], "stage_size": 4000}
   }

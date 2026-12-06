@@ -69,7 +69,7 @@ def test_offline_flow_end_to_end(
     printed = capsys.readouterr().out
     assert "Plan id" in printed and "reasoning $" in printed
     estimate = json.loads((root / "estimate.json").read_text())["generation"]
-    assert len(estimate) == 17
+    assert len(estimate) == 21
     assert estimate["exact__deepseek-flash-1017__high__g8"]["reasoning_tokens"] > 0
     assert estimate[ARM]["reasoning_tokens"] == 0
     for command in ("generate", "grade"):
@@ -80,8 +80,8 @@ def test_offline_flow_end_to_end(
     assert "Does reasoning matter less with exact inputs?" in report
     analysis = json.loads((root / "analysis.json").read_text())
     assert analysis["gold"]["wrong:all"]["items"] == 40
-    # Terra low at group sizes 8 and 16; DeepSeek low and high.
-    assert len(analysis["interactions"]) == 4
+    # Terra low and high at group sizes 8 and 16; DeepSeek low and high.
+    assert len(analysis["interactions"]) == 6
     assert main(["audit", *args]) == 0
     audit = json.loads((root / "audit.json").read_text())
     assert audit["ok"]
@@ -194,6 +194,28 @@ def test_a_new_dry_run_must_name_the_arms_already_generated(
     assert main(["dry-run", *both]) == 0
     plan = json.loads((root / "plan.json").read_text())
     assert set(plan["arms"]) == {ARM, FIRST_PAID_ARM}
+
+
+@pytest.mark.usefixtures("no_network")
+def test_without_arms_the_tier_list_and_then_the_plan_apply(
+    tmp_path: Path, databases: dict[str, Path], export: Path, config_dir: Path
+) -> None:
+    """dry-run takes the tier's arms in order, generate the plan's, all takes all."""
+    tiers_path = config_dir / "tiers.json"
+    tiers = json.loads(tiers_path.read_text())
+    tiers["tiers"]["pilot"]["arms"] = [FIRST_PAID_ARM, ARM]
+    tiers_path.write_text(json.dumps(tiers))
+    root = tmp_path / "defaults"
+    args = common(config_dir, databases, export, root)
+    assert main(["sample", "--tier", "pilot", *args]) == 0
+    assert main(["dry-run", *args]) == 0
+    plan = json.loads((root / "plan.json").read_text())
+    assert list(plan["arms"]) == [FIRST_PAID_ARM, ARM]
+    assert main(["generate", "--provider-override", "fake", *args]) == 0
+    generated = {path.name for path in (root / "generation").iterdir()}
+    assert generated == {FIRST_PAID_ARM, ARM}
+    assert main(["dry-run", *args, "--arms", "all"]) == 0
+    assert len(json.loads((root / "plan.json").read_text())["arms"]) == 21
 
 
 @pytest.mark.usefixtures("no_network")
