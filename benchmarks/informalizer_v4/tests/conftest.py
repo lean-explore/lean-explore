@@ -161,15 +161,13 @@ def write_database(
 
     Args:
         path: Database file to create.
-        route: Value of the route column, which is added when given.
+        route: Value of the route column, or None to leave it empty.
         perturb: Names whose context gets an extra line, so routes differ.
     """
     engine = create_engine(f"sqlite:///{path}")
     Base.metadata.create_all(engine)
     engine.dispose()
     connection = sqlite3.connect(path)
-    if route is not None:
-        connection.execute("ALTER TABLE statement_contexts ADD COLUMN route TEXT")
     identifier = 0
     for module, declarations in MODULES.items():
         for name, source, origin in declarations:

@@ -105,7 +105,9 @@ def add_route(path: Path, exact: bool) -> None:
     """Record the route of every context; on the exact route, change some."""
     connection = sqlite3.connect(path)
     try:
-        connection.execute("ALTER TABLE statement_contexts ADD COLUMN route TEXT")
+        columns = connection.execute("PRAGMA table_info(statement_contexts)")
+        if "route" not in {column[1] for column in columns}:
+            connection.execute("ALTER TABLE statement_contexts ADD COLUMN route TEXT")
         route = "environment" if exact else "source"
         connection.execute("UPDATE statement_contexts SET route = ?", (route,))
         if exact:
