@@ -450,10 +450,23 @@ impl<'n, 'a> Naming<'n, 'a> {
             (DeclKind::Theorem | DeclKind::Lemma, _) | (_, None) => Vec::new(),
             (_, Some(body)) => tokenize_terms(slice(source, body), &mut buffer, atoms),
         };
-        let own_tokens = match owner {
+        let mut own_tokens = match owner {
             Some(_) => tokenize_terms(slice(source, decl.signature), &mut buffer, atoms),
             None => Vec::new(),
         };
+        // The default value of a field is not part of its type.
+        if decl.kind == DeclKind::Field {
+            let mut depth = 0usize;
+            let default = own_tokens.iter().position(|t| {
+                match (t.is_identifier, &*t.text) {
+                    (false, "(" | "[" | "{" | "⟨" | "⦃") => depth += 1,
+                    (false, ")" | "]" | "}" | "⟩" | "⦄") => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                depth == 0 && !t.is_identifier && t.text == ":="
+            });
+            own_tokens.truncate(default.unwrap_or(own_tokens.len()));
+        }
         let scope = place.scope;
         // A binder of the declaration hides the section variable of the same name.
         let head_name = head.name.as_deref().unwrap_or("");
@@ -502,7 +515,6 @@ impl<'n, 'a> Naming<'n, 'a> {
         }
         reader.set_tokens(&head_tokens);
         reader.pos = header_start(&head_tokens, head_name);
-        let first_param = params.len();
         let (head_params, head_type) = reader.header(head_tokens.len());
         for local in head_params {
             let binder = reader.arena[local as usize].binder;
@@ -522,9 +534,9 @@ impl<'n, 'a> Naming<'n, 'a> {
                 let owner_name = owner.name.as_deref()?;
                 let owner_const = self.constant(owner_name)?;
                 let is_class = matches!(owner.kind, DeclKind::Class | DeclKind::ClassInductive);
-                let structure_params: Vec<SynArg<'a>> = params[first_param..]
+                // Section variables come first, as in the structure's own signature.
+                let structure_params: Vec<SynArg<'a>> = params
                     .iter()
-                    .chain(&params[..first_param])
                     .map(|local| SynArg {
                         name: None,
                         value: Syn::Local(*local),
