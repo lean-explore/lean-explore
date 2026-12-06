@@ -15,12 +15,17 @@ given another), plus room for the reservations of its concurrent calls. The
 caps are part of the plan id, so raising one needs a new dry run
 and a new confirmation. Offline runs (the ``fake`` provider) need none of
 this and never share a run root with a paid run.
+
+The checks are made twice: once by the paid command before it loads the
+ledger, which yields a ``SpendApproval``, and again by ``authorize`` each
+time a paying client is built, so no code path builds one without them.
 """
 
 import dataclasses
 import math
 import os
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +35,7 @@ from benchmarks.informalizer_v4.common import (
     sha256_json,
     write_json,
 )
-from benchmarks.informalizer_v4.config import Arm, GradingConfig, Prices
+from benchmarks.informalizer_v4.config import Arm, GradingConfig, ModelSettings, Prices
 
 PLAN_FILE = "plan.json"
 MODE_FILE = "run_mode.json"
@@ -158,6 +163,58 @@ def require_confirmation(plan: Mapping[str, Any], prices: Prices) -> None:
         raise RefusedToSpend(
             f"set {CONFIRM_VARIABLE}={plan['id']} to approve the plan the dry run "
             "printed; nothing was sent"
+        )
+
+
+@dataclass(frozen=True)
+class SpendApproval:
+    """What a paid command proved before it may build a paying client.
+
+    Only a paid command makes one, after ``check_plan`` and
+    ``require_confirmation`` pass; ``authorize`` checks it again for each
+    client it builds.
+    """
+
+    plan_id: str
+    caps: Mapping[str, float]
+
+
+PROVIDER_KEYS = {"openrouter": "OPENROUTER_API_KEY"}
+"""Environment variable holding each provider's key; Codex uses its own login."""
+
+
+def authorize(
+    settings: ModelSettings, account: str, approval: SpendApproval | None
+) -> None:
+    """Refuse to build a paying client unless every guard holds for it.
+
+    The offline provider needs nothing. Any other needs an approval whose
+    plan id the environment still confirms, a finite cap for the account in
+    that plan, an output cap and, for OpenRouter, a provider pin, and the
+    provider's key in the environment.
+
+    Raises:
+        RefusedToSpend: If any of these fails; nothing has been sent.
+    """
+    if settings.provider == "fake":
+        return
+    if approval is None:
+        raise RefusedToSpend(
+            f"{account}: a {settings.provider} client is built only by a paid "
+            "command whose plan passed every check"
+        )
+    if os.environ.get(CONFIRM_VARIABLE) != approval.plan_id:
+        raise RefusedToSpend(f"{CONFIRM_VARIABLE} no longer equals {approval.plan_id}")
+    if not math.isfinite(approval.caps.get(account, math.inf)):
+        raise RefusedToSpend(f"{account}: the plan sets no spending cap for it")
+    problem = settings.unbounded()
+    if problem:
+        raise RefusedToSpend(problem)
+    key = PROVIDER_KEYS.get(settings.provider)
+    if key and not os.environ.get(key):
+        raise RefusedToSpend(
+            f"{key} is not set: export it in the shell that runs the command, "
+            "and keep it out of every file"
         )
 
 

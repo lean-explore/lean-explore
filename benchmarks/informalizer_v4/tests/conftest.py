@@ -1,9 +1,12 @@
 """Small databases, exports and configuration for the benchmark tests."""
 
+import asyncio
 import json
+import os
 import shutil
 import socket
 import sqlite3
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -326,10 +329,24 @@ def config_dir(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fail any attempt to open a network connection."""
+    """Fail any attempt to open a network connection or start a process.
+
+    A started process, such as the Codex app server, could reach a provider
+    without this process opening a socket, so processes are refused too.
+    """
 
     def refuse(*args: object, **kwargs: object) -> None:
         raise AssertionError("network access attempted")
 
+    def no_process(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a process was started")
+
     monkeypatch.setattr(socket.socket, "connect", refuse)
     monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(subprocess, "Popen", no_process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", no_process)
+    monkeypatch.setattr(asyncio, "create_subprocess_shell", no_process)
+    monkeypatch.setattr(os, "system", no_process)
+    for name in ("execv", "execve", "execvp", "posix_spawn", "posix_spawnp"):
+        if hasattr(os, name):
+            monkeypatch.setattr(os, name, no_process)

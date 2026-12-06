@@ -28,6 +28,7 @@ from typing import Any
 
 from benchmarks.informalizer_v4.common import sha256_text
 from benchmarks.informalizer_v4.config import ModelSettings
+from benchmarks.informalizer_v4.plan import SpendApproval, authorize
 from lean_explore.util.codex_app_server import CodexAppServerGenerator, _Turn
 from lean_explore.util.openrouter_client import OpenRouterClient
 from lean_explore.util.text_generation import (
@@ -388,18 +389,29 @@ class FakeGrader:
 
 
 def build_generator(
-    settings: ModelSettings, counter: Callable[[str], int], grading: bool = False
+    settings: ModelSettings,
+    counter: Callable[[str], int],
+    account: str,
+    approval: SpendApproval | None,
+    grading: bool = False,
 ) -> TextGenerator:
     """Create the production generator a role's settings select.
 
     Args:
         settings: The role's settings.
         counter: Token counter, used by the offline provider.
+        account: Ledger account the role's calls are charged to.
+        approval: What the paid command proved; None for offline runs.
         grading: Whether the role grades; selects the offline grader.
 
     Returns:
         A generator; constructing one for a paid provider sends nothing.
+
+    Raises:
+        RefusedToSpend: If a paid provider is asked for without every guard
+            holding (see ``authorize``).
     """
+    authorize(settings, account, approval)
     if settings.provider == "fake":
         return FakeGrader(counter) if grading else FakeGenerator(counter)
     if settings.provider == "codex-server":

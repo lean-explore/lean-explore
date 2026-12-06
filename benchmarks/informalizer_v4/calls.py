@@ -16,6 +16,7 @@ prompt's attempt limit, so a resumed run tries the prompt again.
 """
 
 import asyncio
+import math
 import random
 import time
 from collections.abc import Awaitable, Callable
@@ -26,6 +27,7 @@ from benchmarks.informalizer_v4.common import sha256_text
 from benchmarks.informalizer_v4.config import ModelSettings, Price, check_price
 from benchmarks.informalizer_v4.costs import list_cost
 from benchmarks.informalizer_v4.journal import CallJournal, Ledger
+from benchmarks.informalizer_v4.plan import RefusedToSpend
 from benchmarks.informalizer_v4.providers import (
     CURRENT_CALL,
     retry_after_seconds,
@@ -179,7 +181,15 @@ class JournaledGenerator:
                 charged and retried like an empty one.
             sleep: Waits between transient failures; tests pass a stub.
             rng: Source of the backoff's jitter.
+
+        Raises:
+            RefusedToSpend: If a paid provider is wrapped with a ledger that
+                sets no finite cap for the account or the run.
         """
+        paid = inner is not None and pricing.settings.provider != "fake"
+        caps = (ledger.caps.get(account, math.inf), ledger.overall_cap)
+        if paid and not all(math.isfinite(cap) for cap in caps):
+            raise RefusedToSpend(f"{account}: a paid provider needs finite caps")
         self.inner = inner
         self.journal = journal
         self.ledger = ledger

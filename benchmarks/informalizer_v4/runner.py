@@ -47,6 +47,7 @@ from benchmarks.informalizer_v4.journal import (
 )
 from benchmarks.informalizer_v4.plan import (
     CONFIG_FILES,
+    SpendApproval,
     check_plan,
     config_digests,
     ensure_mode,
@@ -222,8 +223,10 @@ def offline_ledger(accounts: list[str]) -> Ledger:
     return Ledger(dict.fromkeys(accounts, math.inf), math.inf)
 
 
-def paid_ledger(setup: Setup, arm_ids: list[str], configs: Configs) -> Ledger:
-    """The ledger of a paid command, after every guard has passed.
+def paid_ledger(
+    setup: Setup, arm_ids: list[str], configs: Configs
+) -> tuple[Ledger, SpendApproval]:
+    """The ledger of a paid command and its approval, after every guard passes.
 
     Raises:
         RefusedToSpend: If the plan, the prices or the confirmation fail.
@@ -243,14 +246,21 @@ def paid_ledger(setup: Setup, arm_ids: list[str], configs: Configs) -> Ledger:
         for stage in ("first_pass", "reviewer")
     ]
     ledger.load(journals)
-    return ledger
+    return ledger, SpendApproval(plan["id"], dict(plan["caps"]))
 
 
-def ledger_for(setup: Setup, configs: Configs, arm_ids: list[str]) -> Ledger:
-    """The ledger of a generation or grading command."""
+def ledger_for(
+    setup: Setup, configs: Configs, arm_ids: list[str]
+) -> tuple[Ledger, SpendApproval | None]:
+    """The ledger of a generation or grading command, and its approval to spend.
+
+    An offline run gets a ledger without limits and no approval, so it can
+    build only the offline provider.
+    """
     if setup.offline:
         ensure_mode(setup.root, "offline")
-        return offline_ledger([*arm_ids, "grading:first_pass", "grading:reviewer"])
+        accounts = [*arm_ids, "grading:first_pass", "grading:reviewer"]
+        return offline_ledger(accounts), None
     return paid_ledger(setup, arm_ids, configs)
 
 
@@ -264,9 +274,11 @@ async def command_generate(setup: Setup) -> list[dict[str, Any]]:
     sample, counter = load_sample(setup.root), counter_for(setup)
     summaries = []
     with run_lock(setup.root):
-        ledger = ledger_for(setup, configs, [arm.id for arm in configs.arms])
+        ledger, approval = ledger_for(setup, configs, [arm.id for arm in configs.arms])
         for arm in configs.arms:
-            build = functools.partial(build_generator, arm.model, counter)
+            build = functools.partial(
+                build_generator, arm.model, counter, arm.id, approval
+            )
             try:
                 summary = await generate_arm(
                     arm,
@@ -309,15 +321,21 @@ def grading_settings(grading: GradingConfig) -> dict[str, Any]:
 
 
 def _stage_generator(
-    setup: Setup, configs: Configs, stage: str, ledger: Ledger, counter: TokenCounter
+    setup: Setup,
+    configs: Configs,
+    stage: str,
+    spending: tuple[Ledger, SpendApproval | None],
+    counter: TokenCounter,
 ) -> JournaledGenerator:
     """The journaled generator of one grading stage."""
     settings = getattr(configs.grading, stage)
+    ledger, approval = spending
+    account = f"grading:{stage}"
     return JournaledGenerator(
-        build_generator(settings, counter, grading=True),
+        build_generator(settings, counter, account, approval, grading=True),
         CallJournal(grading_directory(setup.root) / stage),
         ledger,
-        f"grading:{stage}",
+        account,
         Pricing(configs.prices.price(settings.price), settings),
         valid=is_verdict,
     )
@@ -344,13 +362,13 @@ async def command_grade(setup: Setup, gold: bool = True) -> dict[str, Any]:
         items, assignments = collect_items(
             descriptions, export, configs.grading, records
         )
-        ledger = ledger_for(setup, configs, list(summaries))
+        spending = ledger_for(setup, configs, list(summaries))
         write_json(
             grading_directory(setup.root) / SETTINGS_FILE,
             grading_settings(configs.grading),
         )
-        first = _stage_generator(setup, configs, "first_pass", ledger, counter)
-        reviewer = _stage_generator(setup, configs, "reviewer", ledger, counter)
+        first = _stage_generator(setup, configs, "first_pass", spending, counter)
+        reviewer = _stage_generator(setup, configs, "reviewer", spending, counter)
         try:
             outcomes = await grade_items(items, configs.grading, first, reviewer)
         finally:
