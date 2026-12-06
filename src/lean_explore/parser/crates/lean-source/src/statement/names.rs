@@ -655,8 +655,10 @@ pub(super) fn free_in(code: &str, bound: &HashSet<String>) -> HashSet<String> {
                 // which the type and the default are terms of their own. In one pair of
                 // brackets, `flat : Flat f := by infer_instance` would read as the named
                 // argument `(Flat f := …)`. Later fields refer to the field by its name.
-                let field_end = field_end(code, at).max(binders_end);
                 let rest_start = binders_end + usize::from(code[binders_end..].starts_with(':'));
+                // Binders that close on a line indented no deeper than the field run past
+                // where the field seems to end.
+                let field_end = field_end(code, at).max(rest_start);
                 let binders = &code[end..binders_end];
                 let field = match default_start(code, rest_start, field_end) {
                     Some(default) => format!(

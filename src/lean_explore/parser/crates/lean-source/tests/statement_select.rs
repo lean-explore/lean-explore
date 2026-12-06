@@ -619,6 +619,32 @@ fn binders_of_a_field_belong_to_the_field() {
 }
 
 #[test]
+fn binders_closing_at_the_field_indentation() {
+    // A binder group that closes on a line indented as far as the field, followed by the
+    // field's type, once made the field end before its type started.
+    let variables = "{n : ℕ}";
+    let body = " where
+  f (x :
+  Nat) : n = n";
+    assert_eq!(
+        used_in(&scope(variables), "structure S", body, false),
+        "{n : ℕ}"
+    );
+    let body = " where
+  | mk (a :
+  Nat) : T";
+    assert_eq!(used_in(&scope(variables), "inductive T", body, false), "");
+    let body = " := go n
+where
+  go (k :
+  Nat) : Nat := k";
+    assert_eq!(
+        used_in(&scope(variables), "def f : Nat", body, false),
+        "{n : ℕ}"
+    );
+}
+
+#[test]
 fn fields_keep_their_defaults_dotted_names_and_continued_types() {
     // `AlgebraicGeometry.WeaklyEtale`: a default value is not part of the field's type.
     let variables = "{X Y : Scheme} (f : X ⟶ Y)";
