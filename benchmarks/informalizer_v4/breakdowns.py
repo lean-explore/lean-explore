@@ -76,9 +76,15 @@ def class_breakdown(
 ) -> dict[str, dict[str, Any]]:
     """Wrong rate by declaration class over the main sample and the supplement.
 
-    Within a class, the main sample and the supplement are both random, so
-    their union is a random sample of the class. Class rates are reported on
-    their own and never pooled into the overall rate.
+    The union of the two is a simple random sample of a class only when the
+    main sample gives every member of the class the same chance, as the
+    proportional declarations design does, and the supplement topped the
+    class up at random. It is not one under the files design, which takes
+    whole files; under a fixed input-label allocation, which samples labels
+    at different rates; or for a class that also holds declarations topped
+    up for ``context_differs``, which that group over-represents. Treat
+    class rates as descriptive outside the first case. They are never pooled
+    into the overall rate.
     """
     groups: dict[str, list[str]] = defaultdict(list)
     for name, verdict in verdicts.items():

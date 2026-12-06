@@ -77,7 +77,7 @@ The frame is every declaration stored in both V4 databases and in the grading re
 | screening | 2,000 declarations, input allocation 800 / 200 / 1,000, plus up to 50 per rare class | 2,000 in the main sample, about 2,500 with the supplement | rates per input label, paired arm comparisons, the arms worth certifying |
 | certification | proportional, looks at 32,188 (accept 0 wrong) and 57,737 (accept 1) | up to 57,737 | the 0.01% target at 95% |
 
-Supplement declarations top up rare classes and route-differing declarations. They are graded and reported by class, and they are not part of the main sample's rate. `config/tiers.fixture.json` has the same designs at fixture scale.
+Supplement declarations top up rare classes and route-differing declarations. They are graded and reported by class, and they are not part of the main sample's rate. A class rate is a random-sample estimate only under the proportional declarations design and for a class no `context_differs` top-up reached; otherwise it is descriptive. `config/tiers.fixture.json` has the same designs at fixture scale.
 
 ## Statistics
 
