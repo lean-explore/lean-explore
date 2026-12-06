@@ -8,10 +8,15 @@ declarations per label, the overall rate is the labels' rates weighted by
 their frame shares, and its upper bound is the weighted sum of per-label
 exact bounds, each at its share of the error allowance (Bonferroni), which
 is conservative.
+
+Errors are counted as in the unweighted analysis (see ``error_counts``): an
+undescribed declaration is always an error, and an unresolved item is
+bounded both ways, as faithful for the lower figures and as wrong for the
+upper ones.
 """
 
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from benchmarks.informalizer_v4.config import TiersConfig
@@ -24,6 +29,26 @@ from benchmarks.informalizer_v4.stats import (
     lower_bound,
     upper_bound,
 )
+
+
+def error_counts(verdicts: Iterable[str]) -> dict[str, int]:
+    """Count errors with unresolved items bounded both ways.
+
+    An undescribed declaration is a failure of the informalizer and always
+    counts as an error. An unresolved item's verdict is unknown:
+    ``errors_low`` counts it as faithful and ``errors_high`` as wrong, so the
+    true error count lies between them. Futility is judged on
+    ``errors_low`` and certification on ``errors_high``.
+    """
+    counts = Counter(verdicts)
+    low = counts["wrong"] + counts["undescribed"]
+    return {
+        "wrong": counts["wrong"],
+        "undescribed": counts["undescribed"],
+        "unresolved": counts["unresolved"],
+        "errors_low": low,
+        "errors_high": low + counts["unresolved"],
+    }
 
 
 def strata_breakdown(
@@ -88,15 +113,16 @@ def input_breakdown(
         values = groups.get(status)
         if not values:
             continue
-        wrong = values.count("wrong")
-        not_faithful = wrong + values.count("incomplete")
+        errors = error_counts(values)
+        wrong = errors["wrong"]
         result[status] = {
             "n": len(values),
-            "wrong": wrong,
+            **errors,
             "wrong_rate": wrong / len(values),
             "wrong_interval": list(clopper_pearson(wrong, len(values))),
             "wrong_upper": upper_bound(wrong, len(values), confidence),
-            "not_faithful": not_faithful,
+            "error_upper": upper_bound(errors["errors_high"], len(values), confidence),
+            "not_faithful": wrong + values.count("incomplete"),
             "exact_route": dict(sorted(routes[status].items())),
         }
     return result
@@ -108,26 +134,54 @@ def label_weights(sample: Sample) -> dict[str, float]:
     return {k: n / total for k, n in sample.frame_input_counts.items() if total}
 
 
+WEIGHTED_COUNTS = {
+    "rate": "wrong",
+    "error_rate_low": "errors_low",
+    "error_rate_high": "errors_high",
+}
+"""Weighted rate keys and the per-label count each one weights."""
+
+WEIGHTED_UPPERS = {
+    "wrong_upper": "wrong",
+    "error_upper_if_unresolved_faithful": "errors_low",
+    "error_upper": "errors_high",
+}
+"""Weighted upper-bound keys and the per-label count each one bounds."""
+
+
 def weighted_estimate(
     by_label: Mapping[str, Mapping[str, Any]], sample: Sample, confidence: float
 ) -> dict[str, Any] | None:
-    """Frame-weighted wrong rate and its conservative exact upper bound.
+    """Frame-weighted rates and their conservative exact upper bounds.
 
-    Returns None unless the tier fixed declarations per label; the bound is
-    None while some label with frame members has no graded declaration.
+    ``rate`` and ``wrong_upper`` count wrong verdicts only. The error figures
+    count undescribed declarations as errors and bound unresolved items both
+    ways (see ``error_counts``); ``error_upper``, with every unresolved item
+    counted as wrong, is the bound the stopping rule certifies against.
+
+    Returns None unless the tier fixed declarations per label; the figures
+    are None while some label with frame members has no graded declaration.
     """
     if not sample.input_allocation:
         return None
     weights = label_weights(sample)
     split = 1 - (1 - confidence) / max(1, len(weights))
-    rate, upper = 0.0, 0.0
-    for status, weight in weights.items():
-        row = by_label.get(status)
-        if not row:
-            return {"rate": None, "upper": None, "weights": weights}
-        rate += weight * row["wrong_rate"]
-        upper += weight * upper_bound(row["wrong"], row["n"], split)
-    return {"rate": rate, "upper": min(1.0, upper), "weights": weights}
+    keys = [*WEIGHTED_COUNTS, *WEIGHTED_UPPERS]
+    if any(not by_label.get(status) for status in weights):
+        return {**dict.fromkeys(keys), "weights": weights}
+    result: dict[str, Any] = {"weights": weights}
+    for key, count in WEIGHTED_COUNTS.items():
+        result[key] = sum(
+            weight * by_label[status][count] / by_label[status]["n"]
+            for status, weight in weights.items()
+        )
+    for key, count in WEIGHTED_UPPERS.items():
+        total = sum(
+            weight * upper_bound(by_label[status][count], by_label[status]["n"], split)
+            for status, weight in weights.items()
+        )
+        result[key] = min(1.0, total)
+    return result
 
 
 def weighted_status(
@@ -139,7 +193,8 @@ def weighted_status(
 
     The population rate is at least any label's weight times that label's
     rate, so a weighted exact lower bound above the target in any label rules
-    the target out; the labels share the error allowance.
+    the target out; the labels share the error allowance. Futility counts
+    unresolved items as faithful, and certification counts them as wrong.
     """
     weights = estimate["weights"]
     split = 1 - (1 - tiers.confidence) / max(1, len(weights))
@@ -147,13 +202,13 @@ def weighted_status(
         row = by_label.get(status)
         if row and row["n"] >= tiers.futility_minimum:
             if (
-                weight * lower_bound(row["wrong"], row["n"], split)
+                weight * lower_bound(row["errors_low"], row["n"], split)
                 > tiers.target_wrong_rate
             ):
                 return "futile: the target is ruled out"
-    if estimate["upper"] is None:
+    if estimate["error_upper"] is None:
         return "no data"
-    if estimate["upper"] <= tiers.target_wrong_rate:
+    if estimate["error_upper"] <= tiers.target_wrong_rate:
         return "within target"
     return "not ruled out"
 

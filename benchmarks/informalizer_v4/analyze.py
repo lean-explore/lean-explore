@@ -6,8 +6,9 @@ outcomes, and the grading journals. Nothing sends a request, so the audit
 recomputes the same figures offline.
 
 A declaration's verdict is the grader's final verdict, or ``undescribed``
-when the arm returned no description. The certification count is
-conservative: wrong, unresolved and undescribed all count as errors.
+when the arm returned no description. An undescribed declaration always
+counts as an error. An unresolved item is bounded both ways: certification
+counts it as wrong and futility as faithful (see ``error_counts``).
 """
 
 from collections import Counter, defaultdict
@@ -18,6 +19,7 @@ from typing import Any
 
 from benchmarks.informalizer_v4.breakdowns import (
     class_breakdown,
+    error_counts,
     file_breakdown,
     input_breakdown,
     strata_breakdown,
@@ -56,8 +58,6 @@ ESTIMATE_FILE = "estimate.json"
 
 SETTINGS_FILE = "settings.json"
 """Grading settings of the run, in the grading directory."""
-
-CONSERVATIVE = frozenset({"wrong", "unresolved", "undescribed"})
 
 
 @dataclass(frozen=True)
@@ -114,44 +114,55 @@ def rate_summary(verdicts: Sequence[str], confidence: float) -> dict[str, Any]:
     """Counts, rates and exact intervals of one arm's verdicts."""
     counts = Counter(verdicts)
     judged = len(verdicts) - counts["no_reference"]
+    errors = error_counts(verdicts)
     if not judged:
-        return {"n": 0, "counts": dict(counts), "conservative_errors": 0}
+        return {"n": 0, "counts": dict(counts), **errors}
     wrong = counts["wrong"]
-    conservative = sum(counts[verdict] for verdict in CONSERVATIVE)
     not_faithful = wrong + counts["incomplete"]
     return {
         "n": judged,
         "counts": dict(sorted(counts.items())),
+        **errors,
         "wrong_rate": wrong / judged,
         "wrong_interval": list(clopper_pearson(wrong, judged)),
         "wrong_upper": upper_bound(wrong, judged, confidence),
-        "conservative_errors": conservative,
-        "conservative_upper": upper_bound(conservative, judged, confidence),
+        "error_upper_if_unresolved_faithful": upper_bound(
+            errors["errors_low"], judged, confidence
+        ),
+        "error_upper": upper_bound(errors["errors_high"], judged, confidence),
         "not_faithful_rate": not_faithful / judged,
         "not_faithful_interval": list(clopper_pearson(not_faithful, judged)),
     }
 
 
-def stopping_status(errors: int, n: int, sample: Sample, tiers: TiersConfig) -> str:
+def stopping_status(
+    errors_low: int, errors_high: int, n: int, sample: Sample, tiers: TiersConfig
+) -> str:
     """Where an arm stands under the tier's stopping rule.
 
-    Futility applies to every tier: once ``futility_minimum`` declarations
-    are graded, an exact lower bound above the target rules the arm out.
-    A tier with looks certifies at the first look whose acceptance number
-    the error count does not exceed.
+    ``errors_low`` counts unresolved items as faithful and ``errors_high`` as
+    wrong; undescribed declarations are errors in both. Futility applies to
+    every tier: once ``futility_minimum`` declarations are graded, an exact
+    lower bound on ``errors_low`` above the target rules the arm out. A tier
+    with looks certifies at the first look whose acceptance number
+    ``errors_high`` does not exceed; a tier without looks is within target
+    when the exact upper bound on ``errors_high`` is.
     """
     target, confidence = tiers.target_wrong_rate, tiers.confidence
-    if n >= tiers.futility_minimum and lower_bound(errors, n, confidence) > target:
+    if n >= tiers.futility_minimum and lower_bound(errors_low, n, confidence) > target:
         return "futile: the target is ruled out"
     if not sample.looks:
-        if n and upper_bound(errors, n, confidence) <= target:
+        if n and upper_bound(errors_high, n, confidence) <= target:
             return "within target"
         return "not ruled out" if n else "no data"
-    if errors > sample.looks[-1][1]:
+    final = sample.looks[-1][1]
+    if errors_low > final:
         return "cannot certify"
     for size, accept in sample.looks:
-        if n >= size and errors <= accept:
+        if n >= size and errors_high <= accept:
             return f"certified at {size}"
+    if errors_high > final:
+        return "undecided: the unresolved items decide it"
     return "continue"
 
 
@@ -270,7 +281,7 @@ def arm_result(
     weighted = weighted_estimate(by_input, sample, confidence)
     if weighted is None:
         status = stopping_status(
-            rates["conservative_errors"], rates["n"], sample, context.tiers
+            rates["errors_low"], rates["errors_high"], rates["n"], sample, context.tiers
         )
     else:
         status = weighted_status(by_input, weighted, context.tiers)

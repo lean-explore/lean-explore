@@ -21,6 +21,7 @@ ARM_COLUMNS = (
     ("upper_pct", "95% upper %", ".3f"),
     ("weighted_pct", "weighted wrong %", ".3f"),
     ("weighted_upper_pct", "weighted upper %", ".3f"),
+    ("error_upper_pct", "error upper %", ".3f"),
     ("adjusted_pct", "upper with misses %", ".3f"),
     ("status", "status", ""),
     ("per_1000", "$ per 1,000", ",.3f"),
@@ -65,7 +66,10 @@ def arm_row(arm: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "wrong_pct": _pct(main.get("wrong_rate")),
         "upper_pct": _pct(main.get("wrong_upper")),
         "weighted_pct": _pct(weighted.get("rate")),
-        "weighted_upper_pct": _pct(weighted.get("upper")),
+        "weighted_upper_pct": _pct(weighted.get("wrong_upper")),
+        "error_upper_pct": _pct(
+            weighted.get("error_upper") if weighted else main.get("error_upper")
+        ),
         "adjusted_pct": _pct(result.get("adjusted_wrong_upper")),
         "status": result["status"],
         "per_1000": cost["cost_per_1000_generated"],
@@ -218,9 +222,11 @@ def render_report(
         "",
         "Upper bounds are exact one-sided Clopper-Pearson bounds on the wrong "
         "rate. Weighted figures appear when the tier fixed the number of "
-        "declarations per input label. The status counts wrong, unresolved and "
-        "undescribed as errors. Dollar figures are per 1,000 generated "
-        "descriptions, at list prices for subscription-plan usage.",
+        "declarations per input label. The error upper bound, weighted when "
+        "the tier fixed labels, counts wrong, undescribed and unresolved "
+        "items as errors and is what the status certifies against; futility "
+        "counts unresolved items as faithful. Dollar figures are per 1,000 "
+        "generated descriptions, at list prices for subscription-plan usage.",
         "",
         "## Wrong inputs and wrong descriptions",
         "",

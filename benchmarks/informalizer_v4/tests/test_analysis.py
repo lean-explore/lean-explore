@@ -6,6 +6,7 @@ import pytest
 
 from benchmarks.informalizer_v4.analyze import stopping_status
 from benchmarks.informalizer_v4.breakdowns import (
+    error_counts,
     input_breakdown,
     weighted_estimate,
     weighted_status,
@@ -54,14 +55,34 @@ def sample_with(looks: list[list[int]], **extra: Any) -> Sample:
 def test_stopping_rule() -> None:
     """Futility, certification at a look, continuation and failure."""
     plan = sample_with([[32188, 0], [57737, 1]])
-    assert stopping_status(1, 500, plan, TIERS).startswith("futile")
-    assert stopping_status(1, 600, plan, TIERS) == "continue"
-    assert stopping_status(0, 32188, plan, TIERS) == "certified at 32188"
-    assert stopping_status(1, 57737, plan, TIERS) == "certified at 57737"
-    assert stopping_status(2, 40000, plan, TIERS) == "cannot certify"
+    assert stopping_status(1, 1, 500, plan, TIERS).startswith("futile")
+    assert stopping_status(1, 1, 600, plan, TIERS) == "continue"
+    assert stopping_status(0, 0, 32188, plan, TIERS) == "certified at 32188"
+    assert stopping_status(1, 1, 57737, plan, TIERS) == "certified at 57737"
+    assert stopping_status(2, 2, 40000, plan, TIERS) == "cannot certify"
     single = sample_with([])
-    assert stopping_status(0, 2000, single, TIERS) == "not ruled out"
-    assert stopping_status(0, 30000, single, TIERS) == "within target"
+    assert stopping_status(0, 0, 2000, single, TIERS) == "not ruled out"
+    assert stopping_status(0, 0, 30000, single, TIERS) == "within target"
+
+
+def test_unresolved_items_are_bounded_both_ways() -> None:
+    """Unresolved items never rule an arm out, and never let it certify."""
+    plan = sample_with([[32188, 0], [57737, 1]])
+    single = sample_with([])
+    assert stopping_status(0, 5, 600, single, TIERS) == "not ruled out"
+    assert stopping_status(5, 5, 600, single, TIERS).startswith("futile")
+    assert stopping_status(0, 1, 32188, plan, TIERS) == "continue"
+    assert stopping_status(0, 1, 57737, plan, TIERS) == "certified at 57737"
+    assert stopping_status(1, 2, 57737, plan, TIERS).startswith("undecided")
+    assert stopping_status(0, 1, 30000, single, TIERS) == "not ruled out"
+    verdicts = ["wrong", "undescribed", "unresolved", "unresolved", "faithful"]
+    assert error_counts(verdicts) == {
+        "wrong": 1,
+        "undescribed": 1,
+        "unresolved": 2,
+        "errors_low": 2,
+        "errors_high": 4,
+    }
 
 
 def test_paired_comparison_counts_discordant_pairs() -> None:
@@ -145,11 +166,67 @@ def test_input_breakdown_and_weighted_rate() -> None:
     assert estimate is not None
     assert estimate["rate"] == pytest.approx(0.1 * 0.1)
     expected = 0.1 * upper_bound(10, 100, 0.975) + 0.9 * upper_bound(0, 100, 0.975)
-    assert estimate["upper"] == pytest.approx(expected)
+    assert estimate["wrong_upper"] == pytest.approx(expected)
+    assert estimate["error_upper"] == pytest.approx(expected)
     assert weighted_status(by_label, estimate, TIERS) == "not ruled out"
     strict = TiersConfig(0.0001, 0.95, 302000, 50, TIERS.tiers)
     assert weighted_status(by_label, estimate, strict).startswith("futile")
     assert weighted_estimate(by_label, sample_with([]), 0.95) is None
+
+
+def test_weighted_rate_counts_undescribed_and_bounds_unresolved() -> None:
+    """The weighted path counts errors exactly as the unweighted one does."""
+    names = [f"w{i}" for i in range(100)] + [f"e{i}" for i in range(100)]
+    labels = {n: "wrong" if n.startswith("w") else "exact" for n in names}
+    verdicts = dict.fromkeys(names, "faithful")
+    verdicts.update({"w0": "wrong", "w1": "wrong", "w2": "undescribed"})
+    verdicts.update({"w3": "unresolved", "w4": "unresolved", "w5": "unresolved"})
+    verdicts["e0"] = "unresolved"
+    sample = sample_with(
+        [],
+        input_status=labels,
+        input_allocation={"wrong": 100, "exact": 100},
+        frame_counts={"wrong": 1000, "exact": 9000},
+    )
+    by_label = input_breakdown(verdicts, sample, 0.95)
+    assert by_label["wrong"]["errors_low"] == 3
+    assert by_label["wrong"]["errors_high"] == 6
+    estimate = weighted_estimate(by_label, sample, 0.95)
+    assert estimate is not None
+    assert estimate["rate"] == pytest.approx(0.1 * 0.02)
+    assert estimate["error_rate_low"] == pytest.approx(0.1 * 0.03)
+    assert estimate["error_rate_high"] == pytest.approx(0.1 * 0.06 + 0.9 * 0.01)
+
+    def bound(errors: int) -> float:
+        return upper_bound(errors, 100, 0.975)
+
+    assert estimate["wrong_upper"] == pytest.approx(0.1 * bound(2) + 0.9 * bound(0))
+    assert estimate["error_upper_if_unresolved_faithful"] == pytest.approx(
+        0.1 * bound(3) + 0.9 * bound(0)
+    )
+    assert estimate["error_upper"] == pytest.approx(0.1 * bound(6) + 0.9 * bound(1))
+    lax = TiersConfig(0.06, 0.95, 302000, 50, TIERS.tiers)
+    assert estimate["wrong_upper"] < 0.06 < estimate["error_upper"]
+    assert weighted_status(by_label, estimate, lax) == "not ruled out"
+
+
+def test_weighted_futility_counts_undescribed_not_unresolved() -> None:
+    """Grading failures alone never rule an arm out; missing descriptions do."""
+    names = [f"w{i}" for i in range(100)] + [f"e{i}" for i in range(100)]
+    sample = sample_with(
+        [],
+        input_status={n: "wrong" if n.startswith("w") else "exact" for n in names},
+        input_allocation={"wrong": 100, "exact": 100},
+        frame_counts={"wrong": 1000, "exact": 9000},
+    )
+    strict = TiersConfig(0.0001, 0.95, 302000, 50, TIERS.tiers)
+    statuses = []
+    for verdict in ("unresolved", "undescribed"):
+        rows = input_breakdown(dict.fromkeys(names, verdict), sample, 0.95)
+        estimate = weighted_estimate(rows, sample, 0.95)
+        assert estimate is not None
+        statuses.append(weighted_status(rows, estimate, strict))
+    assert statuses[0] == "not ruled out" and statuses[1].startswith("futile")
 
 
 def test_frontier_keeps_non_dominated_arms() -> None:
