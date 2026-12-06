@@ -21,8 +21,10 @@ from lean_explore.config import Config
 from lean_explore.extract.settings import (
     EmbeddingSettings,
     InformalizeSettings,
+    ParseSettings,
     PipelineSteps,
 )
+from lean_explore.extract.source.options import name_options
 from lean_explore.models import create_schema
 from lean_explore.util.logging import setup_logging
 
@@ -128,16 +130,19 @@ async def _run_doc_gen4_step(fresh: bool = False) -> None:
     logger.info("doc-gen4 complete")
 
 
-async def _run_extract_step(engine: AsyncEngine) -> None:
+async def _run_extract_step(
+    engine: AsyncEngine, settings: ParseSettings | None = None
+) -> None:
     """Extract declarations from doc-gen4 output.
 
     Args:
         engine: SQLAlchemy async engine instance.
+        settings: How source packages' names are derived and kept.
     """
     from lean_explore.extract.docgen.parser import extract_declarations
 
     logger.info("Step 1: Extracting declarations from doc-gen4...")
-    await extract_declarations(engine)
+    await extract_declarations(engine, settings=settings)
     logger.info("Declaration extraction complete")
 
 
@@ -210,6 +215,7 @@ async def _run_steps(
     steps: PipelineSteps,
     informalize_settings: InformalizeSettings,
     embedding_settings: EmbeddingSettings,
+    parse_settings: ParseSettings | None = None,
 ) -> None:
     """Run the enabled enrichment steps in pipeline order.
 
@@ -219,9 +225,10 @@ async def _run_steps(
         steps: Which steps to run.
         informalize_settings: Settings for the informalization step.
         embedding_settings: Settings for the embeddings step.
+        parse_settings: Settings for the step that reads declarations.
     """
     if steps.parse_docs:
-        await _run_extract_step(engine)
+        await _run_extract_step(engine, parse_settings)
     if steps.informalize:
         await _run_informalize_step(engine, informalize_settings)
     if steps.embeddings:
@@ -253,6 +260,7 @@ async def run_pipeline(
     informalize_provider: str = "openrouter",
     informalize_reasoning_effort: str | None = None,
     informalize_group_size: int = 8,
+    parse_settings: ParseSettings | None = None,
 ) -> None:
     """Run the Lean declaration extraction and enrichment pipeline.
 
@@ -282,6 +290,8 @@ async def run_pipeline(
         informalize_reasoning_effort: Reasoning effort to request, or None for
             the provider's default
         informalize_group_size: Declarations asked for in one request
+        parse_settings: Whether source packages' names are derived and which
+            are kept; defaults to ``ParseSettings()``
 
     Raises:
         RuntimeError: If informalization runs through OpenRouter but
@@ -321,6 +331,7 @@ async def run_pipeline(
                 max_seq_length=embedding_max_seq_length,
                 server_url=embedding_server_url,
             ),
+            parse_settings,
         )
         logger.info("Pipeline completed successfully!")
     finally:
@@ -358,6 +369,7 @@ async def run_pipeline(
     default=None,
     help="Run FAISS index building step (uses latest extraction)",
 )
+@name_options
 @click.option(
     "--informalize-provider",
     type=click.Choice(["openrouter", "codex", "codex-server", "claude"]),
@@ -428,6 +440,8 @@ def main(
     informalize: bool | None,
     embeddings: bool | None,
     index: bool | None,
+    derive_names: bool,
+    min_name_confidence: str,
     informalize_provider: str,
     informalize_model: str | None,
     informalize_reasoning_effort: str | None,
@@ -470,6 +484,7 @@ def main(
             embedding_max_seq_length=embedding_max_seq_length,
             embedding_server_url=embedding_server_url,
             verbose=verbose,
+            parse_settings=ParseSettings(derive_names, min_name_confidence),
         )
     )
 

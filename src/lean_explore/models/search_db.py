@@ -6,7 +6,7 @@ Uses SQLAlchemy 2.0 syntax with SQLite for storage and FAISS for vector search.
 
 import struct
 
-from sqlalchemy import Connection, Integer, LargeBinary, Text
+from sqlalchemy import Connection, Integer, LargeBinary, Text, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlalchemy.types import TypeDecorator
@@ -56,6 +56,25 @@ def create_table_if_missing(connection: Connection, model: type[Base]) -> None:
     connection.execute(CreateTable(table, if_not_exists=True))
 
 
+def add_column_if_missing(
+    connection: Connection, model: type[Base], column: str
+) -> None:
+    """Add a nullable column to a table made before the column existed.
+
+    Args:
+        connection: Connection to the database.
+        model: The ORM model whose table may lack the column.
+        column: Name of the column, which the model declares as nullable.
+    """
+    table = Base.metadata.tables[model.__tablename__]
+    present = {info["name"] for info in inspect(connection).get_columns(table.name)}
+    if column not in present:
+        column_type = table.c[column].type.compile(connection.dialect)
+        connection.execute(
+            text(f'ALTER TABLE "{table.name}" ADD COLUMN "{column}" {column_type}')
+        )
+
+
 def create_schema(connection: Connection) -> None:
     """Create every table and index that the database does not have yet.
 
@@ -92,6 +111,17 @@ class StatementContext(Base):
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     """How the declaration differs from ``context``, when that is the
     statement of the declaration it is an alias of or is generated from."""
+
+    confidence: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """How the section variables of ``context`` were chosen: ``exact`` when
+    Lean's rule decides each on the text, ``approximated`` when a heuristic
+    decides some. Null in databases made before the column existed."""
+
+    name_confidence: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """How far the declaration's name can be trusted: ``exact`` when the
+    source settles it, ``approximate`` when a naming rule guessed it, ``low``
+    when that guess is often wrong. Null in databases made before the column
+    existed."""
 
 
 class InformalizationInput(Base):

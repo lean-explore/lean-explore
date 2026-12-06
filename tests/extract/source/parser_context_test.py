@@ -2,6 +2,7 @@
 
 import pytest
 
+from lean_explore.extract.settings import ParseSettings
 from lean_explore.extract.source.reader import parse_package_sources
 
 BASE = "https://github.com/owner/pkg/blob/abc123/"
@@ -59,7 +60,10 @@ def test_unresolved_simps_name_requires_explicit_approximate_opt_in(projection_p
     """An inferred result type must not introduce a guessed name by default."""
     default_rows = parse_package_sources(projection_package, BASE, _package_module)
     opted_in_rows = parse_package_sources(
-        projection_package, BASE, _package_module, include_approximate=True
+        projection_package,
+        BASE,
+        _package_module,
+        ParseSettings(min_name_confidence="approximate"),
     )
     default_names = {row.name for row in default_rows}
     opted_in_names = {row.name for row in opted_in_rows}

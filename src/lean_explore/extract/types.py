@@ -34,3 +34,13 @@ class Declaration(BaseModel):
     statement_note: str | None = None
     """How the declaration differs from ``statement_context``, when that is
     the statement of the declaration it is an alias of or is generated from."""
+
+    statement_confidence: str | None = None
+    """How the section variables of ``statement_context`` were chosen:
+    ``exact`` when Lean's rule decides each on the text, ``approximated``
+    when a heuristic decides some."""
+
+    name_confidence: str | None = None
+    """How far the name can be trusted when source extraction reports it:
+    ``exact``, ``approximate`` or ``low`` (see ``settings.NAME_CONFIDENCES``);
+    None on the doc-gen4 path."""

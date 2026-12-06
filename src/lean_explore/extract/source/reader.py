@@ -10,15 +10,19 @@ The parser does not elaborate, so dependencies are what each signature refers
 to as far as it is written down (the parser's ``refs`` module finds them): the
 identifiers that resolve to a known declaration by Lean's lookup rules, the
 constants that a notation declared in source stands for, and the fields
-accessed on a term whose type is written. Anonymous instances are skipped
-because their names come from the elaborated type, and names that attributes
-such as ``to_additive`` derive by rule are left out unless requested, because
-they are guesses.
+accessed on a term whose type is written. With ``ParseSettings.derive_names``
+the parser also names anonymous instances, and adds the default lemmas of
+``simps`` attributes, from types it elaborates from source. Each name has a
+confidence (``name_confidence``): ``exact`` when the source settles it,
+``approximate`` when a naming rule such as that of ``to_additive`` guessed it,
+``low`` when the guess is often wrong. ``ParseSettings.min_name_confidence``
+decides which are stored; by default only exact names are.
 Install the parser with ``pip install ./src/lean_explore/parser/crates/lean-source-py``.
 """
 
 import importlib
 import logging
+from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 from types import ModuleType
@@ -26,6 +30,7 @@ from typing import Any
 
 from lean_explore.extract.docgen.lean_source import select_source_lines
 from lean_explore.extract.packages.config import PackageConfig
+from lean_explore.extract.settings import ParseSettings
 from lean_explore.extract.source.context import context_source_files
 from lean_explore.extract.source.fetch import read_commit, source_directory
 from lean_explore.extract.source.statement_context import (
@@ -153,24 +158,47 @@ def package_files(
     )
 
 
-def is_stored(declaration: dict[str, Any], include_approximate: bool) -> bool:
+def name_confidence(declaration: dict[str, Any]) -> str:
+    """Say how far the name of a parsed declaration can be trusted.
+
+    Args:
+        declaration: A declaration as ``lean_source_parser`` reports it.
+
+    Returns:
+        ``low`` when the parser marks the name ``low_confidence``,
+        ``approximate`` when it marks it ``approximate``, ``exact`` otherwise.
+    """
+    if declaration.get("low_confidence"):
+        return "low"
+    return "approximate" if declaration["approximate"] else "exact"
+
+
+def is_stored(
+    declaration: dict[str, Any],
+    include_approximate: bool = False,
+    include_low_confidence: bool = False,
+) -> bool:
     """Decide whether doc-gen4 extraction would store a parsed declaration.
 
     Args:
         declaration: A declaration as ``lean_source_parser`` reports it.
         include_approximate: Keep names that a naming rule derived.
+        include_low_confidence: With ``include_approximate``, also keep the
+            derived names whose guess is often wrong.
 
     Returns:
         False for unnamed, private and auxiliary declarations, generated
         ``.mk`` constructors and, unless requested, rule-derived names.
     """
     name = declaration["name"]
+    confidence = name_confidence(declaration)
     return not (
         name is None
         or name.endswith(".mk")
         or declaration["kind"] in _UNSTORED_KINDS
         or "private" in declaration["modifiers"]
-        or (declaration["approximate"] and not include_approximate)
+        or (confidence != "exact" and not include_approximate)
+        or (confidence == "low" and not include_low_confidence)
     )
 
 
@@ -187,6 +215,7 @@ def _to_declaration(
         source_text=select_source_lines(lines, start_line, end_line, path),
         source_link=f"{link_base}{declaration['file']}#L{start_line}-L{end_line}",
         dependencies=None,
+        name_confidence=name_confidence(declaration),
     )
 
 
@@ -194,7 +223,7 @@ def _stored_rows(
     path: Path,
     file_declarations: list[dict[str, Any]],
     link_base: str,
-    include_approximate: bool,
+    settings: ParseSettings,
     contexts: dict[int, StatementContext],
 ) -> list[tuple[Declaration, list[str]]]:
     """Build one file's stored rows, each with the names it refers to.
@@ -205,7 +234,9 @@ def _stored_rows(
     stored = [
         declaration
         for declaration in file_declarations
-        if declaration["name"] and is_stored(declaration, include_approximate)
+        if is_stored(
+            declaration, settings.include_approximate, settings.include_low_confidence
+        )
     ]
     if not stored:
         return []
@@ -218,6 +249,7 @@ def _stored_rows(
         if context is not None:
             row.statement_context = context.statement
             row.statement_note = context.note
+            row.statement_confidence = context.confidence
         rows.append((row, declaration["references"]))
     return rows
 
@@ -226,7 +258,7 @@ def _read_rows(
     paths: list[Path],
     source_root: Path,
     link_base: str,
-    include_approximate: bool,
+    settings: ParseSettings,
     known_names: Collection[str],
     context_paths: Sequence[Path],
 ) -> dict[str, tuple[Declaration, list[str]]]:
@@ -244,7 +276,8 @@ def _read_rows(
         context_paths=[str(path) for path in context_paths],
         references=True,
         known_names=list(known_names),
-        include_approximate=include_approximate,
+        include_approximate=settings.include_approximate,
+        derive_names=settings.derive_names,
     )
     contexts = statement_contexts(parser, paths, parsed, context_paths)
     rows: dict[str, tuple[Declaration, list[str]]] = {}
@@ -252,7 +285,7 @@ def _read_rows(
         paths, parsed, contexts, strict=True
     ):
         for row in _stored_rows(
-            path, file_declarations, link_base, include_approximate, file_contexts
+            path, file_declarations, link_base, settings, file_contexts
         ):
             # A name declared twice keeps its first declaration.
             rows.setdefault(row[0].name, row)
@@ -285,7 +318,7 @@ def parse_package_sources(
     source_root: Path,
     link_base: str,
     include_module: Callable[[str], bool],
-    include_approximate: bool = False,
+    settings: ParseSettings | None = None,
     known_names: Collection[str] = (),
     context_paths: Sequence[Path] = (),
 ) -> list[Declaration]:
@@ -295,9 +328,10 @@ def parse_package_sources(
         source_root: Root of the package's repository checkout.
         link_base: URL prefix for source links, from ``source_link_base``.
         include_module: Predicate selecting the package's modules.
-        include_approximate: Also keep names that a naming rule derived, such
-            as ``to_additive`` translations without a written name. They are
-            guesses and can name declarations that do not exist.
+        settings: Whether to derive names, and the least trusted names to
+            keep. Names below ``exact``, such as ``to_additive`` translations
+            without a written name, are guesses and can name declarations
+            that do not exist. Defaults to ``ParseSettings()``.
         known_names: Names of declarations outside the package, such as those
             of its dependencies, that its signatures can refer to.
         context_paths: Lean source files outside the package: those of Lean
@@ -310,13 +344,20 @@ def parse_package_sources(
     Returns:
         One row per stored declaration name, in file order.
     """
+    settings = settings or ParseSettings()
     paths = package_files(source_root, include_module)
     known_names = frozenset(known_names)
     rows = _read_rows(
-        paths, source_root, link_base, include_approximate, known_names, context_paths
+        paths, source_root, link_base, settings, known_names, context_paths
     )
     _set_dependencies(rows, known_names)
-    logger.info("Parsed %d source files into %d declarations", len(paths), len(rows))
+    confidences = Counter(row.name_confidence for row, _ in rows.values())
+    logger.info(
+        "Parsed %d source files into %d declarations; names by confidence: %s",
+        len(paths),
+        len(rows),
+        ", ".join(f"{count} {level}" for level, count in sorted(confidences.items())),
+    )
     return [declaration for declaration, _ in rows.values()]
 
 
@@ -324,6 +365,7 @@ def extract_source_package(
     lean_root: Path,
     package_config: PackageConfig,
     known_names: Collection[str] = (),
+    settings: ParseSettings | None = None,
 ) -> list[Declaration]:
     """Extract a source package from its checkout under ``lean_root``.
 
@@ -332,6 +374,8 @@ def extract_source_package(
         package_config: Configuration of the package.
         known_names: Names of declarations extracted from other packages,
             which this package's signatures can refer to.
+        settings: Whether to derive names, and the least trusted names to
+            keep; see ``parse_package_sources``.
 
     Returns:
         The package's declarations, or an empty list if it was not fetched.
@@ -356,6 +400,7 @@ def extract_source_package(
         directory,
         link_base,
         package_config.should_include_module,
+        settings,
         known_names=known_names,
         context_paths=context_paths,
     )

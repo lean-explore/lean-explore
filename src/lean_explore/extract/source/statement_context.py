@@ -16,7 +16,7 @@ parser's ``statement`` module (``lean_source::statement``).
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -32,6 +32,10 @@ class StatementContext:
     note: str | None = None
     """How the declaration differs from the statement, when the statement is
     that of the declaration it is an alias of or is generated from."""
+
+    confidence: str | None = field(default=None, compare=False)
+    """``exact`` when Lean's rule decides each section variable on the text,
+    ``approximated`` when a heuristic decides some."""
 
 
 def statement_contexts(
@@ -62,11 +66,14 @@ def statement_contexts(
         [str(path) for path in paths],
         declarations=parsed,
         context_paths=[str(path) for path in context_paths],
+        structured=True,
     )
     return [
         {
-            index: StatementContext(statement, note)
-            for index, (statement, note) in file_contexts.items()
+            index: StatementContext(
+                context["statement"], context["note"], context["confidence"]
+            )
+            for index, context in file_contexts.items()
         }
         for file_contexts in written
     ]

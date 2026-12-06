@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from lean_explore.extract.docgen import parser as docgen_parser
 from lean_explore.extract.packages.config import ExtractionMethod, PackageConfig
+from lean_explore.extract.settings import ParseSettings
 from lean_explore.extract.source import reader
 from lean_explore.extract.source.fetch import read_commit
 from lean_explore.extract.source.reader import (
@@ -16,6 +17,7 @@ from lean_explore.extract.source.reader import (
     is_stored,
     lean_docstring,
     load_parser,
+    name_confidence,
     package_files,
     parse_package_sources,
     source_link_base,
@@ -50,6 +52,20 @@ instance instReprPoint : Repr Point := ⟨fun _ _ => "p"⟩
 theorem addOne_zero : addOne 0 = 1 := rfl
 
 example : True := trivial
+
+end Pkg
+"""
+
+
+DERIVED = """namespace Pkg
+
+class Default (α : Type) where
+  default : α
+
+structure Point where
+  x : Nat
+
+instance : Default Point := ⟨⟨0⟩⟩
 
 end Pkg
 """
@@ -125,6 +141,7 @@ def test_package_files_selects_package_modules(package):
         ({"kind": "where_decl"}, False),
         ({"modifiers": ["private"]}, False),
         ({"approximate": True}, True),
+        ({"approximate": True, "low_confidence": True}, False),
     ],
 )
 def test_is_stored(changes, stored):
@@ -142,6 +159,37 @@ def test_approximate_names_can_be_excluded():
     """Rule-derived names are dropped on request."""
     declaration = {"name": "Pkg.add", "kind": "theorem", "modifiers": []}
     assert not is_stored(declaration | {"approximate": True}, False)
+
+
+@pytest.mark.parametrize(
+    ("flags", "confidence", "stored_at"),
+    [
+        ({}, "exact", {"exact", "approximate", "low"}),
+        ({"approximate": True}, "approximate", {"approximate", "low"}),
+        ({"approximate": True, "low_confidence": True}, "low", {"low"}),
+    ],
+)
+def test_name_confidence_decides_storage(flags, confidence, stored_at):
+    """A name is stored at its own confidence level and the levels below."""
+    declaration = {
+        "name": "Pkg.instFoo",
+        "kind": "instance",
+        "modifiers": [],
+        "approximate": False,
+    } | flags
+    assert name_confidence(declaration) == confidence
+    for level in ("exact", "approximate", "low"):
+        settings = ParseSettings(min_name_confidence=level)
+        kept = is_stored(
+            declaration, settings.include_approximate, settings.include_low_confidence
+        )
+        assert kept is (level in stored_at)
+
+
+def test_unknown_name_confidence_is_rejected():
+    """The setting accepts only the parser's levels."""
+    with pytest.raises(ValueError, match="min_name_confidence"):
+        ParseSettings(min_name_confidence="certain")
 
 
 def test_missing_parser_has_install_hint(monkeypatch):
@@ -276,6 +324,47 @@ class TestParsePackageSources:
             "namespace Pkg\n/-- Adds one. -/\ndef addOne (n : Nat) : Nat := n + 1"
         )
         assert all(row.statement_note is None for row in rows.values())
+        assert {row.statement_confidence for row in rows.values()} == {"exact"}
+
+    def test_anonymous_instance_is_named_by_default(self, tmp_path):
+        """A derived instance name is stored with its confidence and statement."""
+        (tmp_path / "Pkg").mkdir()
+        (tmp_path / "Pkg" / "A.lean").write_text(DERIVED, encoding="utf-8")
+        rows = {d.name: d for d in parse_package_sources(tmp_path, BASE, _include_pkg)}
+
+        instance = rows["Pkg.instDefaultPoint"]
+        assert instance.name_confidence == "exact"
+        assert instance.statement_context == (
+            "namespace Pkg\ninstance : Default Point := ⟨⟨0⟩⟩"
+        )
+        assert instance.statement_note is None
+        assert instance.dependencies == ["Pkg.Default", "Pkg.Point"]
+
+        settings = ParseSettings(derive_names=False)
+        rows = {
+            d.name: d
+            for d in parse_package_sources(tmp_path, BASE, _include_pkg, settings)
+        }
+        assert "Pkg.instDefaultPoint" not in rows
+
+    def test_low_confidence_names_need_the_lowest_threshold(self, package):
+        """An instance of a class the parser cannot see is named with low confidence."""
+        by_level = {
+            level: {
+                row.name: row.name_confidence
+                for row in parse_package_sources(
+                    package,
+                    BASE,
+                    _include_pkg,
+                    ParseSettings(min_name_confidence=level),
+                )
+            }
+            for level in ("exact", "approximate", "low")
+        }
+
+        assert "Pkg.instPoint" not in by_level["exact"]
+        assert "Pkg.instPoint" not in by_level["approximate"]
+        assert by_level["low"]["Pkg.instPoint"] == "low"
 
 
 @pytest.mark.usefixtures("requires_parser")
