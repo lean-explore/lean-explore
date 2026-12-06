@@ -125,7 +125,10 @@ class CodexAppServerGenerator:
     async def _ensure_started(self) -> None:
         """Start the server if it is not running."""
         async with self._starting:
-            if self._process is not None and self._process.returncode is None:
+            # The reader ends when the server closes its output, which can
+            # be before the process itself is seen to have exited.
+            running = self._reader is not None and not self._reader.done()
+            if running and self._process is not None:
                 return
             await self.close()
             self._directory = tempfile.TemporaryDirectory()
