@@ -20,6 +20,10 @@ the body of a definition, and the names a signature refers to. Per module:
   references from the parser; an unmatched one (a constant that an attribute
   generates, or one the parser does not see) takes its source text and link
   from Lean's range, and its references from the constants its type mentions.
+  When that range lies in a declaration of the file, or in an ``attribute``
+  command naming one, the constant is shown as generated from it: its source
+  text and link are those of the declaration, the declaration is its first
+  reference, so its definition is quoted, and its note names it.
 - Declarations of the parser that are not indexed constants are dropped: a
   name an attribute was guessed to generate that Lean does not have, and a
   declaration whose constant is left out of the index.
@@ -44,6 +48,12 @@ from lean_explore.extract.environment.export import (
     Range,
     StatementExport,
     exclusions,
+)
+from lean_explore.extract.environment.generated import (
+    Parent,
+    Parents,
+    contains,
+    generated_note,
 )
 from lean_explore.extract.environment.report import Reconciliation
 from lean_explore.extract.environment.statement import (
@@ -183,10 +193,12 @@ def _row(
     constant: ExportedConstant,
     declaration: dict[str, Any] | None,
     link_base: str,
+    parent: Parent | None = None,
 ) -> Row:
     """Build the stored row of an indexed constant."""
     from lean_explore.extract.source.reader import lean_docstring
 
+    note = None
     if declaration is not None:
         start_line, _, end_line, _ = _lean_range(declaration)
         relative = declaration["file"]
@@ -201,6 +213,13 @@ def _row(
         source_doc = None
         references = list(constant.type_constants)
         body = None
+        if parent is not None:
+            parent_range = _lean_range(parent.declaration)
+            if contains(parent_range, constant.range):
+                start_line, _, end_line, _ = parent_range
+            parent_name = parent.declaration["name"]
+            references = [parent_name] + [r for r in references if r != parent_name]
+            note = generated_note(constant, parent)
     row = Declaration(
         name=constant.name,
         module=constant.module,
@@ -209,6 +228,7 @@ def _row(
         source_link=f"{link_base}{relative}#L{start_line}-L{end_line}",
         dependencies=None,
         statement_context=exact_statement(constant, body),
+        statement_note=note,
         statement_route=ENVIRONMENT_ROUTE,
     )
     return row, references
@@ -229,12 +249,15 @@ def _covered_rows(
     """
     authored = _authored(file.declarations)
     unnamed = _unnamed_instances(file.declarations)
+    row_names = {constant.name for constant in constants}
+    parents = Parents(file.declarations, file.lines, row_names)
     rows = []
     ordered = sorted(
         constants, key=lambda c: (c.range or (0, 0, 0, 0), c.kind != "instance")
     )
     for constant in ordered:
         declaration = authored.get(constant.name)
+        parent = None
         if declaration is not None:
             report.matched_by_name += 1
         elif constant.range is not None and constant.range in unnamed:
@@ -243,9 +266,12 @@ def _covered_rows(
             report.matched_by_range += 1
         else:
             report.export_only[constant.kind] += 1
+            parent = parents.find(constant)
+            if parent is not None:
+                report.with_parent[parent.found_by] += 1
         if constant.disambiguation:
             report.disambiguated[constant.disambiguation] += 1
-        rows.append(_row(file, constant, declaration, link_base))
+        rows.append(_row(file, constant, declaration, link_base, parent))
     return rows
 
 

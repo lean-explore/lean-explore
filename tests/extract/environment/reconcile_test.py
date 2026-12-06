@@ -170,17 +170,6 @@ def test_unnamed_instance_is_matched_by_range(source_file):
     assert instance.source_link.endswith("#L5-L5")
 
 
-def test_generated_constant_takes_lean_range_and_type_constants(source_file):
-    """A constant the parser does not have is built from the export alone."""
-    rows, _ = _reconcile(source_file, CONSTANTS)
-    by_name = {row.name: (row, references) for row, references in rows}
-
-    row, references = by_name["M.b_real"]
-    assert row.source_text == "@[gen] theorem b : True := trivial"
-    assert row.source_link.endswith("#L7-L7")
-    assert references == ["M.a"]
-
-
 def test_repeated_name_keeps_the_first_constant(source_file, caplog):
     """A name listed by two modules has one row, from the first of them."""
     again = constant("M.a", module="N", range=(3, 0, 3, 27), signature="M.a : False")

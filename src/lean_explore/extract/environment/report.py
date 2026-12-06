@@ -26,6 +26,10 @@ class Reconciliation:
     dropped: Counter[str] = field(default_factory=Counter)
     """Parser declarations without an indexed constant, by reason."""
 
+    with_parent: Counter[str] = field(default_factory=Counter)
+    """Rows from the export alone shown as generated from a declaration of
+    the file, by how that declaration was found."""
+
     missing_files: int = 0
     """Indexed constants of covered modules without a source file."""
 
@@ -58,6 +62,13 @@ class Reconciliation:
             sum(self.export_only.values()),
             ", ".join(f"{k} {v}" for k, v in self.export_only.most_common()),
         )
+        if self.with_parent:
+            logger.info(
+                "Rows from the export alone shown with the declaration that "
+                "generates them: %d (%s)",
+                sum(self.with_parent.values()),
+                ", ".join(f"{k} {v}" for k, v in self.with_parent.most_common()),
+            )
         if self.disambiguated:
             logger.info(
                 "Signatures printed again to tell apart parts that print the "

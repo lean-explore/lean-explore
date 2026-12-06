@@ -60,7 +60,25 @@ def test_constants_the_parser_cannot_name(rows):
     assert rows["Pkg.Point.ext_iff"].statement_context == (
         "theorem Pkg.Point.ext_iff {x y : Pkg.Point} : x = y ↔ x.x = y.x ∧ x.y = y.y"
     )
-    assert rows["Pkg.Point.ext_iff"].source_link == f"{LINK_BASE}Pkg/Basic.lean#L11-L11"
+
+
+def test_generated_constants_name_the_declaration_they_come_from(rows):
+    """A constant an attribute or clause generates is shown with its declaration."""
+    ext_iff = rows["Pkg.Point.ext_iff"]
+    derived = rows["Pkg.instReprPoint"]
+
+    assert ext_iff.source_link == f"{LINK_BASE}Pkg/Basic.lean#L10-L15"
+    assert ext_iff.source_text.startswith("/-- A point of the plane")
+    assert ext_iff.dependencies == ["Pkg.Point"]
+    assert ext_iff.statement_note == (
+        "`Pkg.Point.ext_iff` is generated from `Pkg.Point` by `ext`, "
+        "and the statement shown is that of `Pkg.Point.ext_iff`."
+    )
+    assert derived.statement_note == (
+        "`Pkg.instReprPoint` is generated from `Pkg.Point` by `deriving Repr`, "
+        "and the statement shown is that of `Pkg.instReprPoint`."
+    )
+    assert rows["Pkg.Point"].statement_note is None
 
 
 def test_ambiguous_statement_is_shown_disambiguated(rows):
