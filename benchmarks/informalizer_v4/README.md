@@ -1,70 +1,227 @@
 # Informalizer V4 benchmark
 
-Measures how often each informalizer arm (input route, model, reasoning effort, group size) describes a Mathlib declaration wrongly, and what it costs. [DESIGN.md](DESIGN.md) gives the statistics, tiers and grading.
+Measures how often each informalizer arm (input route, model, reasoning effort, group size) describes a Mathlib declaration wrongly, and what it costs. [DESIGN.md](DESIGN.md) gives the statistics, tiers, grading and spending rules.
 
-Run every command from the repository root with the project's dependencies installed. Commands that only count or check (`fixture`, `sample`, `dry-run`, `estimate`, `analyze`, `report`, `audit`, `review-export`, `review-fold`, `stats`, `seeds`) send nothing. `generate` and `grade` send paid requests, and they refuse to start until the checks under [Before any paid command](#before-any-paid-command) pass.
+This file is the runbook. Each step gives the commands, the result to expect and the signs of failure. Commands that only count or check (`fixture`, `sample`, `dry-run`, `estimate`, `analyze`, `report`, `audit`, `review-export`, `review-fold`, `stats`, `seeds`) send no request. `generate` and `grade` send paid requests and refuse to start until every check in [step 4](#4-pilot-confirm-and-launch) passes.
 
-## Inputs
+## 1. Prerequisites
 
-- A V4 parser-route database, built without `--statement-export`.
-- A V4 exact-route database, built with `--statement-export mathlib=FILE`.
-- The exporter's file from that build, used as the grading reference.
-- The findings folder of the ground-truth input comparison (one JSON Lines file per category), for `--input-status`.
-- Optionally the current main branch's database, for the `main` arms.
+- A Linux or macOS shell (WSL 2 works), git, [uv](https://docs.astral.sh/uv/), a Rust toolchain (`cargo`) for the parser bindings, and [elan](https://github.com/leanprover/elan).
+- A Mathlib checkout at the commit to extract, with its build in place (`lake exe cache get` in the checkout downloads it; nothing needs compiling). The figures quoted below are for Mathlib commit `aae61ae` with Lean v4.32.0.
+- About 10 GB of free memory for the Lean steps, 5 GB of disk for the inputs, and about 0.5 GB per arm in a run root, which keeps a working copy of the input database for each arm.
+- For paid steps: an OpenRouter key, used by the DeepSeek arms and by both grading stages, and the Codex command-line tool on `PATH` and signed in (`codex login`), used by the Terra arms. Terra runs through a subscription plan, whose terms on automated use should be checked before those arms run.
 
-The token counter defaults to `Qwen/Qwen3-Embedding-0.6B` from the local Hugging Face cache; set `HF_HUB_OFFLINE=1` so nothing is downloaded, or pass `--tokenizer chars` for a rough count without it.
+Keys live in environment variables of the shell that runs the commands, never in a file. Nothing in the benchmark reads a key from a file, and none is written to a run root. Read the key without echoing it or leaving it in the shell history:
+
+```sh
+read -rs OPENROUTER_API_KEY && export OPENROUTER_API_KEY
+```
+
+### 1.1 Install
+
+From the repository root, at the commit to run:
+
+```sh
+uv venv --python 3.12 .venv
+. .venv/bin/activate
+uv pip install -e . pytest pytest-asyncio tokenizers huggingface_hub
+uv pip install ./src/lean_explore/parser/crates/lean-source-py
+hf download Qwen/Qwen3-Embedding-0.6B tokenizer.json
+python -m pytest -q benchmarks/informalizer_v4/tests
+```
+
+Expected: the second install compiles the parser bindings with `cargo`, which takes a few minutes; `hf download` prints a path in the Hugging Face cache; the tests end with `107 passed`. The benchmark counts tokens with that cached tokenizer and never downloads it.
+
+Failure: a `maturin` or `cargo` error means the Rust toolchain is missing. A later warning `Tokenizer Qwen/Qwen3-Embedding-0.6B unavailable` means the tokenizer is not cached; commands then count 3.2 characters per token and the estimates are rougher.
+
+### 1.2 Configuration
+
+The configuration is committed in `benchmarks/informalizer_v4/config/`:
+
+| file | contents |
+|---|---|
+| `arms.json` | generation models, output caps per declaration and effort, provider pins, and the arm matrix (21 arms) |
+| `assumptions.json` | output and reasoning tokens assumed per declaration and per grading request, until a pilot measures them |
+| `grading.json` | the two grading stages, their output caps and provider pins, votes, audit share and packet limits |
+| `prices.json` | dollars per million tokens, billing type and the confirmation status |
+| `tiers.json` | the target, the population, the three tiers and the pilot's default arms |
+| `tiers.fixture.json` | the same tiers at fixture scale |
+
+```sh
+ls benchmarks/informalizer_v4/config
+```
+
+Expected: the six files above. Failure: a command that stops with `lacks grading.json, prices.json` names the files that are missing.
+
+## 2. Build the inputs from Mathlib
+
+Run every command of this step in one shell, with the virtual environment active, starting from the repository root. Set the paths first:
+
+```sh
+REPO=$PWD
+MATHLIB=/path/to/mathlib4      # the Mathlib checkout, with its build
+W=/path/to/inputs              # a work directory outside the repository
+TOOLCHAIN=$(cut -d: -f2 "$MATHLIB/lean-toolchain")
+mkdir -p "$W"
+```
+
+### 2.1 Package sources
+
+The extraction reads each package from `$LEAN_EXPLORE_PACKAGES_ROOT/<package>/source`, which has to be a git checkout. Mathlib and Batteries come from the Mathlib checkout, and core comes from the Lean repository at the tag of Mathlib's toolchain:
+
+```sh
+P=$W/packages
+mkdir -p "$P/mathlib" "$P/batteries" "$P/lean"
+ln -sfn "$MATHLIB" "$P/mathlib/source"
+ln -sfn "$MATHLIB/.lake/packages/batteries" "$P/batteries/source"
+git clone --quiet --depth 1 --branch "$TOOLCHAIN" https://github.com/leanprover/lean4 "$P/lean/source"
+export LEAN_EXPLORE_PACKAGES_ROOT=$P
+ls "$P/lean/source/src/Init.lean" "$P/batteries/source/Batteries.lean" "$P/mathlib/source/Mathlib.lean"
+```
+
+Expected: `ls` lists the three files. Failure: `Remote branch ... not found` means the toolchain tag is spelled differently; check `$MATHLIB/lean-toolchain`.
+
+### 2.2 Export the exact statements (about 25 minutes, 8 GB)
+
+```sh
+cd "$MATHLIB"
+python -m lean_explore.extract.environment.scopes . "$W/mathlib-scopes.jsonl" Mathlib
+lake env lean --run "$REPO/lean/ExportStatements.lean" "$W/mathlib.jsonl" Mathlib --scopes "$W/mathlib-scopes.jsonl"
+cd "$REPO"
+```
+
+Expected: the export's last line on standard error starts `ExportStatements: 566371 constants from 8265 modules` and reports `796 repeated names left out` (at `aae61ae`). `$W/mathlib.jsonl` is the exact route's input and the graders' reference.
+
+Failure: an error about a missing `.olean` file means the build is incomplete; run `lake exe cache get` in the checkout and export again.
+
+### 2.3 Parse both routes (about 5 minutes and 6 GB each)
+
+```sh
+LEAN_EXPLORE_DATA_DIR=$W/parser python -m lean_explore.extract --parse-docs
+LEAN_EXPLORE_DATA_DIR=$W/exact python -m lean_explore.extract --parse-docs --statement-export mathlib="$W/mathlib.jsonl"
+PARSER_DB=$(ls "$W"/parser/*/lean_explore.db | tail -n 1)
+EXACT_DB=$(ls "$W"/exact/*/lean_explore.db | tail -n 1)
+```
+
+Expected: each run ends with `Pipeline completed successfully!`. At `aae61ae` the parser run logs `Parsed 8265 source files into 247891 declarations` for Mathlib, and the exact run logs `Fallback to reconstructed statements: 0 rows from 0 modules` and `Parsed 8265 source files into 304125 declarations`. The warnings `No sources found for physlean` (and for `flt`, `formal-conjectures` and `cslib`) are expected: those packages are not part of the benchmark.
+
+Failure: a `STALE BUILD` warning, or fallback rows above zero, means part of the build does not match the checkout. Those declarations keep parser-route statements on the exact route; the benchmark records each declaration's route, so the run can go on, but the warning goes into the results sent back.
+
+### 2.4 Label the parser-route inputs (about 12 minutes, 9 GB)
+
+A comparison of the parser route's statements with the ones Lean elaborates says which parser-route inputs are wrong. It runs on the same code as the parser database, so it has to be repeated whenever that code changes:
+
+```sh
+V=$REPO/src/lean_explore/parser/validation
+cd "$MATHLIB"
+lake env lean --run "$V/DumpStatements.lean" "$W/statements.jsonl" Mathlib Mathlib 12 "$W/other-names.txt"
+cd "$REPO"
+python "$V/compare_statements.py" contexts "$P" "$W/contexts" --known-names "$W/other-names.txt"
+python "$V/compare_statements.py" compare "$W/statements.jsonl" "$W/compare" --contexts "$W/contexts"
+FINDINGS=$W/compare/mismatches
+ls "$FINDINGS" | head
+```
+
+Expected: the dump's first line on standard error gives the number of constants and of constants with errors; the compare stage writes `$W/compare/metrics.json` and one JSON Lines file per category in `$FINDINGS`, `lean-additions.jsonl` among them.
+
+Failure: an empty or missing `$FINDINGS`.
+
+### 2.5 Command prefix
 
 ```sh
 B="python -m benchmarks.informalizer_v4"
-IN="--db parser=$PARSER_DB --db exact=$EXACT_DB --reference $EXPORT_FILE --input-status $FINDINGS_DIR"
+IN="--db parser=$PARSER_DB --db exact=$EXACT_DB --reference $W/mathlib.jsonl --input-status $FINDINGS"
 ```
 
-## Step 1: the first paid arm alone
+The `main` arms need the current main branch's database as well (`--db main=FILE`). They run only when it is given, and no tier needs them.
 
-The first paid run is DeepSeek Flash 1017 at reasoning effort high, through OpenRouter, on the V4 exact-route inputs, on the pilot tier: arm `exact__deepseek-flash-1017__high__g8`. Its parser-route twin is `parser__deepseek-flash-1017__high__g8`; either can be launched alone with `--arms`.
+## 3. Pilot: sample and dry run (no requests)
 
 ```sh
-RUN="--run-root runs/first-arm-pilot --arms exact__deepseek-flash-1017__high__g8"
+RUN="--run-root runs/pilot"
 $B sample --tier pilot $IN $RUN
 $B dry-run $IN $RUN
 ```
 
-With `--arms`, the plan, its caps and its confirmation cover this arm and the two grading stages only. The dry run prints the arm's generation line, with input, visible output and reasoning in separate token and dollar columns; the grading stages; the price entry charged to each account; and a cap table with a cap for the arm, one per grading stage, and the run total. Each request reserves the most it can cost, its prompt bytes as input tokens plus its output cap at the output price, and a request whose reservation would pass its account's cap is not sent. A request that costs more than its reservation, or an OpenRouter response from a provider other than the pinned one, stops the run.
+Expected: `sample` prints JSON with `"tier": "pilot"`, `"files": 26` and at least 700 graded declarations, and freezes the sample in `runs/pilot/sample.json`. `dry-run` prints the token counter's name and the prices' date and status, then:
 
-Production sends effort high to OpenRouter as `"reasoning": {"effort": "high"}` in the body of a synchronous chat completion. The pipeline has no batch route, so the dry run charges the synchronous list price in `config/prices.json`: $0.14 input and $0.42 output per million tokens for this model, not yet confirmed. Reasoning tokens are charged at the output price. DESIGN.md shows what a batch price would imply.
+- a generation table with one row per arm, in launch order: `exact__deepseek-flash-1017__high__g8`, `exact__terra__none__g8`, `exact__terra__low__g8`, `exact__terra__high__g8`; its columns give requests, prompt, visible and reasoning tokens, and the dollars of each;
+- a grading table, one row per stage and a total;
+- the price entry charged to each account, with its billing type;
+- the spending caps: per arm and per grading stage, its estimate, the reasoning share, the output cap, the largest request's reservation and the cap, then a `run` row;
+- a last line `Overall cap $N. Plan id <16 hexadecimal digits>`.
 
-Then confirm the prices: check each price in `config/prices.json` against the provider, update `as_of` and `source`, and set `"status": "confirmed"`. The prices are part of the plan, so the dry run has to run again and prints a new plan id. Then launch:
+Without `--arms`, `dry-run` plans the tier's list from `tiers.json`, and `generate` and `grade` later run the plan's arms in that order, so DeepSeek at high effort sends the first paid requests. To run it alone first, add `--arms exact__deepseek-flash-1017__high__g8` to `dry-run`, `generate` and `grade`, then plan the rest with a new dry run without `--arms`. A dry run in a run root that already holds generated arms has to plan them again; it refuses a list that leaves one out.
+
+Failure: exit status 2 and a line starting `Stopped:` that names the problem.
+
+### What the estimate assumes
+
+Until a pilot measures them, output tokens come from `config/assumptions.json`:
+
+| model | effort | visible tokens per declaration | reasoning tokens per declaration | request overhead |
+|---|---|---|---|---|
+| DeepSeek Flash 1017 | none | 180 | 0 | 0 |
+| DeepSeek Flash 1017 | low, high | 180 | 1,400 | 0 |
+| Terra | none | 180 | 0 | 3,000 tokens per request |
+| Terra | low | 180 | 300 | 3,000 tokens per request |
+| Terra | high | 180 | 2,000 | 3,000 tokens per request |
+
+The DeepSeek figure was measured on a sample of Mathlib declarations, where reasoning did not get shorter at lower effort and was about three quarters of the bill. The Terra figures and the Codex request overhead (the tool's own context) are guesses. Each grading request is assumed to produce 220 visible and 700 reasoning tokens in the first pass and 350 and 2,500 in the reviewer, with 12% of descriptions flagged and 40% of reviews escalated. Reasoning tokens are priced as output tokens.
+
+Every request carries an output cap that bounds reasoning and answer together: per declaration, 1,024 tokens at effort none, 2,048 at Terra's low, 8,192 at Terra's high and 4,096 at DeepSeek's low and high, times the group size; 8,192 for a first-pass request and 16,384 for a review. OpenRouter receives the cap as `max_tokens`. Codex cannot limit a turn, so for Terra the cap is reserved but not enforced.
+
+## 4. Pilot: confirm and launch
+
+1. Check each price in `config/prices.json` against the provider's current page, update `as_of` and `source`, and set `"status": "confirmed"`.
+2. Run `$B dry-run $IN $RUN` again. The prices are part of the plan, so it prints a new plan id.
+3. Export the key and the confirmation, then launch:
 
 ```sh
-$B dry-run $IN $RUN
-export OPENROUTER_API_KEY=...                    # grading also uses OpenRouter
+read -rs OPENROUTER_API_KEY && export OPENROUTER_API_KEY
 export INFORMALIZER_BENCH_CONFIRM=<plan id printed by the last dry run>
 $B generate $IN $RUN
 $B grade $IN $RUN
-$B analyze $IN $RUN
-$B report $IN $RUN                                # writes report.md
-$B audit $IN $RUN
-$B review-export $IN $RUN                         # blind sheet for a human reviewer
-$B review-fold $IN $RUN --marks runs/first-arm-pilot/review/marks.csv
 ```
 
-`analyze` writes the measured visible and reasoning tokens per declaration as `measured_assumptions`. Copy them into `config/assumptions.json` before planning the next step.
+Before anything is sent, a paid command checks that `prices.json` is confirmed, that `plan.json` matches the current sample, configuration, prices, databases and reference, that `INFORMALIZER_BENCH_CONFIRM` equals the plan id, that every account has a finite cap, that every OpenRouter role has an output cap and a provider pin, and that `OPENROUTER_API_KEY` is set. A failed check stops the command with exit status 2 and a `Stopped:` line, and nothing is sent.
 
-## Step 2: the other arms on the pilot
+Expected: `generate` prints one JSON summary per arm, with `"stopped_by": null`, `described_targets` equal or close to `targets`, and few `failed_calls`. `grade` prints the number of items, flagged items and audited items, and an empty `skipped_incomplete_arms`.
 
-Later arms can join the same run root. The new dry run's `--arms` names every arm already generated there as well as the new ones, for example `--arms exact__deepseek-flash-1017__high__g8,exact__terra__none__g8`; the dry run refuses a list that leaves out a generated arm, since `grade` grades every finished arm and needs each one in the plan. It writes a new plan and caps, and prompts already in a journal are answered from it at no cost. Leave out `--arms` to run all 17 arms; add `--db main=$MAIN_DB` for the `main` arms. Arms that run through a subscription plan (the `codex-server` provider) may be subject to that plan's terms on automated use, which should be checked before they run.
+Failure: a summary whose `stopped_by` is set means a cap, a refused request or a response from an unpinned provider stopped that arm; see [Resume](#resume). An arm stopped part way is not graded until it finishes.
 
-## Step 3: screening
+### Analyze, report and audit
 
 ```sh
-RUN="--run-root runs/screening --arms <arms kept after the pilot>"
+$B analyze $IN $RUN
+$B report $IN $RUN
+$B audit $IN $RUN
+```
+
+Expected: `report` prints `Report written to runs/pilot/report.md`; `audit` prints JSON with `"ok": true` after recomputing the sample, the prompts, each arm's generation, the grading and the analysis from the saved evidence, without sending anything. Failure: `audit` exits with status 1 and prints the check that differs.
+
+### Re-estimate the next tiers from the pilot
+
+```sh
+$B estimate $IN --arms <arms to estimate, comma-separated> --measured-from runs/pilot --out runs/pilot-estimate
+cp runs/pilot-estimate/assumptions-measured.json benchmarks/informalizer_v4/config/assumptions.json
+```
+
+`estimate` reads the pilot's journals and writes `assumptions-measured.json`: `assumptions.json` with the measured visible and reasoning tokens per generated declaration for each model and effort, the request overhead (the provider's prompt tokens per request less the same prompts counted here, never below zero), the tokens per grading request, and the flag and escalation rates. It then estimates every tier from those figures. Arms the pilot did not finish are left out. Copying the file over `config/assumptions.json` makes the next dry runs use it; the change goes into the results sent back.
+
+Expected: a table of the measured figures beside the assumed ones, then generation and grading tables for each tier, measured on the inputs and projected to all of Mathlib; `runs/pilot-estimate/estimate-tiers.json` holds the same figures. Counting the certification tier's prompts takes a while, since it runs production offline on about 250,000 declarations for each input route and group size.
+
+## 5. Screening
+
+```sh
+RUN="--run-root runs/screening --arms <arms kept after the pilot, comma-separated>"
 $B sample --tier screening $IN $RUN
 $B dry-run $IN $RUN
 ```
 
-Then the same confirm and launch sequence. The screening tier fixes 800 wrong-input, 200 additions and 1,000 exact-input declarations, so it needs `--input-status`. `--through N` limits generation and grading to the first `N` graded declarations of the sample for staged spending.
+Then confirm and launch as in step 4, with the new plan id. Screening has no default arm list: without `--arms`, it would plan every arm whose database is given, so always name the arms. It fixes 800 wrong-input, 200 additions and 1,000 exact-input declarations, so it needs `--input-status`. `--through N` limits generation and grading to the first `N` graded declarations of the sample, for spending in stages; give the same `--through` to `dry-run`, `generate` and `grade`.
 
-## Step 4: certification
+## 6. Certification
 
 ```sh
 RUN="--run-root runs/certification --arms <arm to certify>"
@@ -72,45 +229,61 @@ $B sample --tier certification $IN $RUN
 $B dry-run $IN $RUN --through 32188
 ```
 
-Pass the same `--through 32188` to `generate` and `grade` for the first look, then analyze. Continue to 57,737 with a new dry run only when the report's status is `continue`.
+Pass the same `--through 32188` to `generate` and `grade` for the first look, then analyze and report. Continue to 57,737 declarations, with a new dry run without `--through`, only when the report's status for the arm is `continue`.
 
-## Before any paid command
+## Resume
 
-1. `config/prices.json` has `"status": "confirmed"`.
-2. `plan.json` in the run root comes from a dry run over the current sample, configuration, prices, databases and reference.
-3. `INFORMALIZER_BENCH_CONFIRM` equals that plan's id.
+A run that stops part way keeps everything it journaled. To resume it, run `dry-run` again on the same run root, export the new plan id as `INFORMALIZER_BENCH_CONFIRM`, and run the same `generate` or `grade` again. Answers already in the journals are reused at no cost; only the missing requests are sent. A request that started and never finished is charged its full reservation.
 
-A failed check stops the command with exit status 2 before anything is sent. A cap reached during a run stops the run and keeps what it has; a new dry run with a higher `--cap-headroom` and a new confirmation resumes it from the journals.
+- A cap stopped the run (`SpendCapReached` in `stopped_by` or in the `Stopped:` line): run the new dry run with a larger `--cap-headroom` (default 1.5).
+- The process was interrupted, or the connection dropped: resume as above. Transient provider errors (rate limits, server errors, timeouts) are retried with backoff and do not count against a prompt's attempts.
+- `ProviderMismatch`: a response came from a provider other than the pinned one. Its answer was discarded and its cost recorded. Report it rather than changing the pin.
+- `SpendBoundBroken`: a request cost more than it reserved, which only a wrong price or a provider that ignores the output cap can cause. Report it before resuming.
+- `.paid-run.lock exists`: another command is running on the same run root. Remove the file only after checking that no benchmark process is running.
+
+## Results
+
+Everything lands in the run root:
+
+| path | contents |
+|---|---|
+| `sample.json` | the frozen sample |
+| `estimate.json`, `plan.json` | the last dry run's estimate, caps and plan id |
+| `run_mode.json` | whether the run root is paid or offline |
+| `generation/<arm>/` | the journal (`journal.jsonl`, `prompts.jsonl`), descriptions, diagnostics and `summary.json`; `work/` holds a working copy of the database |
+| `grading/` | items, assignments, outcomes and one journal per stage |
+| `analysis.json`, `report.md` | per-arm results, comparisons and costs |
+| `audit.json` | the offline recomputation |
+
+### Reading the report
+
+`report.md` opens with the tier, the sample's digest, the target (at most 0.01% wrong at 95% confidence) and the prices' date and status. An `Incomplete arms` section lists arms whose generation stopped; they are left out of every table. The arm table gives, per arm, the graded declarations, the wrong, incomplete and unresolved or undescribed counts, the wrong rate and its exact 95% upper bound, the file-bootstrap bound for samples of whole files, the weighted figures for tiers with fixed input labels, the error upper bound that the status certifies against, the bound allowing for first-pass misses, the status, and dollars per 1,000 descriptions, the reasoning share and the projection for all of Mathlib. The status reads `futile: the target is ruled out` on any tier once 500 declarations are graded and the target is excluded; otherwise `within target` or `not ruled out` on the pilot and screening, and `continue`, `certified at N`, `cannot certify` or `undecided: the unresolved items decide it` on certification. `no data` means nothing was graded. Later sections compare wrong inputs with wrong descriptions, list the arms no other arm beats on both wrong rate and cost, test whether reasoning matters less with exact inputs, and give the graders' recall on the seeded gold errors and the grading cost.
+
+A pilot of 26 files can rule an arm out and measure costs, but it cannot show a wrong rate as low as the target; see DESIGN.md.
+
+### What to send back
+
+```sh
+git rev-parse HEAD > runs/commit.txt
+git diff -- benchmarks/informalizer_v4/config > runs/config.diff
+tar --exclude='*/work' --exclude='*/dry-run' --exclude='*/scratch' -czf results.tar.gz runs
+```
+
+Send `results.tar.gz`, which holds every run root without the working databases, the estimate directories, the commit and any change to the configuration, together with the terminal output of each command and any `STALE BUILD` or fallback count from step 2.3. The archive holds prompts and descriptions and no key.
 
 ## Offline fixture
 
-The fixture builds three small databases, a stand-in reference and stand-in findings from a few Mathlib source files, without Lean, and runs the whole flow with the offline provider:
+The fixture builds three small databases, a stand-in reference and stand-in labels from a few Mathlib source files, without Lean, and runs the whole flow with the offline provider. Its grades exercise the flow and measure nothing.
 
 ```sh
 F=fixture-out
-$B fixture --mathlib $MATHLIB_CHECKOUT --out $F
+$B fixture --mathlib "$MATHLIB" --out $F
 FIX="--tiers benchmarks/informalizer_v4/config/tiers.fixture.json --db parser=$F/parser.db --db exact=$F/exact.db --db main=$F/main.db --reference $F/reference.jsonl --input-status $F/input-status.jsonl --run-root runs/fixture"
 $B sample --tier screening $FIX
 $B dry-run $FIX
 $B generate --provider-override fake $FIX
 $B grade --provider-override fake $FIX
 $B analyze $FIX && $B report $FIX && $B audit $FIX
-$B estimate $FIX --project-tiers benchmarks/informalizer_v4/config/tiers.json --out estimate-out
 ```
 
-Fixture grades exercise the flow and measure nothing. The tests run the same flow on smaller data: `python -m pytest benchmarks/informalizer_v4/tests`.
-
-## Configuration
-
-| file | contents |
-|---|---|
-| `config/arms.json` | generation models and the arm matrix |
-| `config/assumptions.json` | output and reasoning tokens assumed per declaration and per grading request, until a pilot measures them |
-| `config/grading.json` | the two grading stages, votes, audit share and packet limits |
-| `config/prices.json` | dollars per million tokens and the confirmation status |
-| `config/tiers.json` | the target, the population and the three tiers |
-| `config/tiers.fixture.json` | the same tiers at fixture scale |
-
-## Files in a run root
-
-`sample.json` (frozen sample), `estimate.json` and `plan.json` (dry run), `run_mode.json` (offline or paid), `generation/<arm>/` (journal and descriptions), `grading/` (items, outcomes, assignments and journals), `analysis.json`, `report.md`, `audit.json`, `review/` and `review-key.json`.
+Offline runs and paid runs never share a run root.
