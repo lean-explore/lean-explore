@@ -3417,7 +3417,9 @@ impl<'a> Reader<'a> {
     /// type, named as for a `deriving` clause in the current namespace, with the type as its
     /// range and, when the file declares the type before the command, the type as its parent.
     /// A class or a type with arguments, or one that may stand for a namespace prefix, gives
-    /// an approximate name.
+    /// an approximate name. So does a type the file does not declare: when the class and the
+    /// type both come from other projects, Lean adds the project's suffix, as in
+    /// `instFromJsonPUnit_mathlib`.
     fn deriving_command(&mut self, p: usize, e: usize) {
         let toks = self.toks;
         if !self.ident_is(p, b"instance") {
@@ -3480,7 +3482,8 @@ impl<'a> Reader<'a> {
                 let (class_part, class_unsure) = part(self.text(c));
                 let short = format!("inst{class_part}{type_part}");
                 let name = self.qualify(&short);
-                let approximate = type_arguments || class_arguments || type_unsure || class_unsure;
+                let approximate =
+                    type_arguments || class_arguments || type_unsure || class_unsure || !declared;
                 self.push(Decl {
                     kind: DeclKind::Instance,
                     name: Some(name),

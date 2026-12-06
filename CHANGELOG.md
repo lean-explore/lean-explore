@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Statement contexts follow Lean's rules for section variables more closely: comments, universe names, bound names, field labels and the letters of notation tokens are not mentions; own binders and later `variable` commands hide earlier variables; `include` and `omit` apply to theorems only; a notation the file declares stands for its expansion where it is in force; constructors are shown under their type's header. Instances whose class has `outParam`s and variables whose type is a class are approximated from the classes of the project and its dependencies. Measured on Mathlib against the variables Lean records, 96.7% of stored declarations get exactly Lean's variables, up from 87.1%.
 - `parse_files` and `lean-source` read the same files again against the rest of the project, by one rule (`Parsed::needs_project`); each had missed some files the other read again.
 - The instances of a `deriving instance` command for a type the file declares are shown with that type's statement.
+- `lean-source` marks the instances of a `deriving instance` command approximate when the file does not declare the type, since Lean adds the project's suffix when the class and the type both come from other projects.
 - `lean-source` no longer marks `reassoc` and `elementwise` names approximate, and it looks up the target of an `attribute` command among the declarations of the file before taking it in the current namespace.
 
 ### Fixed

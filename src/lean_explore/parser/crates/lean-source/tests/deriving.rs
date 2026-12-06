@@ -132,10 +132,32 @@ end NNReal
     assert_eq!(
         names,
         [
-            found("NNReal.instLinearOrder", false, "NNReal"),
+            found("NNReal.instLinearOrder", true, "NNReal"),
             found("NNReal.instModule", true, "NNReal"),
-            found("NNReal.instLinearOrderENat", false, "ENat"),
+            found("NNReal.instLinearOrderENat", true, "ENat"),
             found("NNReal.instModuleENat", true, "ENat"),
+        ]
+    );
+}
+
+#[test]
+fn a_deriving_command_is_exact_only_for_a_type_the_file_declares() {
+    let names = derived(
+        "namespace Lean
+
+structure Point where
+  x : Nat
+
+deriving instance FromJson for Point, PUnit
+
+end Lean
+",
+    );
+    assert_eq!(
+        names,
+        [
+            found("Lean.instFromJsonPoint", false, "Point"),
+            found("Lean.instFromJsonPUnit", true, "PUnit"),
         ]
     );
 }
