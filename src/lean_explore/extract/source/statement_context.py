@@ -15,7 +15,7 @@ from and a sentence saying how it differs. The rules are documented in the
 parser's ``statement`` module (``lean_source::statement``).
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -31,6 +31,14 @@ class StatementContext:
     note: str | None = None
     """How the declaration differs from the statement, when the statement is
     that of the declaration it is an alias of or is generated from."""
+
+    namespace: str = field(default="", compare=False)
+    """The namespace the declaration is written in."""
+
+    opens: tuple[str, ...] = field(default=(), compare=False)
+    """The ``open`` commands in effect at the declaration, as written. With
+    ``namespace`` these are parts of ``statement``, kept for a caller that
+    shows a body written under them."""
 
 
 def statement_contexts(
@@ -52,12 +60,17 @@ def statement_contexts(
         constant whose parent is missing has none.
     """
     written = parser.statement_contexts(
-        [str(path) for path in paths], declarations=parsed
+        [str(path) for path in paths], declarations=parsed, structured=True
     )
     return [
         {
-            index: StatementContext(statement, note)
-            for index, (statement, note) in file_contexts.items()
+            index: StatementContext(
+                context["statement"],
+                context["note"],
+                context["namespace"],
+                tuple(context["opens"]),
+            )
+            for index, context in file_contexts.items()
         }
         for file_contexts in written
     ]

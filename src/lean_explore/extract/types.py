@@ -34,3 +34,7 @@ class Declaration(BaseModel):
     statement_note: str | None = None
     """How the declaration differs from ``statement_context``, when that is
     the statement of the declaration it is an alias of or is generated from."""
+
+    statement_route: str | None = None
+    """What wrote ``statement_context``: ``source`` when it is reconstructed
+    from the source, ``environment`` when it is Lean's exported statement."""

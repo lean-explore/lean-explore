@@ -2,7 +2,7 @@
 
 import json
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from lean_explore.extract.docgen.writer import insert_declarations_batch
@@ -44,6 +44,32 @@ async def test_database_made_before_statement_contexts(tmp_path):
     await engine.dispose()
 
 
+async def test_context_table_made_before_the_route_column(tmp_path):
+    """A context table without the route column gains it before rows are written."""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'old.db'}")
+    async with engine.begin() as connection:
+        await connection.run_sync(DBDeclaration.__table__.create)
+        await connection.execute(
+            text(
+                "CREATE TABLE statement_contexts "
+                "(name TEXT PRIMARY KEY, context TEXT NOT NULL, note TEXT)"
+            )
+        )
+    row = _declaration(0).model_copy(
+        update={
+            "statement_context": "theorem t : True",
+            "statement_route": "environment",
+        }
+    )
+
+    async with AsyncSession(engine) as session:
+        await insert_declarations_batch(session, [row])
+    async with AsyncSession(engine) as session:
+        result = await session.execute(select(StatementContext.route))
+        assert result.scalars().all() == ["environment"]
+    await engine.dispose()
+
+
 class TestInsertDeclarationsBatch:
     """Tests for database insertion."""
 
@@ -81,6 +107,27 @@ class TestInsertDeclarationsBatch:
         result = await async_db_session.execute(select(StatementContext))
         assert [(c.name, c.context, c.note) for c in result.scalars()] == [
             ("Test.Declaration0", "variable (a : Nat)", "N.")
+        ]
+
+    async def test_route_is_stored_with_the_context(self, async_db_session):
+        """The route that wrote a statement is kept beside it."""
+        rows = [
+            _declaration(0).model_copy(
+                update={"statement_context": "s", "statement_route": "source"}
+            ),
+            _declaration(1).model_copy(
+                update={"statement_context": "e", "statement_route": "environment"}
+            ),
+        ]
+
+        await insert_declarations_batch(async_db_session, rows)
+
+        result = await async_db_session.execute(
+            select(StatementContext.name, StatementContext.route)
+        )
+        assert sorted(result.all()) == [
+            ("Test.Declaration0", "source"),
+            ("Test.Declaration1", "environment"),
         ]
 
     async def test_skipped_duplicate_does_not_bring_its_context(self, async_db_session):

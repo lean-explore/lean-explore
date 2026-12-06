@@ -8,6 +8,7 @@ from lean_explore.models.search_db import (
     Declaration,
     InformalizationInput,
     StatementContext,
+    add_column_if_missing,
     create_schema,
     create_table_if_missing,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "SearchResultSummary",
     "SearchSummaryResponse",
     "StatementContext",
+    "add_column_if_missing",
     "create_schema",
     "create_table_if_missing",
     "extract_bold_description",

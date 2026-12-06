@@ -10,7 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from lean_explore.extract.docgen.common import new_progress
 from lean_explore.extract.types import Declaration
 from lean_explore.models import Declaration as DBDeclaration
-from lean_explore.models import StatementContext, create_table_if_missing
+from lean_explore.models import (
+    StatementContext,
+    add_column_if_missing,
+    create_table_if_missing,
+)
 
 
 def _insert_statement(declaration: Declaration) -> Insert:
@@ -40,6 +44,7 @@ def _context_statement(declaration: Declaration) -> Insert:
             name=declaration.name,
             context=declaration.statement_context,
             note=declaration.statement_note,
+            route=declaration.statement_route,
         )
         .on_conflict_do_nothing(index_elements=["name"])
     )
@@ -71,9 +76,13 @@ async def insert_declarations_batch(
 
         async with session.begin():
             if any(declaration.statement_context for declaration in declarations):
-                # A database made by an earlier version has no such table.
+                # A database made by an earlier version has no such table,
+                # or one without the route column.
                 connection = await session.connection()
                 await connection.run_sync(create_table_if_missing, StatementContext)
+                await connection.run_sync(
+                    add_column_if_missing, StatementContext, "route"
+                )
             for i in range(0, len(declarations), batch_size):
                 for declaration in declarations[i : i + batch_size]:
                     result = await session.execute(_insert_statement(declaration))

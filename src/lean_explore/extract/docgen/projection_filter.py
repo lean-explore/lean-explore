@@ -6,6 +6,7 @@ the structure itself. These duplicates are detected by comparing source text
 with comments stripped.
 """
 
+from lean_explore.extract.environment.reconcile import ENVIRONMENT_ROUTE
 from lean_explore.extract.types import Declaration
 
 
@@ -72,15 +73,20 @@ def filter_auto_generated_projections(
     However, legitimate definitions like `IsOpenImmersion.toScheme` have their
     own unique source text and should be kept.
 
+    Rows whose statement Lean exported are kept and not compared: the export
+    already leaves projections out, and a constant generated from a `to*`
+    definition, such as its `simps` lemma, shares that definition's source.
+
     Args:
         declarations: List of all extracted declarations.
 
     Returns:
         Tuple of (filtered declarations, count of removed projections).
     """
+    compared = [d for d in declarations if d.statement_route != ENVIRONMENT_ROUTE]
     # Build a map of stripped source text -> list of declaration names
     source_to_names: dict[str, list[str]] = {}
-    for declaration in declarations:
+    for declaration in compared:
         stripped = strip_lean_comments(declaration.source_text)
         if stripped not in source_to_names:
             source_to_names[stripped] = []
@@ -90,6 +96,9 @@ def filter_auto_generated_projections(
     removed_count = 0
 
     for declaration in declarations:
+        if declaration.statement_route == ENVIRONMENT_ROUTE:
+            filtered.append(declaration)
+            continue
         short_name = declaration.name.rsplit(".", 1)[-1]
 
         # Check if this looks like a 'toFoo' projection (to + uppercase letter)
