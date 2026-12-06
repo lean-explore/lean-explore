@@ -173,6 +173,34 @@ def test_an_arm_stopped_by_its_cap_is_never_presented_as_complete(
 
 
 @pytest.mark.usefixtures("no_network")
+def test_estimate_leaves_the_gold_items_out_when_asked(
+    tmp_path: Path,
+    databases: dict[str, Path],
+    export: Path,
+    labels: Path,
+    config_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--no-gold removes the gold items from every tier's grading estimate."""
+    args = common(config_dir, databases, export, tmp_path / "run")
+    args += [
+        "--arms",
+        FIRST_PAID_ARM,
+        "--project-tiers",
+        str(config_dir / "tiers.json"),
+    ]
+    args += ["--input-status", str(labels), "--input-prefix", "Demo"]
+    items = {}
+    for flag in ([], ["--no-gold"]):
+        out = tmp_path / ("no-gold" if flag else "gold")
+        assert main(["estimate", *args, "--out", str(out), *flag]) == 0
+        measured = json.loads((out / "estimate-tiers.json").read_text())["measured"]
+        items[bool(flag)] = measured["pilot"]["grading"]["items"]
+    assert "leaves out the gold items" in capsys.readouterr().out
+    assert items[False] - items[True] == 80
+
+
+@pytest.mark.usefixtures("no_network")
 def test_dry_run_refuses_a_zero_price_billed_per_token(
     tmp_path: Path, databases: dict[str, Path], export: Path, config_dir: Path
 ) -> None:

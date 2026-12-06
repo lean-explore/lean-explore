@@ -80,7 +80,7 @@ def _estimate(args: argparse.Namespace) -> str:
     setup = setup_from(args)
     configs = load_configs(dataclasses.replace(setup, offline=False))
     export, counter = reference(setup), counter_for(setup)
-    gold = gold_packets(load_seeds(), export, configs.grading)
+    gold = [] if args.no_gold else gold_packets(load_seeds(), export, configs.grading)
     resources = {
         "databases": setup.databases,
         "export": export,
@@ -103,7 +103,8 @@ def _estimate(args: argparse.Namespace) -> str:
     write_json(args.out / "estimate-tiers.json", jsonable(result))
     prices = configs.prices
     heading = (
-        f"Token counts: {counter.name}. Prices as of {prices.as_of} ({prices.status})."
+        f"Token counts: {counter.name}. Prices as of {prices.as_of} ({prices.status}). "
+        f"Grading {'leaves out' if args.no_gold else 'includes'} the gold items."
     )
     return _render_tiers(heading, measured, projection)
 
