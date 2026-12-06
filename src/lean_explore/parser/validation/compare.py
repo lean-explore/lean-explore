@@ -11,7 +11,9 @@ Reference constants are classified by what the source says about them:
 * declaration: the text at the selection range is the constant's name (or its last
   components), and the range covers a whole command;
 * field / constructor: the range is the written field or constructor name;
-* anonymous instance: an `instance` without a written name; matched by position;
+* anonymous instance: an `instance` without a written name; matched by position, also
+  when the parser derives its name (`--instance-names`), whose precision is reported
+  separately;
 * generated: everything else (`to_additive`, `simps`, parent projections, default
   constructors, notation, auxiliary definitions). Source text alone cannot name these
   in general; parent projections and default constructors are reported separately
@@ -205,6 +207,15 @@ AUTHORED = (
 DERIVED = ("generated-constructor", "generated-parent", "generated-attribute")
 
 
+def is_anonymous_instance(p: dict) -> bool:
+    """True for a parser record of an instance without a written name."""
+    return (
+        p["kind"] == "instance"
+        and p["parent"] is None
+        and (p["name"] is None or p["generated"])
+    )
+
+
 def span_lc(span: list[int]) -> tuple[int, int, int, int]:
     """Return the line and column fields of a parser span.
 
@@ -247,10 +258,10 @@ def main() -> int:
     by_name: dict[tuple[str, str], list[dict]] = collections.defaultdict(list)
     anon_by_pos: dict[tuple[str, int, int], dict] = {}
     for p in parsed:
-        if p["name"] is not None:
-            by_name[(p["module"], norm(p["name"]))].append(p)
-        elif p["kind"] == "instance":
+        if is_anonymous_instance(p):
             anon_by_pos[(p["module"], p["range"][1], p["range"][2])] = p
+        elif p["name"] is not None:
+            by_name[(p["module"], norm(p["name"]))].append(p)
 
     ref_names: set[tuple[str, str]] = set()
     ref_starts: set[tuple[str, int, int]] = set()
@@ -306,15 +317,20 @@ def main() -> int:
     for p in parsed:
         if p["kind"] in ("example", "proof_wanted") or p["module"] not in ref_modules:
             continue
-        key = "generated" if p["generated"] else "authored"
+        anonymous = is_anonymous_instance(p)
+        key = "generated" if p["generated"] and not anonymous else "authored"
         prec[key + "_total"] += 1
-        if p["name"] is None:
+        if p["name"] is None or anonymous:
             ok = (p["module"], p["range"][1], p["range"][2]) in ref_starts
         else:
             ok = (p["module"], norm(p["name"])) in ref_names
         prec[key + "_ok"] += ok
         if not ok:
             false_pos.append(p)
+        if anonymous and p["name"] is not None:
+            named = "instance_names_" + ("approximate" if p["approximate"] else "exact")
+            prec[named + "_total"] += 1
+            prec[named + "_ok"] += (p["module"], norm(p["name"])) in ref_names
 
     print(
         f"modules {len(modules)} (built: {len({r['m'] for r in refs})})"
@@ -355,6 +371,11 @@ def main() -> int:
                 f"precision ({key} parser declarations): {prec[key + '_ok']}/{t}"
                 f" = {prec[key + '_ok'] / t:.4%}"
             )
+    for key in ("exact", "approximate"):
+        t = prec[f"instance_names_{key}_total"]
+        if t:
+            ok = prec[f"instance_names_{key}_ok"]
+            print(f"precision (derived instance names, {key}): {ok}/{t} = {ok / t:.4%}")
 
     authored_exact = (
         tot["total"] > 0
