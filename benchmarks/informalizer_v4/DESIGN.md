@@ -39,7 +39,7 @@ The group size is the number of declarations production describes in one request
 
 For each arm the input database is copied, every declaration outside the arm's targets is marked as already described, and production's `informalize_declarations` describes the rest with its own prompts, groups and answer handling. The cache lookup points at an empty directory, so no earlier description is reused. Targets are whole files for the files design, and the request groups that hold a sampled declaration for the declarations design.
 
-A wrapper around the production provider journals every call (prompt digest, raw response, token usage, cost) and reserves an estimate of the call's cost before it is sent. A resumed run starts from a fresh copy and answers journaled prompts from the journal, so it rebuilds the same requests and pays only for the missing ones.
+A wrapper around the production provider journals every call (prompt digest, raw response, token usage, cost) and reserves an estimate of the call's cost before it is sent. A resumed run starts from a fresh copy and answers journaled prompts from the journal, so it rebuilds the same requests and pays only for the missing ones. A transient failure (a rate limit, a server error, a timeout, a dropped connection) is retried after a pause that doubles from 2 to 60 seconds with jitter, or for as long as a `Retry-After` header asks, up to 300 seconds. Such failures are charged but do not count against a prompt's attempt limit, so a resumed run tries those prompts again.
 
 ## Grading reference
 

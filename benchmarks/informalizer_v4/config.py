@@ -94,7 +94,12 @@ class ModelSettings:
     """Attempts of one call before it is reported as failed."""
 
     max_attempts_per_prompt: int = 3
-    """Attempts of one prompt across resumed runs."""
+    """Attempts of one prompt across resumed runs; transient failures and
+    calls that never finished do not count."""
+
+    transient_retries: int = 6
+    """Transient failures of one call retried after a pause before it is
+    reported as failed."""
 
     estimate: EstimateAssumptions = field(default_factory=EstimateAssumptions)
 
@@ -113,6 +118,8 @@ class ModelSettings:
         )
         if min(positive) < 1 or (self.output_cap is not None and self.output_cap < 1):
             raise ValueError(f"{self.label}: counts and limits must be positive")
+        if self.transient_retries < 0:
+            raise ValueError(f"{self.label}: transient_retries must not be negative")
 
 
 @dataclass(frozen=True)

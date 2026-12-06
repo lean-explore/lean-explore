@@ -16,8 +16,11 @@ by the journaling wrapper. ``FakeGenerator`` and ``FakeGrader`` answer offline
 for dry runs and tests.
 """
 
+import asyncio
+import email.utils
 import json
 import re
+import time
 from collections.abc import Callable
 from contextvars import ContextVar
 from typing import Any
@@ -34,6 +37,70 @@ CURRENT_CALL: ContextVar[dict[str, Any] | None] = ContextVar(
 """Record of the call in progress, filled in by the provider."""
 
 _NAME_LINE = re.compile(r"^(?:### )?Declaration name: (.+)$", re.MULTILINE)
+
+TRANSIENT_STATUSES = frozenset({408, 409, 425, 429})
+"""Statuses below 500 that clear when the same request is sent later."""
+
+_SERVER_TROUBLE = re.compile(
+    r"\b5\d\d\b|temporar|unavailable|time[d ]? ?out|rate.?limit|overloaded"
+    r"|connection|stopped",
+    re.IGNORECASE,
+)
+"""What a Codex failure says when the request may succeed later."""
+
+
+def transient_reason(error: BaseException) -> str | None:
+    """Say why a failed attempt may succeed later, or None if it will not.
+
+    Rate limits (429), server errors (5xx), timeouts and dropped connections
+    are transient. A 402 that asks to retry, as when the budget of requests
+    in flight is used up, is transient too. Every other failure is not.
+    The SDK's errors are recognized by their status code and class names,
+    so any client with the same error shapes is classified alike.
+    """
+    status = getattr(error, "status_code", None)
+    if isinstance(status, int):
+        if status in TRANSIENT_STATUSES or status >= 500:
+            return f"status {status}"
+        if status == 402 and retry_after_seconds(error) is not None:
+            return "status 402 with retry-after"
+        return None
+    names = {kind.__name__ for kind in type(error).__mro__}
+    if names & {"APITimeoutError", "TimeoutException"} or isinstance(
+        error, asyncio.TimeoutError | TimeoutError
+    ):
+        return "timeout"
+    if names & {"APIConnectionError", "TransportError"} or isinstance(
+        error, ConnectionError
+    ):
+        return "connection"
+    return None
+
+
+def retry_after_seconds(error: BaseException) -> float | None:
+    """Seconds a response's ``Retry-After`` header asks to wait, if it has one."""
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return None
+    milliseconds = headers.get("retry-after-ms")
+    if milliseconds is not None:
+        try:
+            return max(0.0, float(milliseconds) / 1000)
+        except ValueError:
+            pass
+    value = headers.get("retry-after")
+    if value is None:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        moment = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, moment.timestamp() - time.time())
 
 
 def record(**values: Any) -> None:
@@ -183,14 +250,30 @@ class UsageCodexServer(CodexAppServerGenerator):
         CodexAppServerGenerator._notify(turn, method, params)
 
     async def _answer(self, prompt: str) -> _Turn:
-        """Run one prompt and record the usage its turn reported."""
-        turn = await super()._answer(prompt)
+        """Run one prompt and record the usage its turn reported.
+
+        Production answers a timeout or a stopped server with no text; the
+        record says the failure was transient, so the attempt is retried
+        after a pause and does not count against the prompt's limit.
+        """
+        try:
+            turn = await super()._answer(prompt)
+        except asyncio.TimeoutError:
+            record(transient="timeout")
+            raise
+        except (OSError, RuntimeError) as error:
+            if _SERVER_TROUBLE.search(str(error)):
+                record(transient=str(error)[:200])
+            raise
         raw = self._usage.pop(id(turn), None)
         record(
             raw={"usage_notification": raw},
             usage=codex_usage(raw),
             served_model=self.model,
         )
+        answered = isinstance(turn.text, str) and turn.text.strip()
+        if not answered and _SERVER_TROUBLE.search(turn.failure):
+            record(transient=turn.failure[:200])
         return turn
 
 

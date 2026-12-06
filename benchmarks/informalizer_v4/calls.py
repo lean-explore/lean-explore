@@ -7,10 +7,17 @@ is missing and rebuilds identical requests. Every attempt reserves an
 estimate of its cost first, and the ledger refuses an attempt whose
 reservation would pass a cap. The estimate is not a limit, so calls already in
 flight can pass a cap by what they cost beyond their reservations.
+
+A transient failure (a rate limit, a server error, a timeout, a dropped
+connection) is retried after an exponential pause with jitter, longer when
+the response asks for it with ``Retry-After``. It does not count against the
+prompt's attempt limit, so a resumed run tries the prompt again.
 """
 
+import asyncio
+import random
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -18,7 +25,11 @@ from benchmarks.informalizer_v4.common import sha256_text
 from benchmarks.informalizer_v4.config import ModelSettings, Price
 from benchmarks.informalizer_v4.costs import list_cost
 from benchmarks.informalizer_v4.journal import CallJournal, Ledger
-from benchmarks.informalizer_v4.providers import CURRENT_CALL
+from benchmarks.informalizer_v4.providers import (
+    CURRENT_CALL,
+    retry_after_seconds,
+    transient_reason,
+)
 from lean_explore.util.text_generation import ProviderConfigurationError, TextGenerator
 
 PROMPT_HEADROOM = 1.25
@@ -27,6 +38,42 @@ PROMPT_HEADROOM = 1.25
 
 class ReplayMissing(ProviderConfigurationError):
     """A replay asked for a prompt that the journal does not hold."""
+
+
+@dataclass(frozen=True)
+class Backoff:
+    """Pauses between transient failures of one call."""
+
+    base_seconds: float = 2.0
+    cap_seconds: float = 60.0
+    retry_after_cap_seconds: float = 300.0
+    """Longest ``Retry-After`` honoured; a longer one is cut to this."""
+
+    def delay(
+        self, failures: int, retry_after: float | None, rng: random.Random
+    ) -> float:
+        """Seconds to wait after the ``failures``-th transient failure in a row.
+
+        The wait doubles from ``base_seconds`` up to ``cap_seconds`` and is
+        drawn uniformly from its upper half, so concurrent calls spread out.
+        A ``Retry-After`` longer than that is waited out, up to its own cap.
+        """
+        wait = min(self.cap_seconds, self.base_seconds * 2 ** (failures - 1))
+        delay = rng.uniform(wait / 2, wait)
+        if retry_after is not None:
+            delay = max(delay, min(retry_after, self.retry_after_cap_seconds))
+        return delay
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """What one attempt returned."""
+
+    text: str | None
+    transient: str | None
+    """Why the attempt may succeed later, or None."""
+
+    retry_after: float | None
 
 
 def reservation_for(prompt_tokens: int, settings: ModelSettings, price: Price) -> float:
@@ -91,6 +138,8 @@ class JournaledGenerator:
         *,
         replay_only: bool = False,
         valid: Callable[[str], bool] | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        rng: random.Random | None = None,
     ) -> None:
         """Wrap a provider.
 
@@ -105,6 +154,8 @@ class JournaledGenerator:
             valid: Test an answer must pass to be returned, such as parsing
                 as a grader verdict. An answer that fails it is journaled,
                 charged and retried like an empty one.
+            sleep: Waits between transient failures; tests pass a stub.
+            rng: Source of the backoff's jitter.
         """
         self.inner = inner
         self.journal = journal
@@ -114,6 +165,9 @@ class JournaledGenerator:
         self.settings = pricing.settings
         self.replay_only = replay_only
         self.valid = valid
+        self.sleep = sleep
+        self.rng = rng or random.Random()
+        self.backoff = Backoff()
 
     def usable(self, text: str | None) -> bool:
         """Whether an answer is non-empty and passes the role's test."""
@@ -147,15 +201,36 @@ class JournaledGenerator:
             if self.journal.attempts(key):
                 return None  # Every journaled attempt failed, as in the run.
             raise ReplayMissing(f"the journal has no answer for {key}")
-        for _ in range(self.settings.attempts_per_call):
-            if self.journal.attempts(key) >= self.settings.max_attempts_per_prompt:
+        return await self._send(key, prompt, digest)
+
+    async def _send(self, key: str, prompt: str, digest: str) -> str | None:
+        """Send attempts until one is usable or a bound is reached.
+
+        An attempt that fails transiently is followed by a pause (see
+        ``Backoff``) and counts only against ``transient_retries``. Any other
+        failed or unusable attempt counts against ``attempts_per_call`` and,
+        across runs, against ``max_attempts_per_prompt``.
+        """
+        counted = transient = 0
+        limit = self.settings.max_attempts_per_prompt
+        while counted < self.settings.attempts_per_call:
+            if self.journal.counted_attempts(key) >= limit:
                 return None
-            text = await self._attempt(key, prompt, digest)
-            if self.usable(text):
-                return text
+            attempt = await self._attempt(key, prompt, digest)
+            if attempt.transient is None:
+                if self.usable(attempt.text):
+                    return attempt.text
+                counted += 1
+                continue
+            transient += 1
+            if transient > self.settings.transient_retries:
+                return None
+            await self.sleep(
+                self.backoff.delay(transient, attempt.retry_after, self.rng)
+            )
         return None
 
-    async def _attempt(self, key: str, prompt: str, digest: str) -> str | None:
+    async def _attempt(self, key: str, prompt: str, digest: str) -> Attempt:
         """Send one attempt, journaling it whatever happens."""
         assert self.inner is not None
         reserved = self.pricing.reservation(prompt)
@@ -166,6 +241,7 @@ class JournaledGenerator:
         started = time.perf_counter()
         text: str | None = None
         error: str | None = None
+        retry_after: float | None = None
         try:
             text = await self.inner.generate(prompt)
         except ProviderConfigurationError as failure:
@@ -173,13 +249,17 @@ class JournaledGenerator:
             raise
         except Exception as failure:  # One failed attempt must not end the run.
             error = repr(failure)
+            details["transient"] = transient_reason(failure)
+            retry_after = retry_after_seconds(failure)
         except BaseException as failure:  # Cancelled: keep the reservation.
             error = repr(failure)
             raise
         finally:
             CURRENT_CALL.reset(token)
+            if self.usable(text):
+                details.pop("transient", None)
             self._finish(call, details, text, error, reserved, started)
-        return text
+        return Attempt(text, details.get("transient"), retry_after)
 
     def _finish(
         self,
@@ -198,6 +278,7 @@ class JournaledGenerator:
                 "text": text,
                 "usable": self.usable(text),
                 "error": error,
+                "transient": details.get("transient"),
                 "usage": details.get("usage"),
                 "raw": details.get("raw"),
                 "served_model": details.get("served_model"),

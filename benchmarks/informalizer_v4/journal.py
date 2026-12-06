@@ -149,6 +149,19 @@ class CallJournal:
         """Number of calls started for ``key`` in every run so far."""
         return len(self._calls_by_key.get(key, []))
 
+    def counted_attempts(self, key: str) -> int:
+        """Calls for ``key`` that count against its limit across runs.
+
+        A call that failed transiently (a rate limit, a server error, a
+        timeout) or never finished says nothing about the prompt, so a
+        resumed run tries the prompt again; every other finished call counts.
+        """
+        return sum(
+            1
+            for call in self._calls_by_key.get(key, [])
+            if call in self.finished and not self.finished[call].get("transient")
+        )
+
     def start(self, key: str, prompt: str, prompt_sha256: str, reserved: float) -> str:
         """Record that a call is about to be sent and return its identifier."""
         if prompt_sha256 not in self._prompts:
