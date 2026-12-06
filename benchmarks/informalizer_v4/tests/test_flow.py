@@ -38,6 +38,17 @@ def common(
     return args
 
 
+def test_missing_configuration_files_are_named(
+    tmp_path: Path, databases: dict[str, Path], export: Path, config_dir: Path
+) -> None:
+    """A command that loads the configuration says which files it lacks."""
+    (config_dir / "grading.json").unlink()
+    (config_dir / "prices.json").unlink()
+    args = common(config_dir, databases, export, tmp_path / "run")
+    with pytest.raises(SystemExit, match="lacks grading.json, prices.json"):
+        main(["sample", "--tier", "pilot", *args])
+
+
 @pytest.mark.usefixtures("no_network")
 def test_offline_flow_end_to_end(
     tmp_path: Path,

@@ -58,6 +58,7 @@ from benchmarks.informalizer_v4.journal import (
 )
 from benchmarks.informalizer_v4.plan import (
     CAP_HEADROOM,
+    CONFIG_FILES,
     build_plan,
     check_plan,
     config_digests,
@@ -139,8 +140,22 @@ class Configs:
 
 
 def load_configs(setup: Setup) -> Configs:
-    """Load the configuration; keep arms whose input database is given."""
+    """Load the configuration; keep arms whose input database is given.
+
+    Raises:
+        SystemExit: If a configuration file is missing.
+    """
     directory = setup.config_directory
+    missing = [
+        name
+        for name in CONFIG_FILES
+        if name != "tiers.json" and not (directory / name).is_file()
+    ]
+    if missing:
+        raise SystemExit(
+            f"{directory} lacks {', '.join(missing)}; the README's configuration "
+            "table says what each file holds"
+        )
     assumptions = load_assumptions(directory / "assumptions.json")
     arms = load_arms(directory / "arms.json", assumptions, list(setup.arm_ids) or None)
     arms = [arm for arm in arms if arm.input in setup.databases or not setup.databases]
