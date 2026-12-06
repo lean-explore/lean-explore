@@ -4,6 +4,7 @@ import pytest
 
 from lean_explore.extract.environment.export import read_statement_export
 from lean_explore.extract.packages.config import ExtractionMethod, PackageConfig
+from lean_explore.extract.settings import ParseSettings
 from lean_explore.extract.source.reader import (
     extract_source_package,
     parse_package_sources,
@@ -15,21 +16,45 @@ from tests.extract.source.fixtures import make_repository
 LINK_BASE = "https://github.com/owner/pkg/blob/abc123/"
 
 
+@pytest.fixture(params=[True, False], ids=["derived names", "written names"])
+def derive_names(request) -> bool:
+    """Whether the parser derives the names of anonymous instances."""
+    return request.param
+
+
 @pytest.fixture
-def rows():
+def rows(derive_names):
     """The package's rows with its export, by name."""
     pytest.importorskip("lean_source_parser")
     export = read_statement_export(EXPORT, include_pkg)
     declarations = parse_package_sources(
-        PACKAGE, LINK_BASE, include_pkg, statement_export=export
+        PACKAGE,
+        LINK_BASE,
+        include_pkg,
+        ParseSettings(derive_names=derive_names),
+        statement_export=export,
     )
     return {row.name: row for row in declarations}
+
+
+def _instance(derive_names: bool, short: str, rest: str) -> str:
+    """The statement of an anonymous instance of the package.
+
+    With derived names the parser gives the instance a statement context, so
+    its body is shown under the namespace it is written in.
+    """
+    if derive_names:
+        return f"namespace Pkg\ninstance {short}{rest}"
+    return f"instance Pkg.{short}{rest}"
 
 
 def test_every_indexed_constant_is_a_row(rows):
     """Rows are exactly the indexed constants, all with exact statements."""
     assert set(rows) == INDEXED
     assert {row.statement_route for row in rows.values()} == {"environment"}
+    assert {
+        (row.statement_confidence, row.name_confidence) for row in rows.values()
+    } == {("exact", "exact")}
 
 
 def test_section_variables_are_in_the_signature(rows):
@@ -51,10 +76,10 @@ def test_structure_shows_parents_and_fields(rows):
     )
 
 
-def test_constants_the_parser_cannot_name(rows):
+def test_constants_the_parser_cannot_name(rows, derive_names):
     """Unnamed and derived instances and ext lemmas get Lean's names."""
-    assert rows["Pkg.instInhabitedPoint"].statement_context == (
-        "instance Pkg.instInhabitedPoint : Inhabited Pkg.Point := ⟨⟨0, 0⟩⟩"
+    assert rows["Pkg.instInhabitedPoint"].statement_context == _instance(
+        derive_names, "instInhabitedPoint", " : Inhabited Pkg.Point := ⟨⟨0, 0⟩⟩"
     )
     assert rows["Pkg.instInhabitedPoint"].source_text.startswith("instance : Inhabited")
     assert rows["Pkg.Point.ext_iff"].statement_context == (
@@ -88,14 +113,15 @@ def test_ambiguous_statement_is_shown_disambiguated(rows):
     )
 
 
-def test_scoped_and_local_instances_are_instances(rows):
+def test_scoped_and_local_instances_are_instances(rows, derive_names):
     """Scoped and local instances are rows under Lean's names, as instances."""
     assert rows["Pkg.instNonemptyPoint"].statement_context == (
         "instance Pkg.instNonemptyPoint : Nonempty Pkg.Point"
     )
-    assert rows["Pkg.instInhabitedPoint3"].statement_context == (
-        "instance Pkg.instInhabitedPoint3 : Inhabited Pkg.Point3 := "
-        "⟨{ x := 1, y := 1, z := 1 }⟩"
+    assert rows["Pkg.instInhabitedPoint3"].statement_context == _instance(
+        derive_names,
+        "instInhabitedPoint3",
+        " : Inhabited Pkg.Point3 := ⟨{ x := 1, y := 1, z := 1 }⟩",
     )
 
 
@@ -120,9 +146,14 @@ def test_without_an_export_the_parser_route_is_unchanged():
     """No export means the reconstructed statements, as before."""
     pytest.importorskip("lean_source_parser")
 
-    declarations = parse_package_sources(PACKAGE, LINK_BASE, include_pkg)
+    declarations = parse_package_sources(
+        PACKAGE, LINK_BASE, include_pkg, ParseSettings(derive_names=False)
+    )
 
     by_name = {row.name: row for row in declarations}
     assert "Pkg.instInhabitedPoint" not in by_name
-    assert {row.statement_route for row in declarations} == {"source"}
+    # A row without a statement context, such as a syntax declaration's, has
+    # no route either.
+    routes = {row.statement_route for row in declarations if row.statement_context}
+    assert routes == {"source"}
     assert by_name["Pkg.sq_def"].statement_context.startswith("namespace Pkg\n")

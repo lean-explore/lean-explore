@@ -70,7 +70,7 @@ class Parents:
 
         by_index = {d["index"]: d for d in declarations}
         self._lines = lines
-        self._predicted: dict[str, tuple[dict[str, Any], str | None]] = {}
+        self._predicted: dict[str, tuple[dict[str, Any], Range, str | None]] = {}
         for declaration in declarations:
             parent = by_index.get(declaration.get("parent"))
             if (
@@ -80,7 +80,8 @@ class Parents:
                 and parent["name"] in row_names
             ):
                 self._predicted.setdefault(
-                    declaration["name"], (parent, declaration["origin"])
+                    declaration["name"],
+                    (parent, _lean_range(parent), declaration["origin"]),
                 )
         self._written = [
             (_lean_range(d), d)
@@ -136,10 +137,26 @@ class Parents:
             ]
         return candidates[0] if len(candidates) == 1 else None
 
+    def _origin_within(
+        self, lean_range: Range, constant: ExportedConstant
+    ) -> str | None:
+        """The attribute or clause at a constant's range inside a declaration."""
+        if constant.range is None or constant.range == lean_range:
+            return None
+        if not contains(lean_range, constant.range):
+            return None
+        return self._origin(constant.range)
+
     def find(self, constant: ExportedConstant) -> Parent | None:
-        """The declaration a constant is generated from, if one is found."""
+        """The declaration a constant is generated from, if one is found.
+
+        A name the parser predicts without its attribute, such as an instance
+        of a ``deriving`` clause, takes the clause written at Lean's range.
+        """
         if constant.name in self._predicted:
-            declaration, origin = self._predicted[constant.name]
+            declaration, lean_range, origin = self._predicted[constant.name]
+            if origin is None:
+                origin = self._origin_within(lean_range, constant)
             return Parent(declaration, origin, "parser")
         if constant.range is None:
             return None
@@ -152,9 +169,7 @@ class Parents:
         if containing:
             # The innermost declaration, for one written inside another.
             lean_range, declaration = max(containing, key=lambda item: item[0][:2])
-            origin = None
-            if lean_range != constant.range:
-                origin = self._origin(constant.range)
+            origin = self._origin_within(lean_range, constant)
             return Parent(declaration, origin, "position")
         named = self._named(constant)
         if named is not None:

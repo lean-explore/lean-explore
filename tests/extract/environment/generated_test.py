@@ -81,6 +81,35 @@ def test_generated_name_the_parser_predicts(source_file):
     assert report.with_parent == {"parser": 1}
 
 
+def test_predicted_name_takes_the_clause_at_its_range(tmp_path):
+    """A name predicted without an attribute takes the clause Lean records."""
+    path = tmp_path / "M.lean"
+    path.write_text("structure P where\n  x : Nat\nderiving Repr\n", encoding="utf-8")
+    written = _declaration(0, "P", 1, kind="structure", range=[0, 1, 0, 41, 3, 13])
+    clause = _declaration(
+        1,
+        "instReprP",
+        3,
+        kind="instance",
+        generated=True,
+        parent=0,
+        range=[37, 3, 9, 41, 3, 13],
+    )
+    p = constant("P", kind="structure", info="inductive", range=(1, 0, 3, 13))
+    instance = constant("instReprP", kind="instance", range=(3, 9, 3, 13))
+    export = StatementExport("4.32.0", frozenset({"M"}), [p, instance])
+
+    rows, report = environment_rows(
+        [path], ["M"], [[written, clause]], [{}], export, "h/", _parser_rows
+    )
+
+    assert {row.name: row for row, _ in rows}["instReprP"].statement_note == (
+        "`instReprP` is generated from `P` by `deriving Repr`, "
+        "and the statement shown is that of `instReprP`."
+    )
+    assert report.with_parent == {"parser": 1}
+
+
 def test_attribute_command_names_the_declaration(tmp_path):
     """A constant made by an ``attribute`` command shows the declaration it names."""
     path = tmp_path / "M.lean"
