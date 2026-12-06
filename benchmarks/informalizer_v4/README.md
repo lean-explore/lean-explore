@@ -52,7 +52,7 @@ $B review-fold $IN $RUN --marks runs/first-arm-pilot/review/marks.csv
 
 ## Step 2: the other arms on the pilot
 
-Later arms can join the same run root: a new dry run naming them writes a new plan and caps, and prompts already in a journal are answered from it at no cost. Leave out `--arms` to run all 17 arms; add `--db main=$MAIN_DB` for the `main` arms. Arms that run through a subscription plan (the `codex-server` provider) may be subject to that plan's terms on automated use, which should be checked before they run.
+Later arms can join the same run root. The new dry run's `--arms` names every arm already generated there as well as the new ones, for example `--arms exact__deepseek-flash-1017__high__g8,exact__terra__none__g8`; the dry run refuses a list that leaves out a generated arm, since `grade` grades every finished arm and needs each one in the plan. It writes a new plan and caps, and prompts already in a journal are answered from it at no cost. Leave out `--arms` to run all 17 arms; add `--db main=$MAIN_DB` for the `main` arms. Arms that run through a subscription plan (the `codex-server` provider) may be subject to that plan's terms on automated use, which should be checked before they run.
 
 ## Step 3: screening
 

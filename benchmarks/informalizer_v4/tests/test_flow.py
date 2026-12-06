@@ -173,6 +173,30 @@ def test_an_arm_stopped_by_its_cap_is_never_presented_as_complete(
 
 
 @pytest.mark.usefixtures("no_network")
+def test_a_new_dry_run_must_name_the_arms_already_generated(
+    tmp_path: Path,
+    databases: dict[str, Path],
+    export: Path,
+    config_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Adding arms to a run root keeps the generated ones in the plan."""
+    root = tmp_path / "grow"
+    first = [*common(config_dir, databases, export, root), "--arms", ARM]
+    assert main(["sample", "--tier", "pilot", *first]) == 0
+    assert main(["dry-run", *first]) == 0
+    assert main(["generate", "--provider-override", "fake", *first]) == 0
+    capsys.readouterr()
+    only_new = [*common(config_dir, databases, export, root), "--arms", FIRST_PAID_ARM]
+    assert main(["dry-run", *only_new]) == 2
+    assert ARM in capsys.readouterr().err
+    both = [*only_new[:-1], f"{ARM},{FIRST_PAID_ARM}"]
+    assert main(["dry-run", *both]) == 0
+    plan = json.loads((root / "plan.json").read_text())
+    assert set(plan["arms"]) == {ARM, FIRST_PAID_ARM}
+
+
+@pytest.mark.usefixtures("no_network")
 def test_estimate_leaves_the_gold_items_out_when_asked(
     tmp_path: Path,
     databases: dict[str, Path],

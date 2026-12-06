@@ -3,7 +3,7 @@
 import dataclasses
 from typing import Any
 
-from benchmarks.informalizer_v4.analyze import ESTIMATE_FILE
+from benchmarks.informalizer_v4.analyze import ESTIMATE_FILE, load_arm_summaries
 from benchmarks.informalizer_v4.common import write_json
 from benchmarks.informalizer_v4.dry_run import (
     GradingTokens,
@@ -17,7 +17,12 @@ from benchmarks.informalizer_v4.dry_run import (
 )
 from benchmarks.informalizer_v4.gold import load_seeds
 from benchmarks.informalizer_v4.grade import gold_packets
-from benchmarks.informalizer_v4.plan import CAP_HEADROOM, build_plan, write_plan
+from benchmarks.informalizer_v4.plan import (
+    CAP_HEADROOM,
+    RefusedToSpend,
+    build_plan,
+    write_plan,
+)
 from benchmarks.informalizer_v4.reference import Export
 from benchmarks.informalizer_v4.runner import (
     STAGES,
@@ -65,6 +70,37 @@ def _grading_cost(
     return tokens, grading_estimate(tokens, configs.grading, configs.prices)
 
 
+def require_generated_arms(setup: Setup, configs: Configs) -> None:
+    """Refuse a plan that leaves out an arm the run root already generated.
+
+    ``grade`` grades every finished arm of the run root and needs each in the
+    plan, so a new dry run in a run root that holds generated arms names
+    them again beside the arms it adds.
+
+    Raises:
+        RefusedToSpend: If a generated arm is not among the selected arms.
+    """
+    selected = {arm.id for arm in configs.arms}
+    left_out = sorted(set(load_arm_summaries(setup.root)) - selected)
+    if left_out:
+        raise RefusedToSpend(
+            f"{setup.root} already holds generated arms {', '.join(left_out)}; "
+            "name them in --arms beside the new arms, and give the databases "
+            "they read"
+        )
+
+
+def _prices(configs: Configs) -> dict[str, Any]:
+    """When the prices were checked, and the entry each account is charged."""
+    prices = configs.prices
+    return {
+        "as_of": prices.as_of,
+        "source": prices.source,
+        "status": prices.status,
+        "used": prices_used(configs.arms, configs.grading, prices),
+    }
+
+
 async def command_dry_run(
     setup: Setup, gold: bool = True, headroom: float = CAP_HEADROOM
 ) -> dict[str, Any]:
@@ -79,6 +115,7 @@ async def command_dry_run(
         The estimate, with the plan.
     """
     configs = load_configs(dataclasses.replace(setup, offline=False))
+    require_generated_arms(setup, configs)
     sample, export = load_sample(setup.root), reference(setup)
     counter = counter_for(setup)
     generation, _ = await estimate_sample(
@@ -102,15 +139,9 @@ async def command_dry_run(
     inputs = current_inputs(setup, sample, export)
     plan = build_plan(inputs, configs.arms, configs.grading, caps, setup.through)
     write_plan(setup.root, plan)
-    prices = configs.prices
     estimate = {
         "tokenizer": counter.name,
-        "prices": {
-            "as_of": prices.as_of,
-            "source": prices.source,
-            "status": prices.status,
-            "used": prices_used(configs.arms, configs.grading, prices),
-        },
+        "prices": _prices(configs),
         "generation": generation,
         "grading": grading_cost,
         "reservations": reserved,
