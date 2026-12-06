@@ -11,7 +11,7 @@ use super::binders::{
 use super::classes::Classes;
 use super::names::free_names;
 use super::slice;
-use super::text::{first_word, is_space, mask_strings, strip_end, words};
+use super::text::{blank_comments, first_word, is_space, mask_strings, strip_end, words};
 use super::tokens::{TokenIndex, is_identifier_character};
 use crate::lexer::{self, Kind};
 use crate::refs::notation::{Part, Reach, Written, read_command};
@@ -232,7 +232,9 @@ impl ScopeTracker {
     }
 
     /// Applies one scope command, written out with its keyword, to the innermost frame.
+    /// Comments inside the command are not read.
     pub fn apply(&mut self, kind: ScopeCommand, text: &str) {
+        let text = &blank_comments(text);
         let body = first_word(text).and_then(|(_, rest)| rest).unwrap_or("");
         match kind {
             ScopeCommand::Variable => {

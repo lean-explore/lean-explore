@@ -215,6 +215,30 @@ fn latest_include_or_omit_decides() {
 }
 
 #[test]
+fn comments_inside_scope_commands_are_not_read() {
+    let snapshot = tracker(&[
+        (
+            ScopeCommand::Variable,
+            "variable {α : Type} -- (α is the carrier)\n  (a : α)",
+        ),
+        (
+            ScopeCommand::Variable,
+            "variable -- see [Foo]\n  {β : Type} -- unbalanced (\n  [Inhabited β]",
+        ),
+        (Include, "include /- p -/ a"),
+        (Omit, "omit /- q -/ [Inhabited β]"),
+    ])
+    .snapshot("");
+    assert_eq!(
+        rendered(&snapshot.binders),
+        "{α : Type} (a : α) {β : Type} [Inhabited β]"
+    );
+    assert_eq!(snapshot.included, names(&["a"]));
+    assert!(snapshot.omitted.is_empty());
+    assert_eq!(snapshot.omitted_positions, positions(&[3]));
+}
+
+#[test]
 fn omit_selects_among_the_instances_declared_so_far() {
     let first = tracker(&[
         (ScopeCommand::Variable, "variable [i : C] [j : C]"),
