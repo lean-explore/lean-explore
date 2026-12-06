@@ -22,7 +22,9 @@ column, end line, end column, as Lean records them) when Lean has a declaration 
 when it has a docstring, `signature` when printing succeeds, `extends` for a structure with
 parents, and `value` for a definition whose value prints within the caps below. A `scoped`
 instance has kind `instance` and the `instance` flag, although Lean registers it only where
-its namespace is open.
+its namespace is open. A name that more than one module lists is written once, by the module
+that `Environment.getModuleIdxFor?` assigns it to, with the other modules in `also_in`, and
+the header's `duplicates_dropped` counts the lines the selected modules leave out.
 
 Signatures are printed the way `#check` prints a constant, with these options, chosen for a
 reader that writes mathematics from them:
@@ -410,8 +412,9 @@ def parseArguments : List String → Option Arguments
       imports := if imports.isEmpty then prefixes else imports }
   | [] => none
 
-/-- The first line: format, Lean version, selection and caps. -/
-def headerJson (args : Arguments) (modules : Array Name) : Json :=
+/-- The first line: format, Lean version, selection, caps, and the number of repeated names
+left out. -/
+def headerJson (args : Arguments) (modules : Array Name) (duplicates : Nat) : Json :=
   Json.mkObj [
     ("schema", toJson "lean-explore-statements"), ("version", toJson schemaVersion),
     ("lean_version", toJson Lean.versionString),
@@ -420,7 +423,32 @@ def headerJson (args : Arguments) (modules : Array Name) : Json :=
     ("modules", toJson (modules.map toString)),
     ("signature_characters", toJson signatureCharacters),
     ("value_characters", toJson valueCharacters), ("value_nodes", toJson valueNodes),
-    ("width", toJson width), ("scoped_notation", toJson args.scopes.isSome)]
+    ("width", toJson width), ("scoped_notation", toJson args.scopes.isSome),
+    ("duplicates_dropped", toJson duplicates)]
+
+/-- Whether a module is the one Lean assigns a constant to. An auxiliary constant that several
+modules create, such as an equation lemma, is listed by each of them; Lean assigns it to the
+first, and only that one writes it. -/
+def owns (env : Environment) (index : Nat) (name : Name) : Bool :=
+  match env.getModuleIdxFor? name with
+  | some owner => owner.toNat == index
+  | none => true
+
+/-- The constants that modules list but do not own, with those modules, and the number of lines
+the selected modules leave out for this reason. Every module of the environment is counted, so
+`also_in` is complete when only some modules are selected. -/
+def repeatedNames (env : Environment) (prefixes : Array Name) :
+    Std.HashMap Name (Array Name) × Nat := Id.run do
+  let mut found : Std.HashMap Name (Array Name) := {}
+  let mut dropped := 0
+  let names := env.header.moduleNames
+  for index in [0:names.size] do
+    for name in env.header.moduleData[index]!.constNames do
+      unless owns env index name do
+        found := found.insert name ((found.getD name #[]).push names[index]!)
+        if selected prefixes names[index]! then
+          dropped := dropped + 1
+  return (found, dropped)
 
 end ExportStatements
 
@@ -438,8 +466,9 @@ unsafe def main (argv : List String) : IO UInt32 := do
   let modules := names.filter (selected args.prefixes)
   let scopedNames := scopedInstances env
   let scopes ← args.scopes.mapM readScopes
+  let (repeated, duplicates) := repeatedNames env args.prefixes
   let handle ← IO.FS.Handle.mk args.output IO.FS.Mode.write
-  handle.putStrLn (headerJson args modules).compress
+  handle.putStrLn (headerJson args modules duplicates).compress
   let mut constants := 0
   let mut failed := 0
   let active ← IO.mkRef ((default : Scope), env)
@@ -449,13 +478,18 @@ unsafe def main (argv : List String) : IO UInt32 := do
     unless selected args.prefixes module do continue
     nearby.set none
     for name in ← sourceOrder env env.header.moduleData[index]!.constNames do
+      unless owns env index name do continue
       let some info := env.find? name | continue
       let printEnv ← printEnvironment env scopes active nearby name
       let (line, hasErrors) ← exportConstant env printEnv scopedNames module name info
+      let line := match repeated[name]? with
+        | some others =>
+          line.setObjVal! "also_in" (toJson (others.map fun (m : Name) => m.toString))
+        | none => line
       handle.putStrLn line.compress
       constants := constants + 1
       if hasErrors then failed := failed + 1
   handle.flush
-  IO.eprintln
-    s!"ExportStatements: {constants} constants from {modules.size} modules, {failed} with errors"
+  IO.eprintln (s!"ExportStatements: {constants} constants from {modules.size} modules, " ++
+    s!"{failed} with errors, {duplicates} repeated names left out")
   return 0

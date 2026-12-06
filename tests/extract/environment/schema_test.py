@@ -36,6 +36,7 @@ HEADER_FIELDS = {
     "value_nodes",
     "width",
     "scoped_notation",
+    "duplicates_dropped",
 }
 REQUIRED_FIELDS = {
     "name",
@@ -56,6 +57,7 @@ OPTIONAL_FIELDS = {
     "value",
     "value_truncated",
     "errors",
+    "also_in",
 }
 BINDER_KINDS = {"default", "implicit", "strict_implicit", "instance"}
 INFOS = {
@@ -105,13 +107,14 @@ EXPECTED: dict[str, str | None] = {
     "Relation.EqvGen": None,
     "AddCommMagma": None,
     AUX: None,
+    "CategoryTheory.Abelian.instIsStableUnderCobaseChangeMonomorphisms": None,
 }
 """Each sampled constant and why it is left out, or None if it is indexed: a
 theorem, structures and classes with parents, a definition and its
 ``to_additive`` twin, a ``simps`` lemma, a ``reassoc`` lemma, a deprecated
 alias, instances, constructors, inductive types, a definition whose value was
-too large to print, one whose value failed to print, and one of each kind of
-auxiliary constant."""
+too large to print, one whose value failed to print, one of each kind of
+auxiliary constant, and an instance that two modules declare."""
 
 
 def _exporter_block(name: str) -> str:
@@ -149,7 +152,9 @@ def test_exporter_header_and_fields():
     assert f"def schemaVersion : Nat := {SCHEMA_VERSION}" in EXPORTER.read_text(
         encoding="utf-8"
     )
-    assert fields == REQUIRED_FIELDS | OPTIONAL_FIELDS
+    # The other modules that list a constant are added where each line is written.
+    assert fields == REQUIRED_FIELDS | OPTIONAL_FIELDS - {"also_in"}
+    assert 'setObjVal! "also_in"' in _exporter_block("main")
 
 
 def test_sample_header():
@@ -180,6 +185,11 @@ def test_sample_line(record):
         assert isinstance(record.get(key, ""), str)
     for error in record.get("errors", ()):
         assert set(error) == {"stage", "message"}
+
+
+def test_sample_has_a_constant_that_another_module_lists():
+    """The sample pins the modules that list a constant written elsewhere."""
+    assert any(record.get("also_in") for record in _lines()[1:])
 
 
 def test_sample_exclusions():

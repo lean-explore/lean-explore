@@ -114,6 +114,9 @@ class ExportedConstant:
     """Constants the type mentions, other than instances and internal names."""
 
     errors: tuple[str, ...] = ()
+    also_in: tuple[str, ...] = ()
+    """Other modules that list the constant. Lean assigns it to this one, so
+    the exporter writes it only here."""
 
 
 @dataclass
@@ -127,6 +130,10 @@ class StatementExport:
 
     constants: list[ExportedConstant] = field(default_factory=list)
     """The package's constants, in the export's order."""
+
+    duplicates_dropped: int = 0
+    """Lines the exporter left out, over the whole export, because the name
+    belongs to another module that lists it."""
 
 
 def _range(value: list[int] | None) -> Range | None:
@@ -155,6 +162,7 @@ def _constant(record: dict[str, Any]) -> ExportedConstant:
             f"{error['stage']}: {error['message']}"
             for error in record.get("errors", ())
         ),
+        also_in=tuple(record.get("also_in", ())),
     )
 
 
@@ -198,6 +206,7 @@ def read_statement_export(
     export = StatementExport(
         lean_version=header.get("lean_version", ""),
         modules=frozenset(m for m in header.get("modules", ()) if include_module(m)),
+        duplicates_dropped=header.get("duplicates_dropped", 0),
     )
     for record in lines:
         if include_module(record["module"]):

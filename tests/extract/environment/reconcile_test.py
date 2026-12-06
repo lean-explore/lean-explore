@@ -4,6 +4,7 @@ The parser's declarations are written out here as the dicts it reports, so
 these tests need neither Lean nor the parser's bindings.
 """
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -178,6 +179,85 @@ def test_generated_constant_takes_lean_range_and_type_constants(source_file):
     assert row.source_text == "@[gen] theorem b : True := trivial"
     assert row.source_link.endswith("#L7-L7")
     assert references == ["M.a"]
+
+
+def test_repeated_name_keeps_the_first_constant(source_file, caplog):
+    """A name listed by two modules has one row, from the first of them."""
+    again = constant("M.a", module="N", range=(3, 0, 3, 27), signature="M.a : False")
+    export = StatementExport(
+        "4.32.0", frozenset({"M", "N"}), CONSTANTS + [again], duplicates_dropped=2
+    )
+
+    rows, report = environment_rows(
+        [source_file], ["M"], [DECLARATIONS], [{}], export, "h/", _parser_rows
+    )
+    with caplog.at_level("INFO"):
+        report.log()
+
+    assert [row.statement_context for row, _ in rows if row.name == "M.a"] == [
+        "theorem M.a : True"
+    ]
+    assert (report.repeated_names, report.missing_files) == (1, 0)
+    assert "1 repeated rows left out here, 2 by the exporter" in caplog.text
+
+
+def test_one_row_per_name_prefers_the_module_lean_assigns(source_file, tmp_path):
+    """A row the parser builds elsewhere does not take a name the export assigns."""
+    other = tmp_path / "N.lean"
+    other.write_text(SOURCE, encoding="utf-8")
+    export = StatementExport("4.32.0", frozenset({"M"}), CONSTANTS)
+
+    rows, report = environment_rows(
+        [other, source_file],
+        ["N", "M"],
+        [DECLARATIONS, DECLARATIONS],
+        [{}, {}],
+        export,
+        "h/",
+        _parser_rows,
+    )
+
+    names = [row.name for row, _ in rows]
+    assert names.count("M.a") == 1
+    assert {row.module for row, _ in rows if row.name == "M.a"} == {"M"}
+    assert report.repeated_names == 2
+
+
+@pytest.mark.parametrize("listed_twice", [False, True])
+def test_instance_declared_again_in_another_module(source_file, tmp_path, listed_twice):
+    """A module that declares another module's instance again matches the export.
+
+    The export names that module in ``also_in`` or, as an older export does,
+    lists the constant a second time under it.
+    """
+    other = tmp_path / "N.lean"
+    other.write_text(SOURCE, encoding="utf-8")
+    instance = CONSTANTS[1]
+    if listed_twice:
+        constants = [*CONSTANTS, replace(instance, module="N")]
+    else:
+        constants = [
+            replace(c, also_in=("N",)) if c is instance else c for c in CONSTANTS
+        ]
+    export = StatementExport("4.32.0", frozenset({"M", "N"}), constants)
+
+    rows, report = environment_rows(
+        [source_file, other],
+        ["M", "N"],
+        [DECLARATIONS, [DECLARATIONS[1]]],
+        [{}, {}],
+        export,
+        "h/",
+        _parser_rows,
+    )
+
+    assert report.inconsistent_modules == {}
+    assert [(row.module, row.name) for row, _ in rows] == [
+        ("M", "M.a"),
+        ("M", "M.instInhabitedNat"),
+        ("M", "M.b"),
+        ("M", "M.b_real"),
+    ]
 
 
 def test_guessed_name_that_lean_lacks_is_dropped(source_file):

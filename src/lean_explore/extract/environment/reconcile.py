@@ -23,10 +23,16 @@ the body of a definition, and the names a signature refers to. Per module:
 - Declarations of the parser that are not indexed constants are dropped: a
   name an attribute was guessed to generate that Lean does not have, and a
   declaration whose constant is left out of the index.
+
+A name has one row, from the module Lean assigns it to. The exporter writes
+each name from that module only and lists the others in ``also_in``; a name
+that still occurs twice, as in an older export, keeps its first row, which is
+the one from that module. Another module may declare the same constant again,
+as two files that do not import each other can declare the same instance.
+It is still consistent with the export, which has the range of the first
+declaration, and its declaration of the constant is dropped.
 """
 
-import logging
-from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -39,6 +45,7 @@ from lean_explore.extract.environment.export import (
     StatementExport,
     exclusions,
 )
+from lean_explore.extract.environment.report import Reconciliation
 from lean_explore.extract.environment.statement import (
     SourceBody,
     exact_statement,
@@ -46,8 +53,6 @@ from lean_explore.extract.environment.statement import (
 )
 from lean_explore.extract.source.statement_context import StatementContext
 from lean_explore.extract.types import Declaration
-
-logger = logging.getLogger(__name__)
 
 ENVIRONMENT_ROUTE = "environment"
 """Route of a statement written from the export."""
@@ -62,70 +67,6 @@ ParserRows = Callable[
     [Path, list[dict[str, Any]], dict[int, StatementContext]], list[Row]
 ]
 """Builds the rows of a file that the parser reads alone."""
-
-
-@dataclass
-class Reconciliation:
-    """What reconciling a package's parser output with its export did."""
-
-    covered_files: int = 0
-    uncovered_modules: list[str] = field(default_factory=list)
-    """Modules with a source file that the export does not cover."""
-
-    inconsistent_modules: dict[str, str] = field(default_factory=dict)
-    """Covered modules read by the parser alone, with the first mismatch."""
-
-    matched_by_name: int = 0
-    matched_by_range: int = 0
-    export_only: Counter[str] = field(default_factory=Counter)
-    """Rows the parser has no declaration for, by kind."""
-
-    dropped: Counter[str] = field(default_factory=Counter)
-    """Parser declarations without an indexed constant, by reason."""
-
-    missing_files: int = 0
-    """Indexed constants of covered modules without a source file."""
-
-    fallback_rows: int = 0
-    """Rows of uncovered and inconsistent modules, built by the parser."""
-
-    def log(self) -> None:
-        """Log what was combined."""
-        logger.info(
-            "Exact statements for %d files: %d rows matched by name, %d by "
-            "range, %d from the export alone (%s)",
-            self.covered_files,
-            self.matched_by_name,
-            self.matched_by_range,
-            sum(self.export_only.values()),
-            ", ".join(f"{k} {v}" for k, v in self.export_only.most_common()),
-        )
-        if self.dropped:
-            logger.info(
-                "Dropped parser declarations: %s",
-                ", ".join(f"{k} {v}" for k, v in self.dropped.most_common()),
-            )
-        logger.log(
-            logging.WARNING if self.fallback_rows else logging.INFO,
-            "Fallback to reconstructed statements: %d rows from %d modules "
-            "(%d not in the export, %d not matching it)",
-            self.fallback_rows,
-            len(self.uncovered_modules) + len(self.inconsistent_modules),
-            len(self.uncovered_modules),
-            len(self.inconsistent_modules),
-        )
-        if self.uncovered_modules:
-            logger.warning(
-                "Modules not in the export include %s",
-                ", ".join(self.uncovered_modules[:5]),
-            )
-        for module, reason in list(self.inconsistent_modules.items())[:20]:
-            logger.warning("Export does not match the source of %s: %s", module, reason)
-        if self.missing_files:
-            logger.warning(
-                "%d exported constants are in modules without a source file",
-                self.missing_files,
-            )
 
 
 def _lean_range(declaration: dict[str, Any]) -> Range:
@@ -207,23 +148,30 @@ def _mismatch(
     file: _File,
     constants: list[ExportedConstant],
     by_name: dict[str, ExportedConstant],
+    elsewhere: list[ExportedConstant],
 ) -> str | None:
     """Find a sign that the export was not built from a file's source.
 
-    ``constants`` are all the module's constants, indexed or not. A written
-    name may be private in Lean without a ``private`` keyword: a constructor
-    of a private type, or a declaration that the module system keeps private.
+    ``constants`` are all the module's constants, indexed or not, and
+    ``elsewhere`` the constants of other modules that this one declares
+    again. A written name may be private in Lean without a ``private``
+    keyword: a constructor of a private type, or a declaration that the
+    module system keeps private.
     """
     for name, declaration in _authored(file.declarations).items():
         constant = by_name.get(name) or by_name.get(_private_name(file.module, name))
         if constant is None:
             return f"{name} is not in the export"
+        if file.module in constant.also_in:
+            continue
         if constant.module != file.module or constant.range != _lean_range(declaration):
             return f"{name} has range {constant.range} in the export"
     ranges = {constant.range for constant in constants}
-    for lean_range in _unnamed_instances(file.declarations):
-        if lean_range not in ranges:
-            return f"no exported constant has the range {lean_range}"
+    unmatched = [r for r in _unnamed_instances(file.declarations) if r not in ranges]
+    # An instance declared again has the range of the other module's declaration.
+    again = sum(1 for constant in elsewhere if constant.kind == "instance")
+    if len(unmatched) > again:
+        return f"no exported constant has the range {unmatched[0]}"
     for constant in constants:
         if constant.range is not None and constant.range[2] > len(file.lines):
             return f"{constant.name} ends past the end of the file"
@@ -303,18 +251,22 @@ def _count_dropped(
     file: _File,
     rows: list[Row],
     reasons: dict[str, str],
+    elsewhere: list[ExportedConstant],
     report: Reconciliation,
 ) -> None:
     """Count the parser's stored declarations that did not become rows."""
     from lean_explore.extract.source.reader import is_stored
 
     kept = {row.name for row, _ in rows}
+    again = {constant.name for constant in elsewhere}
     for declaration in file.declarations:
         name = declaration["name"]
         if not name or name in kept or not is_stored(declaration, False):
             continue
         reason = reasons.get(name) or reasons.get(_private_name(file.module, name))
-        if reason is not None:
+        if name in again:
+            report.dropped["declared again: assigned to another module"] += 1
+        elif reason is not None:
             report.dropped[f"not indexed: {reason}"] += 1
         else:
             report.dropped[f"not in Lean: {declaration['origin'] or 'source'}"] += 1
@@ -326,6 +278,29 @@ def _fallback(rows: list[Row], report: Reconciliation) -> list[Row]:
         row.statement_route = FALLBACK_ROUTE
     report.fallback_rows += len(rows)
     return rows
+
+
+_Groups = dict[str, list[ExportedConstant]]
+
+
+def _group(
+    constants: list[ExportedConstant], reasons: dict[str, str]
+) -> tuple[_Groups, _Groups, _Groups]:
+    """Group constants by module: all, indexed, and declared again elsewhere.
+
+    The third group holds, for each module that ``also_in`` names, the
+    constants it declares again although the export assigns them elsewhere.
+    """
+    by_module: _Groups = {}
+    indexed: _Groups = {}
+    elsewhere: _Groups = {}
+    for constant in constants:
+        by_module.setdefault(constant.module, []).append(constant)
+        if constant.name not in reasons:
+            indexed.setdefault(constant.module, []).append(constant)
+        for module in constant.also_in:
+            elsewhere.setdefault(module, []).append(constant)
+    return by_module, indexed, elsewhere
 
 
 def environment_rows(
@@ -353,15 +328,11 @@ def environment_rows(
     Returns:
         The rows in file order, and what the reconciliation did.
     """
-    report = Reconciliation()
-    reasons = exclusions(export.constants)
-    by_name = {constant.name: constant for constant in export.constants}
-    by_module: dict[str, list[ExportedConstant]] = {}
-    indexed: dict[str, list[ExportedConstant]] = {}
-    for constant in export.constants:
-        by_module.setdefault(constant.module, []).append(constant)
-        if constant.name not in reasons:
-            indexed.setdefault(constant.module, []).append(constant)
+    report = Reconciliation(exporter_repeated_names=export.duplicates_dropped)
+    constants = _first_of_each_name(export.constants, report)
+    reasons = exclusions(constants)
+    by_name = {constant.name: constant for constant in constants}
+    by_module, indexed, elsewhere = _group(constants, reasons)
     rows: list[Row] = []
     seen_modules = set()
     files = zip(paths, modules, parsed, contexts, strict=True)
@@ -373,10 +344,11 @@ def environment_rows(
             file = _File(path, module, declarations, file_contexts)
             file.read()
             constants = indexed.get(module, [])
-            mismatch = _mismatch(file, by_module.get(module, []), by_name)
+            again = elsewhere.get(module, [])
+            mismatch = _mismatch(file, by_module.get(module, []), by_name, again)
             if mismatch is None:
                 file_rows = _covered_rows(file, constants, link_base, report)
-                _count_dropped(file, file_rows, reasons, report)
+                _count_dropped(file, file_rows, reasons, again, report)
                 report.covered_files += 1
                 rows.extend(file_rows)
                 continue
@@ -384,8 +356,56 @@ def environment_rows(
         fallback = parser_rows(path, declarations, file_contexts)
         rows.extend(_fallback(fallback, report))
     report.missing_files = sum(
-        len(constants)
-        for module, constants in indexed.items()
+        len(module_constants)
+        for module, module_constants in indexed.items()
         if module not in seen_modules
     )
-    return rows, report
+    return _one_row_per_name(rows, by_name, report), report
+
+
+def _first_of_each_name(
+    constants: list[ExportedConstant], report: Reconciliation
+) -> list[ExportedConstant]:
+    """Keep the first constant of each name.
+
+    The export lists modules in import order, and Lean assigns a name that
+    several modules list to the first of them, so the first is the one Lean
+    assigns it to. The modules of the others are added to its ``also_in``.
+    """
+    first: dict[str, int] = {}
+    kept: list[ExportedConstant] = []
+    for constant in constants:
+        index = first.get(constant.name)
+        if index is None:
+            first[constant.name] = len(kept)
+            kept.append(constant)
+            continue
+        report.repeated_names += 1
+        earlier = kept[index]
+        if constant.module != earlier.module and constant.module not in earlier.also_in:
+            kept[index] = replace(earlier, also_in=(*earlier.also_in, constant.module))
+    return kept
+
+
+def _one_row_per_name(
+    rows: list[Row], by_name: dict[str, ExportedConstant], report: Reconciliation
+) -> list[Row]:
+    """Keep one row of each name.
+
+    The row kept is the one of the module the export assigns the name to,
+    or else the first.
+    """
+    chosen: dict[str, int] = {}
+    for index, (row, _) in enumerate(rows):
+        first = chosen.setdefault(row.name, index)
+        owner = by_name.get(row.name)
+        if (
+            first != index
+            and owner is not None
+            and row.module == owner.module
+            and rows[first][0].module != owner.module
+        ):
+            chosen[row.name] = index
+    kept = set(chosen.values())
+    report.repeated_names += len(rows) - len(kept)
+    return [row for index, row in enumerate(rows) if index in kept]
