@@ -3,7 +3,9 @@
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use lean_source::json::{JsonOptions, write_commands, write_decls};
+use lean_source::json::{JsonOptions, write_commands, write_decls, write_statements};
+use lean_source::refs::{Project, SourceFile};
+use lean_source::statement::{File as StatementFile, statement_contexts};
 use rayon::prelude::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,6 +23,12 @@ options:
   --jobs N       number of worker threads (default: all cores)
   --text         include signature and doc comment text
   --commands     write one object per command (kind, range, namespace) instead
+  --statements   write one object per named declaration instead: its statement with the
+                 namespace, opens and section variables it uses, and for an alias or a
+                 generated constant the statement it comes from and a note
+  --known-names FILE
+                 names declared outside the files and the context, one per line, that
+                 --statements resolves alias targets against
   --no-project   read each file on its own: generated names and inherited fields are not
                  resolved against the other files
   --translation-ranges-at-name
@@ -39,6 +47,8 @@ struct Opts {
     jobs: Option<usize>,
     text: bool,
     commands: bool,
+    statements: bool,
+    known_names: Option<PathBuf>,
     name_ranges: bool,
     no_project: bool,
     mmap: bool,
@@ -54,6 +64,8 @@ fn args() -> Result<Opts, String> {
         jobs: None,
         text: false,
         commands: false,
+        statements: false,
+        known_names: None,
         name_ranges: false,
         no_project: false,
         mmap: false,
@@ -77,6 +89,10 @@ fn args() -> Result<Opts, String> {
             }
             "--text" => o.text = true,
             "--commands" => o.commands = true,
+            "--statements" => o.statements = true,
+            "--known-names" => {
+                o.known_names = Some(it.next().ok_or("--known-names needs a value")?.into())
+            }
             "--translation-ranges-at-name" => o.name_ranges = true,
             "--no-project" => o.no_project = true,
             "--mmap" => o.mmap = true,
@@ -92,6 +108,14 @@ fn args() -> Result<Opts, String> {
     }
     if o.no_project && !o.context.is_empty() {
         return Err("--context cannot be combined with --no-project".into());
+    }
+    if o.statements && (o.commands || o.no_project || o.stats) {
+        return Err(
+            "--statements cannot be combined with --commands, --no-project or --stats".into(),
+        );
+    }
+    if o.known_names.is_some() && !o.statements {
+        return Err("--known-names needs --statements".into());
     }
     Ok(o)
 }
@@ -195,6 +219,126 @@ fn needs_context(data: &[u8]) -> bool {
         || memchr::memmem::find(data, b"to_dual").is_some()
 }
 
+/// Reads and parses files in parallel, keeping their bytes.
+fn read_parsed(jobs: &[Job], mmap: bool) -> std::io::Result<Vec<(Data, lean_source::Parsed)>> {
+    jobs.par_iter()
+        .map(|j| {
+            let data = read(&j.path, mmap)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", j.path.display())))?;
+            let parsed = lean_source::parse(&data);
+            Ok((data, parsed))
+        })
+        .collect()
+}
+
+/// The files of a project as reference resolution reads them.
+fn source_files<'a>(
+    parsed: &'a [(Data, lean_source::Parsed)],
+    jobs: &'a [Job],
+) -> Vec<SourceFile<'a>> {
+    parsed
+        .iter()
+        .zip(jobs)
+        .map(|((data, parsed), job)| SourceFile {
+            module: &job.module,
+            source: data,
+            parsed,
+        })
+        .collect()
+}
+
+/// Parses the files as one project with the context files, resolves the references of every
+/// declaration, and writes the statement context of each named declaration in file order.
+fn write_statement_contexts(o: &Opts, jobs: &[Job], context_jobs: &[Job]) -> std::io::Result<()> {
+    let known_names: Vec<String> = match &o.known_names {
+        Some(path) => std::fs::read_to_string(path)?
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(String::from)
+            .collect(),
+        None => Vec::new(),
+    };
+    let context = read_parsed(context_jobs, o.mmap)?;
+    let first = read_parsed(jobs, o.mmap)?;
+    let needs_project = jobs.len() > 1
+        || !context_jobs.is_empty()
+        || first
+            .iter()
+            .any(|(_, parsed)| parsed.needs_structure_context || parsed.needs_simps_context);
+    let files = if needs_project {
+        let ctx = lean_source::Context::build(
+            context.iter().chain(&first).map(|(_, parsed)| parsed),
+            o.name_ranges,
+        );
+        first
+            .into_par_iter()
+            .map(|(data, parsed)| {
+                if parsed.needs_structure_context
+                    || parsed.needs_simps_context
+                    || needs_context(&data)
+                {
+                    let again = lean_source::parse_in(&data, &ctx);
+                    (data, again)
+                } else {
+                    (data, parsed)
+                }
+            })
+            .collect()
+    } else {
+        first
+    };
+    let (sources, context_sources) = (
+        source_files(&files, jobs),
+        source_files(&context, context_jobs),
+    );
+    let references = Project::with_context(&sources, &context_sources, &known_names, false)
+        .detailed_references();
+    let statement_files: Vec<StatementFile> = files
+        .iter()
+        .zip(&references)
+        .map(|((data, parsed), references)| StatementFile::new(data, parsed, Some(references)))
+        .collect();
+    let contexts = statement_contexts(&statement_files);
+    let names: Vec<&str> = jobs.iter().map(|job| job.file.as_str()).collect();
+    let mut writer: Box<dyn Write> = match &o.out {
+        Some(path) => Box::new(std::io::BufWriter::with_capacity(
+            OUTPUT_BUFFER_BYTES,
+            std::fs::File::create(path)?,
+        )),
+        None => Box::new(std::io::BufWriter::with_capacity(
+            OUTPUT_BUFFER_BYTES,
+            std::io::stdout().lock(),
+        )),
+    };
+    let batches = jobs
+        .chunks(1024)
+        .zip(statement_files.chunks(1024))
+        .zip(contexts.chunks(1024));
+    for ((batch_jobs, batch_files), batch_contexts) in batches {
+        let outputs: Vec<String> = batch_jobs
+            .par_iter()
+            .zip(batch_files)
+            .zip(batch_contexts)
+            .map(|((job, file), file_contexts)| {
+                let mut out = String::new();
+                write_statements(
+                    &mut out,
+                    &job.file,
+                    &job.module,
+                    &file.declarations,
+                    file_contexts,
+                    &names,
+                );
+                out
+            })
+            .collect();
+        for output in outputs {
+            writer.write_all(output.as_bytes())?;
+        }
+    }
+    writer.flush()
+}
+
 fn main() {
     let o = match args() {
         Ok(o) => o,
@@ -229,6 +373,13 @@ fn main() {
             eprintln!("lean-source: {e}");
             std::process::exit(1);
         });
+    }
+    if o.statements {
+        write_statement_contexts(&o, &jobs, &context_jobs).unwrap_or_else(|e| {
+            eprintln!("lean-source: {e}");
+            std::process::exit(1);
+        });
+        return;
     }
     let t_walk = t0.elapsed();
     let opts = JsonOptions { text: o.text };

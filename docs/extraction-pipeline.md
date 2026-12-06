@@ -79,7 +79,9 @@ in the file. A model shown only `theorem foo : a * b = b * a` has to guess what
 - **The statement with its scope.** Source extraction records, for every
   declaration, the namespace, the opened namespaces, a `variable` line with
   exactly the section variables the declaration uses, and the declaration up
-  to its proof (`extract/source/statement_context.py`). An alias or a
+  to its proof. The Rust parser writes it (`lean_source_parser.statement_contexts`,
+  documented in `src/lean_explore/parser/crates/lean-source/src/statement.rs`),
+  called from `extract/source/statement_context.py`. An alias or a
   constant that an attribute generates (`to_additive`, `to_dual`, `reassoc`,
   `simps` and so on) gets the statement it comes from and a sentence saying
   how it differs. Declarations extracted through doc-gen4 have no recorded

@@ -132,6 +132,50 @@ impl DeclKind {
     pub fn is_virtual(self) -> bool {
         matches!(self, DeclKind::Example | DeclKind::ProofWanted)
     }
+
+    /// Every kind.
+    pub const ALL: [DeclKind; 32] = {
+        use DeclKind::*;
+        [
+            Theorem,
+            Lemma,
+            Def,
+            Abbrev,
+            Opaque,
+            Axiom,
+            Example,
+            Instance,
+            Structure,
+            Class,
+            ClassInductive,
+            ClassAbbrev,
+            Inductive,
+            Coinductive,
+            IrreducibleDef,
+            Alias,
+            ProofWanted,
+            Initialize,
+            RegisterOption,
+            Syntax,
+            Notation,
+            Macro,
+            Elab,
+            Simproc,
+            Constructor,
+            Field,
+            WhereDecl,
+            ParentProjection,
+            LetRec,
+            ConfigElab,
+            UnifHint,
+            SyntaxCategory,
+        ]
+    };
+
+    /// The kind that [`DeclKind::as_str`] names `name`.
+    pub fn from_name(name: &str) -> Option<DeclKind> {
+        DeclKind::ALL.into_iter().find(|kind| kind.as_str() == name)
+    }
 }
 
 /// One attribute instance inside `@[...]`.

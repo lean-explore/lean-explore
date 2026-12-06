@@ -21,8 +21,17 @@ arguments are missing. Names that only shadow others, such as private declaratio
 and structure fields, are included, and so can be the declaration's own name; a
 caller keeps the ones it stores. `include_approximate=True` lets names derived by a
 naming rule be referred to as well.
+
+`statement_contexts(paths, root=..., context_paths=..., known_names=...)` writes, for
+every named declaration, what it states with the scope it relies on: the namespace,
+the `open` commands, a `variable` line with the section variables it uses, and the
+declaration up to its proof. An alias or a generated constant gets the statement it
+comes from and a note. It returns one dict per path from declaration index to
+`(statement, note)`; `declarations=` reuses a `parse_files(..., references=True)`
+result instead of parsing again, and `structured=True` adds the parts of each
+statement.
 """
 
-from ._native import commands, parse, parse_files
+from ._native import commands, parse, parse_files, statement_contexts
 
-__all__ = ["commands", "parse", "parse_files"]
+__all__ = ["commands", "parse", "parse_files", "statement_contexts"]

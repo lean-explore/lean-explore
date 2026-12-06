@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed request no longer ends the run. A rejected credential or model
   does, and so does a provider that answers none of the first requests.
 - The cache scan of earlier extraction databases no longer loads embeddings.
+- Statement contexts are written by the Rust parser
+  (`lean_source_parser.statement_contexts`, `lean-source --statements`)
+  instead of Python code. The stored contexts are unchanged; on Mathlib the
+  step takes 3 s instead of 32 s.
 
 ## [1.3.0] - 2026-08-02
 
