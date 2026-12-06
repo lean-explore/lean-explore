@@ -1,5 +1,5 @@
 {
-  "_comment": "ASSUMPTIONS, used only by the dry run to estimate tokens a model will produce. Replace every figure with the pilot's measurements (analyze reports them per arm) before planning a larger tier. DeepSeek Flash 1017 reasoning: about 1,400 tokens per declaration at every effort, from the earlier comparison, where reasoning could not be shortened and was about three quarters of the bill. Terra reasoning figures are guesses: no measurement exists. Codex request overhead (the tool's own context per request) is a guess to be measured.",
+  "_comment": "ASSUMPTIONS, used only by the dry run to estimate tokens a model will produce. Replace every figure with the pilot's measurements (analyze reports them per arm) before planning a larger tier. DeepSeek Flash 1017 reasoning: about 1,400 tokens per declaration at every effort, as measured on a sample of Mathlib declarations, where reasoning could not be shortened and was about three quarters of the bill. Terra reasoning figures are guesses: no measurement exists. Codex request overhead (the tool's own context per request) is a guess to be measured.",
   "generation": {
     "terra": {
       "output_tokens_per_declaration": 180,

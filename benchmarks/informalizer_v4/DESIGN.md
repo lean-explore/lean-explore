@@ -164,7 +164,7 @@ Projection for `exact__deepseek-flash-1017__high__g8` alone, from fixture prompt
 | screening | 19,430 | 13.58 | 11.42 | 25.64 |
 | certification | 246,689 | 172.41 | 145.05 | 592.15 |
 
-That is $0.70 per 1,000 generated declarations, and about $211 for all 302,000. A figure of $0.27 per 1,000 with reasoning would follow from an output price near $0.15 per million at 1,400 reasoning tokens, or from about 380 reasoning tokens per declaration at the list price. The pilot's recorded usage tells the two apart. The reviewer stage, at its assumed 2,500 reasoning tokens per review, is most of the grading cost.
+That is $0.70 per 1,000 generated declarations, and about $211 for all 302,000. Generation at $0.27 per 1,000 with reasoning would need an output price near $0.15 per million at 1,400 reasoning tokens, or about 380 reasoning tokens per declaration at the list price. The pilot's recorded usage tells the two apart. The reviewer stage, at its assumed 2,500 reasoning tokens per review, is most of the grading cost.
 
 ## Reproducibility
 

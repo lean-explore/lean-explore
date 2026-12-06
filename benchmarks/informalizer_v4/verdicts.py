@@ -75,8 +75,8 @@ def parse_verdict(text: str | None) -> dict[str, Any] | None:
 
     Returns:
         ``verdict``, ``issues`` (each with a known category, or ``other``)
-        and ``summary``; None when the answer has no valid verdict, so that
-        the call is retried.
+        and ``summary``; None when the answer has no valid verdict. Such an
+        answer is not retried, and its item stays unresolved.
     """
     if not text:
         return None

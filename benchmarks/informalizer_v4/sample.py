@@ -1,7 +1,7 @@
 """Draw and freeze the declarations each tier grades.
 
-Two designs. ``files`` takes whole files at random, as the earlier
-comparisons did; every declaration of a chosen file is generated and graded.
+Two designs. ``files`` takes whole files at random; every declaration of a
+chosen file is generated and graded.
 ``declarations`` draws a stratified simple random sample of declarations
 across the whole frame, with proportional allocation so that every
 declaration has the same inclusion probability; each sampled declaration is
