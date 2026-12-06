@@ -328,7 +328,12 @@ def main() -> int:
         if not ok:
             false_pos.append(p)
         if anonymous and p["name"] is not None:
-            named = "instance_names_" + ("approximate" if p["approximate"] else "exact")
+            if not p["approximate"]:
+                named = "instance_names_exact"
+            elif p.get("low_confidence"):
+                named = "instance_names_approximate_low"
+            else:
+                named = "instance_names_approximate"
             prec[named + "_total"] += 1
             prec[named + "_ok"] += (p["module"], norm(p["name"])) in ref_names
 
@@ -371,7 +376,7 @@ def main() -> int:
                 f"precision ({key} parser declarations): {prec[key + '_ok']}/{t}"
                 f" = {prec[key + '_ok'] / t:.4%}"
             )
-    for key in ("exact", "approximate"):
+    for key in ("exact", "approximate", "approximate_low"):
         t = prec[f"instance_names_{key}_total"]
         if t:
             ok = prec[f"instance_names_{key}_ok"]

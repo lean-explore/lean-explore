@@ -36,6 +36,8 @@ pub struct SimpsName {
     pub name: String,
     /// Whether a step depended on something only Lean's elaborator knows.
     pub approximate: bool,
+    /// Whether an approximate name rests on a guess that is often wrong.
+    pub low_confidence: bool,
 }
 
 /// The structures whose values `simps` does not take apart unless asked to.
@@ -71,6 +73,7 @@ pub fn apply_simps_names(parsed: &mut Parsed, names: &[SimpsName]) {
             parent: Some(found.decl),
             origin: Some(attr.name),
             approximate: found.approximate,
+            low_confidence: found.approximate && found.low_confidence,
         });
     }
 }
@@ -127,10 +130,21 @@ const DOUBT_PROOF: Doubts = 2;
 const DOUBT_STRUCTURE: Doubts = 4;
 /// Whether a value reduces to a constructor is not known.
 const DOUBT_UNFOLD: Doubts = 8;
-/// The doubts a name may carry and still be emitted, as approximate. Measured on Mathlib,
-/// names with no doubt or a doubt about the type alone are right in over 98 cases out of
-/// 100; any other doubt brings that under 85.
-const EMITTED_DOUBTS: Doubts = DOUBT_TYPE;
+/// The doubts a name may carry and keep high confidence. Measured on Mathlib, names with no
+/// doubt or a doubt about the type alone are right in over 98 cases out of 100; any other
+/// doubt brings that under 85.
+const CONFIDENT_DOUBTS: Doubts = DOUBT_TYPE;
+
+/// Whether a name with these doubts is left out: measured on Mathlib, fewer than half of
+/// the names that may unfold to a constructor and also hold a proof, or also have both
+/// their type and structure in doubt, are right.
+fn left_out(doubts: Doubts) -> bool {
+    let unfold = doubts & DOUBT_UNFOLD != 0;
+    let proof = doubts & DOUBT_PROOF != 0;
+    let type_and_structure =
+        doubts & (DOUBT_TYPE | DOUBT_STRUCTURE) == DOUBT_TYPE | DOUBT_STRUCTURE;
+    unfold && (proof || type_and_structure)
+}
 
 /// How a constructor application is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -740,7 +754,7 @@ impl<'n, 'p, 'a> Simps<'n, 'p, 'a> {
                     continue;
                 }
                 for (name, doubts) in self.names(file, number as u32, attr) {
-                    if doubts & !EMITTED_DOUBTS != 0 {
+                    if left_out(doubts) {
                         continue;
                     }
                     out.push(SimpsName {
@@ -748,6 +762,7 @@ impl<'n, 'p, 'a> Simps<'n, 'p, 'a> {
                         attr,
                         name,
                         approximate: doubts != 0,
+                        low_confidence: doubts & !CONFIDENT_DOUBTS != 0,
                     });
                 }
             }

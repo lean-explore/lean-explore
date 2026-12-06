@@ -16,7 +16,8 @@ use super::elab::{Elab, Facts, Frame, Naming, Shape, Term, syn_head};
 use super::term::{Binder, Reader, Syn};
 use super::tokens::{Token, flatten, tokenize_terms};
 use super::{Project, slice};
-use crate::scan::{DeclKind, Parsed};
+use crate::lexer::{self, Kind};
+use crate::scan::{Attr, Decl, DeclKind, Parsed, Span};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -30,6 +31,20 @@ pub struct InstanceName {
     pub name: String,
     /// Whether a step depended on something only Lean's elaborator knows.
     pub approximate: bool,
+    /// Whether an approximate name rests on a guess that is often wrong.
+    pub low_confidence: bool,
+    /// The names that `to_additive` and `to_dual` attributes without a target give the
+    /// instance's translations.
+    pub translations: Vec<InstanceTranslation>,
+}
+
+/// The translation of an anonymous instance by a `to_additive` or `to_dual` attribute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceTranslation {
+    /// Index of the attribute in `Parsed::attrs`.
+    pub attr: u32,
+    /// The fully qualified name, from Mathlib's `guessName` on the instance's name.
+    pub name: String,
 }
 
 /// The name of one instance before suffixes make it unique.
@@ -39,6 +54,7 @@ struct Base {
     namespace: String,
     name: String,
     approximate: bool,
+    low_confidence: bool,
 }
 
 /// The stack of each thread that derives names.
@@ -47,15 +63,66 @@ pub(super) const STACK_BYTES: usize = 64 << 20;
 /// The classes whose instances say how terms are coerced.
 const COERCION_CLASSES: [&[u8]; 4] = [b"SetLike", b"FunLike", b"EquivLike", b"CoeSort"];
 
-/// Gives anonymous instances the names derived for them, marked as generated.
-pub fn apply_instance_names(parsed: &mut Parsed, names: &[InstanceName]) {
+/// Gives anonymous instances the names derived for them, marked as generated, and adds
+/// their translations. With `ranges_at_name`, a translation's range is the attribute's
+/// name, as newer Mathlib records it, instead of the attribute instance.
+pub fn apply_instance_names(parsed: &mut Parsed, names: &[InstanceName], ranges_at_name: bool) {
     for found in names {
-        if let Some(decl) = parsed.decls.get_mut(found.decl as usize) {
-            decl.name = Some(found.name.clone());
-            decl.generated = true;
-            decl.approximate = found.approximate;
+        let low_confidence = found.approximate && found.low_confidence;
+        let Some(decl) = parsed.decls.get_mut(found.decl as usize) else {
+            continue;
+        };
+        decl.name = Some(found.name.clone());
+        decl.generated = true;
+        decl.approximate = found.approximate;
+        decl.low_confidence = low_confidence;
+        let kind = decl.kind;
+        for translation in &found.translations {
+            let attr = parsed.attrs[translation.attr as usize];
+            let range = match ranges_at_name {
+                true => attr.name,
+                false => Span::new(attr.name.start, attr.span.end),
+            };
+            parsed.decls.push(Decl {
+                kind,
+                name: Some(translation.name.clone()),
+                generated: true,
+                range,
+                selection: attr.name,
+                keyword: attr.name,
+                signature: attr.span,
+                type_: None,
+                body: None,
+                doc: None,
+                attrs: (0, 0),
+                modifiers: 0,
+                parent: Some(found.decl),
+                origin: Some(attr.name),
+                approximate: true,
+                low_confidence,
+            });
         }
     }
+}
+
+/// Whether a `to_additive` or `to_dual` attribute names its target after the declaration:
+/// it writes no target and none of `self`, `none` or `existing`.
+fn translates_by_name(source: &[u8], attr: &Attr) -> bool {
+    let mut tokens = Vec::new();
+    lexer::lex(
+        slice(source, Span::new(attr.name.end, attr.span.end)),
+        &mut tokens,
+    );
+    let mut depth = 0u32;
+    for token in &tokens {
+        match token.kind {
+            Kind::Open => depth += 1,
+            Kind::Close => depth = depth.saturating_sub(1),
+            Kind::Ident if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Lean's `String.capitalize`, which changes only ASCII letters.
@@ -190,6 +257,19 @@ pub(super) fn read_facts<'a>(naming: &Naming<'_, 'a>) -> Facts<'a> {
             },
         }
     }
+    let has_facts = |facts: &Facts<'a>, name: &str| {
+        facts.setlike.contains_key(name)
+            || facts.funlike.contains_key(name)
+            || facts.coe_sort.contains_key(name)
+            || facts.coe_sort_unread.contains(name)
+    };
+    for index in &project.files {
+        for (_, source, target) in &index.file.parsed.translations {
+            if has_facts(&facts, source) && !has_facts(&facts, target) {
+                facts.translated.entry(target).or_insert(source);
+            }
+        }
+    }
     facts
 }
 
@@ -244,7 +324,61 @@ impl<'a> Project<'a> {
             Ok(pool) => pool.install(run),
             Err(_) => run(),
         };
-        self.unique_names(bases)
+        let mut names = self.unique_names(bases);
+        self.translate_instance_names(&mut names);
+        names
+    }
+
+    /// Names the translations of anonymous instances as Mathlib's `targetName` does: the
+    /// namespace through the translations registered for it, the last component through
+    /// `guessName`.
+    fn translate_instance_names(&self, names: &mut [Vec<InstanceName>]) {
+        let mut registered: [HashMap<&str, &str>; 2] = [HashMap::new(), HashMap::new()];
+        for index in &self.files {
+            for (k, source, target) in &index.file.parsed.translations {
+                registered[*k as usize].entry(source).or_insert(target);
+            }
+        }
+        for (file, names) in names.iter_mut().enumerate() {
+            let index = &self.files[file];
+            let parsed = index.file.parsed;
+            for found in names.iter_mut() {
+                let decl = &parsed.decls[found.decl as usize];
+                for number in decl.attrs.0..decl.attrs.1 {
+                    let attr = &parsed.attrs[number as usize];
+                    let k = match slice(index.file.source, attr.name) {
+                        b"to_additive" => 0,
+                        b"to_dual" => 1,
+                        _ => continue,
+                    };
+                    if !translates_by_name(index.file.source, attr) {
+                        continue;
+                    }
+                    let (namespace, last) =
+                        found.name.rsplit_once('.').unwrap_or(("", &found.name));
+                    let parts: Vec<&str> = namespace
+                        .split('.')
+                        .filter(|part| !part.is_empty())
+                        .collect();
+                    let translated = (1..=parts.len()).rev().find_map(|len| {
+                        let target = registered[k].get(parts[..len].join(".").as_str())?;
+                        let mut out: Vec<String> = target.split('.').map(str::to_string).collect();
+                        out.extend(parts[len..].iter().map(|part| part.to_string()));
+                        Some(out)
+                    });
+                    let namespace = translated
+                        .unwrap_or_else(|| parts.iter().map(|part| part.to_string()).collect());
+                    let dict = crate::translate::Dict::shared(k);
+                    let name = crate::translate::target_name(last, &namespace, None, dict);
+                    // Lean rejects a translation that names the instance itself.
+                    if name != found.name {
+                        found
+                            .translations
+                            .push(InstanceTranslation { attr: number, name });
+                    }
+                }
+            }
+        }
     }
 
     /// Whether a constant is declared where `file` at `offset` can see it.
@@ -301,12 +435,14 @@ impl<'a> Project<'a> {
                         .reduce(|a, b| a && b)
                 };
                 let mut approximate = base.approximate;
+                let mut low_confidence = base.low_confidence;
                 let mut name = base.name.clone();
                 let mut suffix = 0;
                 while let Some(by_guess) = taken(&name)
                     && suffix < 64
                 {
                     approximate |= by_guess;
+                    low_confidence |= by_guess && base.approximate;
                     suffix += 1;
                     name = format!("{}_{suffix}", base.name);
                 }
@@ -318,6 +454,7 @@ impl<'a> Project<'a> {
                     })
                 });
                 approximate |= shadowed;
+                low_confidence |= shadowed && base.approximate;
                 let full = full(&name);
                 derived.entry(full.clone()).or_default().push((
                     file_index,
@@ -335,6 +472,8 @@ impl<'a> Project<'a> {
                     decl: base.decl,
                     name: full,
                     approximate,
+                    low_confidence,
+                    translations: Vec::new(),
                 });
             }
         }
@@ -392,7 +531,9 @@ fn base_name<'a>(naming: &Naming<'_, 'a>, file: u32, number: u32) -> Option<Base
     reader.pos = super::elab::header_start(&signature, "");
     let (binders, ty) = reader.header(signature.len());
     let ty = ty?;
-    let mut approximate = reader.uncertain || reader.pos < signature.len();
+    let read_with_guess = reader.uncertain;
+    let stopped = reader.pos < signature.len();
+    let mut approximate = read_with_guess || stopped;
     let mut elab = Elab::new(naming, reader.arena);
     let mut domains = Vec::new();
     for (k, local) in binders.iter().enumerate() {
@@ -487,6 +628,9 @@ fn base_name<'a>(naming: &Naming<'_, 'a>, file: u32, number: u32) -> Option<Base
         namespace,
         name,
         approximate,
+        // Measured on Mathlib, names are mostly wrong when the signature was not read to its
+        // end, when both reading and elaborating it guessed, or after a wild guess.
+        low_confidence: stopped || (read_with_guess && elab.uncertain) || elab.wild_guess,
     })
 }
 

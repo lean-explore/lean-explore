@@ -175,6 +175,8 @@ pub struct Decl {
     pub origin: Option<Span>,
     /// True if the name comes from a naming rule that may differ from Lean's result.
     pub approximate: bool,
+    /// True if an approximate name rests on a guess that is often wrong.
+    pub low_confidence: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1179,6 +1181,7 @@ impl<'a> Reader<'a> {
                         parent: None,
                         origin: Some(Span::new(toks[h].start, toks[h].end)),
                         approximate: false,
+                        low_confidence: false,
                     });
                 }
             }
@@ -1331,6 +1334,7 @@ impl<'a> Reader<'a> {
             parent: None,
             origin: None,
             approximate: false,
+            low_confidence: false,
         })
     }
 
@@ -1660,6 +1664,7 @@ impl<'a> Reader<'a> {
             parent: None,
             origin: None,
             approximate: false,
+            low_confidence: false,
         });
 
         let Some(full) = name else {
@@ -1690,6 +1695,7 @@ impl<'a> Reader<'a> {
                 parent: Some(idx),
                 origin: None,
                 approximate: false,
+                low_confidence: false,
             });
         }
         self.attribute_decls(Some(idx), Some(&full), kind, attrs);
@@ -1792,6 +1798,7 @@ impl<'a> Reader<'a> {
                 parent,
                 origin: Some(attr.name),
                 approximate: false,
+                low_confidence: false,
             });
         }
     }
@@ -1874,6 +1881,7 @@ impl<'a> Reader<'a> {
             parent,
             origin: Some(a.name),
             approximate,
+            low_confidence: false,
         });
     }
 
@@ -2124,6 +2132,7 @@ impl<'a> Reader<'a> {
             parent: Some(parent),
             origin: None,
             approximate: false,
+            low_confidence: false,
         });
     }
 
@@ -2437,6 +2446,7 @@ impl<'a> Reader<'a> {
                             parent: Some(parent),
                             origin: None,
                             approximate: false,
+                            low_confidence: false,
                         });
                     }
                 }
@@ -2707,6 +2717,7 @@ impl<'a> Reader<'a> {
                     parent: Some(parent),
                     origin: None,
                     approximate: false,
+                    low_confidence: false,
                 });
                 ctor = true;
                 a = j + 1;
@@ -2810,6 +2821,7 @@ impl<'a> Reader<'a> {
                     parent: Some(parent),
                     origin: None,
                     approximate,
+                    low_confidence: false,
                 });
                 if attrs.0 < attrs.1 {
                     self.attribute_decls(
@@ -2910,6 +2922,7 @@ impl<'a> Reader<'a> {
                 parent: Some(parent),
                 origin: None,
                 approximate: false,
+                low_confidence: false,
             });
         }
     }
@@ -2987,6 +3000,7 @@ impl<'a> Reader<'a> {
                 parent: Some(parent),
                 origin: None,
                 approximate: false,
+                low_confidence: false,
             });
             if let Some(bd) = body {
                 self.let_recs(idx, &name, bd + 1, e);
@@ -3084,6 +3098,7 @@ impl<'a> Reader<'a> {
                     parent: Some(parent),
                     origin: None,
                     approximate: false,
+                    low_confidence: false,
                 });
                 // A `let rec` inside this one is named after it (`f.go.loop`).
                 if let Some(bd) = body {

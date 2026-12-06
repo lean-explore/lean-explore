@@ -22,7 +22,8 @@ Recall counts the indexable constants whose fully qualified name the parser emit
 same module; the exact column counts only names not marked approximate. Precision counts
 the parser's names in modules of the reference that are constants of the environment;
 fields, constructors, parent projections and `example`s are left out, since they are not
-indexed.
+indexed. It is reported per source of the name and per confidence: exact, approximate,
+or approximate with low confidence.
 """
 
 from __future__ import annotations
@@ -55,6 +56,13 @@ NOT_INDEXED_KINDS = {
     "proof_wanted",
 }
 EXCLUDED_FLAGS = {"internal", "auxrec", "noconf", "matcher", "projfn"}
+
+
+def confidence(p: dict) -> str:
+    """How sure the parser is of a name: exact, approximate, or approximate and low."""
+    if not p["approximate"]:
+        return "exact"
+    return "approximate, low" if p.get("low_confidence") else "approximate"
 
 
 def indexable(refs: list[dict]) -> list[dict]:
@@ -183,7 +191,7 @@ def main() -> int:
             source = "other generated"
         else:
             source = "authored"
-        key = f"{source} ({'approximate' if p['approximate'] else 'exact'})"
+        key = f"{source} ({confidence(p)})"
         name = (p["module"], norm(p["name"]))
         emitted_total[key] += 1
         if name in env_names:

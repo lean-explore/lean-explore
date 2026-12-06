@@ -36,6 +36,12 @@ const LEADING_WORDS: [&str; 9] = [
     "fun", "λ", "forall", "by", "if", "let", "have", "show", "match",
 ];
 
+/// The words and symbols that start a term binding names up to a comma, such as `∀ i, f i`.
+const BINDER_HEADS: [&str; 20] = [
+    "∀", "forall", "Π", "∃", "∃!", "exists", "fun", "λ", "Σ", "Σ'", "Π₀", "⨁", "⋃", "⋂", "⨆", "⨅",
+    "∑", "∏", "∑'", "∏'",
+];
+
 /// The elaborators that `binop%` and its relatives name; the term after them is read as
 /// the application they build.
 const OPERATOR_ELABORATORS: [&str; 7] = [
@@ -1013,8 +1019,15 @@ impl<'r, 'n, 'a> Reader<'r, 'n, 'a> {
             };
         }
         let saved_cdots = std::mem::replace(&mut self.cdots, has_cdot.then(Vec::new));
-        let comma = self.top_level(open + 1, close, |t| is_symbol(t, ","));
-        let colon = self.top_level(open + 1, close, |t| is_symbol(t, ":"));
+        // In `(∀ i, f i)` or `(∃ x : α, p x)` the comma and colon belong to the binder.
+        let binder = BINDER_HEADS.contains(&&*self.tokens[open + 1].text);
+        let (comma, colon) = match binder {
+            true => (None, None),
+            false => (
+                self.top_level(open + 1, close, |t| is_symbol(t, ",")),
+                self.top_level(open + 1, close, |t| is_symbol(t, ":")),
+            ),
+        };
         self.pos = open + 1;
         let syn = if comma.is_some() {
             self.uncertain = true;

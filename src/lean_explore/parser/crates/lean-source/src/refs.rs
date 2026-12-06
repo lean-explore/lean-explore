@@ -28,7 +28,7 @@ pub mod walk;
 
 use crate::keywords::Modifier;
 use crate::scan::{CommandKind, Decl, DeclKind, Parsed, Span, StructureInfo};
-pub use instances::{InstanceName, apply_instance_names};
+pub use instances::{InstanceName, InstanceTranslation, apply_instance_names};
 use names::{BoundOpen, NameTable, Position, Use, enclosing_namespaces};
 use notation::{
     Atoms, Before, Fired, Notation, NotationTable, Part, Reach, Written, read_notations,

@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// The longest value of a definition that is read to unfold it, in tokens.
 const UNFOLD_TOKENS: usize = 48;
 
+/// How many definitions are unfolded to find the `SetLike` instance of a type.
+const MAX_SET_UNFOLDING: usize = 4;
+
 /// How deeply terms are elaborated inside each other.
 const MAX_DEPTH: u32 = 32;
 
@@ -69,6 +72,9 @@ pub struct Facts<'a> {
     pub coe_sort: HashMap<&'a str, &'a str>,
     /// The structures with a `CoeSort` instance whose function is not read.
     pub coe_sort_unread: HashSet<&'a str>,
+    /// Per structure that `to_additive` or `to_dual` translates and that has no coercion
+    /// facts of its own, its source.
+    pub translated: HashMap<&'a str, &'a str>,
 }
 
 /// Values read once per key and shared; `None` when there is nothing to read.
@@ -822,6 +828,7 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
             types,
             metas: Vec::new(),
             uncertain: false,
+            wild_guess: false,
             requirements: Vec::new(),
             origin: 0,
             recording: true,
@@ -1207,7 +1214,7 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                         false,
                     ),
                     None => {
-                        self.uncertain = true;
+                        self.guess_wildly();
                         (Term::Unknown, None)
                     }
                 }
@@ -1242,11 +1249,18 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
     /// are read to unify, and what they ask for is met where the signature was written.
     fn quiet<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let recording = std::mem::replace(&mut self.recording, false);
-        let uncertain = self.uncertain;
+        let (uncertain, wild_guess) = (self.uncertain, self.wild_guess);
         let value = f(self);
         self.recording = recording;
         self.uncertain = uncertain;
+        self.wild_guess = wild_guess;
         value
+    }
+
+    /// Records a guess of a kind that is more often wrong than right.
+    fn guess_wildly(&mut self) {
+        self.uncertain = true;
+        self.wild_guess = true;
     }
 
     /// The explicit parameter that field notation passes its term to: the first whose type
@@ -1467,7 +1481,7 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                 None => matches!(value, Term::Local(_)) || self.is_type_term(&value),
             };
             if !fine {
-                self.uncertain = true;
+                self.guess_wildly();
             }
         }
         let (value, ty) = self.coerce(value, ty, expected.as_ref(), false);
@@ -1522,7 +1536,7 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                     if let Some(found) = &found
                         && !self.unify(&domain, found)
                     {
-                        self.uncertain = true;
+                        self.guess_wildly();
                     }
                     ty = Some(body.replace(local, &value));
                     extra.push(value);
@@ -1627,7 +1641,7 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                     }
                     return self.apply_values(cast, vec![(value, Some(found))], Some(&expected));
                 }
-                self.uncertain = true;
+                self.guess_wildly();
                 (value, ty)
             }
             (_, Some(_)) if matches!(expected, Term::Pi(..)) && self.funlike(&found) => {
@@ -1735,6 +1749,45 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
         Some(args)
     }
 
+    /// The type of the elements of a type that `SetLike` makes a set of, `Some(None)` where
+    /// the instance is known but not that argument.
+    fn set_element(&mut self, ty: &Term<'a>) -> Option<Option<Term<'a>>> {
+        let naming = self.naming;
+        let facts = naming.facts();
+        let mut ty = ty.clone();
+        for _ in 0..MAX_SET_UNFOLDING {
+            let head = ty.head()?;
+            if head == "Finset" {
+                return Some(match &ty {
+                    Term::App(_, args) => args.first().cloned(),
+                    _ => None,
+                });
+            }
+            // A structure that `to_additive` or `to_dual` translates has the instance of its
+            // source, with the same arguments.
+            let found = match (facts.setlike.get(head), facts.translated.get(head)) {
+                (Some(instance), _) => Some((instance.clone(), ty.clone())),
+                (None, Some(source)) => facts.setlike.get(source).map(|instance| {
+                    let renamed = match &ty {
+                        Term::App(_, args) => Term::App(source, args.clone()),
+                        _ => Term::Const(source),
+                    };
+                    (instance.clone(), renamed)
+                }),
+                (None, None) => None,
+            };
+            if let Some((instance, ty)) = found {
+                let args = self.instance_args(&instance, &ty);
+                return Some(args.and_then(|args| args.get(1).cloned()));
+            }
+            // An abbreviation such as `LieIdeal R L := LieSubmodule R L L` has the instance
+            // of what it unfolds to.
+            let next = self.unfold(&ty)?;
+            ty = self.zonk(&next);
+        }
+        None
+    }
+
     /// Coerces a value to a type, as `↥` does.
     pub fn coerce_to_sort(
         &mut self,
@@ -1743,11 +1796,11 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
     ) -> (Term<'a>, Option<Term<'a>>) {
         let sort = Some(Term::Sort(1));
         let Some(ty) = ty.map(|ty| self.zonk(&ty)) else {
-            self.uncertain = true;
+            self.guess_wildly();
             return (value, sort);
         };
         let Some(head) = ty.head() else {
-            self.uncertain = true;
+            self.guess_wildly();
             return (value, sort);
         };
         if head == "Set" {
@@ -1757,30 +1810,19 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
         let naming = self.naming;
         let facts = naming.facts();
         if facts.coe_sort_unread.contains(head) {
-            self.uncertain = true;
+            self.guess_wildly();
         }
         if let Some(function) = facts.coe_sort.get(head).copied() {
             let (term, _) = self.apply_values(function, vec![(value, Some(ty))], None);
             return (term, sort);
         }
-        let element = match (head, facts.setlike.get(head).cloned()) {
-            ("Finset", _) => match &ty {
-                Term::App(_, args) => Some(args.first().cloned()),
-                _ => None,
-            },
-            (_, Some(instance)) => {
-                let args = self.instance_args(&instance, &ty);
-                Some(args.and_then(|args| args.get(1).cloned()))
-            }
-            _ => None,
-        };
-        let Some(element) = element else {
-            self.uncertain = true;
+        let Some(element) = self.set_element(&ty) else {
+            self.guess_wildly();
             return (value, sort);
         };
         let element = element.filter(|e| !matches!(e, Term::Meta(_)));
         if element.is_none() {
-            self.uncertain = true;
+            self.guess_wildly();
         }
         let x = self.fresh(element.clone());
         let values = vec![(value, Some(ty)), (Term::Local(x), element.clone())];
@@ -1943,6 +1985,8 @@ pub struct Elab<'e, 'n, 'a> {
     metas: Vec<Option<Term<'a>>>,
     /// Whether something only Lean's elaborator could decide was guessed.
     pub uncertain: bool,
+    /// Whether one of the guesses is of a kind that is more often wrong than right.
+    pub wild_guess: bool,
     /// The instance types the statement asks for, each with the `origin` in effect.
     pub requirements: Vec<(usize, Term<'a>)>,
     /// A tag for the part of the statement being elaborated.

@@ -384,7 +384,7 @@ fn main() {
         let (instances, simps) = derived_names(&jobs, &parsed, &context);
         let named = instances.into_iter().zip(simps);
         for ((j, (data, mut parsed)), (instances, simps)) in jobs.iter().zip(parsed).zip(named) {
-            lean_source::refs::apply_instance_names(&mut parsed, &instances);
+            lean_source::refs::apply_instance_names(&mut parsed, &instances, o.name_ranges);
             lean_source::refs::apply_simps_names(&mut parsed, &simps);
             bytes += data.len();
             decls += parsed.decls.len();

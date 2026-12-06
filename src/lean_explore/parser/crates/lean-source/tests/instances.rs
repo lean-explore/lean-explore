@@ -243,3 +243,162 @@ instance : Concrete MonCat (· →* ·) := sorry
         ]
     );
 }
+
+/// A derived name, whether it is approximate and whether it has low confidence.
+type Derived = (String, bool, bool);
+
+/// The derived names of a one-file project's anonymous instances, each with whether it is
+/// approximate and whether it has low confidence, followed by the generated declarations
+/// that the names add to the file.
+fn derived(source: &str) -> (Vec<Derived>, Vec<(String, String)>) {
+    let mut parsed = parse(source.as_bytes());
+    let names = {
+        let sources = [SourceFile {
+            module: "Mathlib.Basic",
+            source: source.as_bytes(),
+            parsed: &parsed,
+        }];
+        let known: [&str; 0] = [];
+        let project = Project::with_context(&sources, &[], &known, false);
+        project.instance_names().remove(0)
+    };
+    let before = parsed.decls.len();
+    lean_source::refs::apply_instance_names(&mut parsed, &names, false);
+    let found = names
+        .iter()
+        .map(|found| (found.name.clone(), found.approximate, found.low_confidence))
+        .collect();
+    let generated = parsed.decls[before..]
+        .iter()
+        .map(|decl| {
+            let origin = decl.origin.map_or(&[][..], |span| {
+                &source.as_bytes()[span.start as usize..span.end as usize]
+            });
+            let origin = String::from_utf8_lossy(origin).into_owned();
+            (decl.name.clone().unwrap_or_default(), origin)
+        })
+        .collect();
+    (found, generated)
+}
+
+const SETS: &str = "
+@[reducible] def outParam (α : Sort u) : Sort u := α
+
+class Membership (α : outParam (Type u)) (γ : Type v) where
+  mem : γ → α → Prop
+
+structure Subtype {α : Sort u} (p : α → Prop) where
+  val : α
+
+class SetLike (A : Type u) (B : outParam (Type v)) where
+  coe : A → B → Prop
+
+class Inhabited (α : Sort u) where
+  default : α
+
+@[to_additive AddSubgroup]
+structure Subgroup (G : Type u) where
+  carrier : G → Prop
+
+@[to_additive]
+instance (G : Type u) : SetLike (Subgroup G) G := ⟨Subgroup.carrier⟩
+";
+
+#[test]
+fn a_binder_in_parentheses_keeps_its_comma() {
+    let (names, _) = derived(&format!(
+        "{CLASSES}
+class Star (α : Type u) where
+  star : α → α
+
+namespace Pi
+variable {{ι : Type}} {{R : ι → Type}} [∀ i, Star (R i)]
+
+instance : Star (∀ i, R i) where star x i := Star.star (x i)
+
+end Pi
+"
+    ));
+    assert_eq!(names, [("Pi.instStarForall".to_string(), false, false)]);
+}
+
+#[test]
+fn a_translated_or_abbreviated_structure_is_a_set_as_its_source_is() {
+    let (names, _) = derived(&format!(
+        "{SETS}
+def selfAdjoint (R : Type u) : AddSubgroup R := ⟨fun _ => True⟩
+
+namespace selfAdjoint
+
+instance (R : Type u) : Inhabited (selfAdjoint R) := sorry
+
+end selfAdjoint
+
+namespace Lie
+
+abbrev Ideal (G : Type u) := Subgroup G
+
+def center (G : Type u) : Ideal G := ⟨fun _ => True⟩
+
+instance (G : Type u) : Inhabited (center G) := sorry
+
+end Lie
+"
+    ));
+    let names: Vec<&str> = names.iter().map(|(name, _, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "instSetLikeSubgroup",
+            "selfAdjoint.instInhabitedSubtypeMemAddSubgroup",
+            "Lie.instInhabitedSubtypeMemIdealCenter"
+        ]
+    );
+}
+
+#[test]
+fn a_translation_without_a_target_is_named_after_the_instance() {
+    let (names, generated) = derived(&format!(
+        "{CLASSES}
+@[to_additive]
+class CommMagma (G : Type u) extends Mul G
+
+@[to_additive]
+structure IsMulCommutative (M : Type u) [Mul M] : Prop where
+  is_comm : True
+
+namespace IsMulCommutative
+
+@[to_additive]
+instance {{G : Type u}} [Mul G] [IsMulCommutative G] : CommMagma G := sorry
+
+@[to_additive existing]
+instance {{G : Type u}} [Mul G] [IsMulCommutative G] : Inhabited (CommMagma G) := sorry
+
+end IsMulCommutative
+"
+    ));
+    assert_eq!(names.len(), 2);
+    assert_eq!(
+        names[0],
+        ("IsMulCommutative.instCommMagma".to_string(), false, false)
+    );
+    assert_eq!(
+        generated,
+        [(
+            "IsAddCommutative.instAddCommMagma".to_string(),
+            "to_additive".to_string()
+        )]
+    );
+}
+
+#[test]
+fn a_field_of_a_term_of_unknown_type_gives_low_confidence() {
+    let (names, _) = derived(&format!(
+        "{CLASSES}
+instance (x : Unread) : Inhabited x.carrier := sorry
+"
+    ));
+    assert_eq!(names.len(), 1);
+    assert!(names[0].1 && names[0].2, "{names:?}");
+}

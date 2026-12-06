@@ -26,6 +26,28 @@ fn simps_names(source: &str) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// The lemmas derived for a one-file project, each with whether it is approximate and
+/// whether it has low confidence.
+fn simps_confidence(source: &str) -> Vec<(String, bool, bool)> {
+    let parsed: Vec<Parsed> = vec![parse(source.as_bytes())];
+    let sources: Vec<SourceFile<'_>> = parsed
+        .iter()
+        .map(|parsed| SourceFile {
+            module: "Mathlib.Basic",
+            source: source.as_bytes(),
+            parsed,
+        })
+        .collect();
+    let known: [&str; 0] = [];
+    let project = Project::with_context(&sources, &[], &known, false);
+    project
+        .simps_names()
+        .into_iter()
+        .flatten()
+        .map(|found| (found.name, found.approximate, found.low_confidence))
+        .collect()
+}
+
 fn exact(name: &str) -> (String, bool) {
     (name.to_string(), false)
 }
@@ -172,10 +194,10 @@ end Nat
 }
 
 #[test]
-fn a_value_that_only_lean_can_unfold_is_left_out() {
+fn a_value_that_only_lean_can_unfold_gives_a_low_confidence_name() {
     // `simps` stops at `positive`, a definition. `simps!` unfolds it, and only Lean knows
-    // whether its value is then a constructor, so `viaPositive'_apply_coe` is not emitted.
-    let names = simps_names(&format!(
+    // whether its value is then a constructor, so `viaPositive'_apply_coe` may be wrong.
+    let names = simps_confidence(&format!(
         "{PRELUDE}
 @[simps]
 def viaPositive : Nat ≃ Subtype IsPos where
@@ -192,12 +214,14 @@ def viaPositive' : Nat ≃ Subtype IsPos where
   right_inv _ := Eq.refl _
 "
     ));
+    let named = |name: &str, approximate: bool, low: bool| (name.to_string(), approximate, low);
     assert_eq!(
         names,
         [
-            exact("viaPositive_apply"),
-            exact("viaPositive_symm_apply"),
-            exact("viaPositive'_symm_apply"),
+            named("viaPositive_apply", false, false),
+            named("viaPositive_symm_apply", false, false),
+            named("viaPositive'_apply_coe", true, true),
+            named("viaPositive'_symm_apply", false, false),
         ]
     );
 }
