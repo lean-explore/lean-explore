@@ -15,6 +15,7 @@ from benchmarks.informalizer_v4.providers import (
     CURRENT_CALL,
     RecordingOpenRouterClient,
     UsageCodexServer,
+    codex_usage,
     record,
     transient_reason,
 )
@@ -235,3 +236,19 @@ def test_a_codex_timeout_is_recorded_as_transient(
     finally:
         CURRENT_CALL.reset(token)
     assert details["transient"] == "timeout"
+
+
+def test_codex_usage_prefers_the_thread_total() -> None:
+    """The last increment may miss earlier model calls of the same turn."""
+    notification = {
+        "tokenUsage": {
+            "total": {"inputTokens": 900, "outputTokens": 300},
+            "last": {"inputTokens": 400, "outputTokens": 100},
+        }
+    }
+    usage = codex_usage(notification)
+    assert usage is not None
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (900, 300)
+    only_last = codex_usage({"tokenUsage": {"last": {"input_tokens": 5}}})
+    assert only_last is not None and only_last["prompt_tokens"] == 5
+    assert codex_usage({"tokenUsage": {"total": {"unknown": 1}}}) is None

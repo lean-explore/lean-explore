@@ -140,16 +140,19 @@ def openrouter_usage(usage: Any) -> dict[str, Any] | None:
 def codex_usage(params: dict[str, Any] | None) -> dict[str, Any] | None:
     """Normalize a Codex token-usage notification to plain token counts.
 
-    The notification carries the turn's own usage under ``last`` and the
-    thread's under ``total``; each prompt has a thread of its own, so either
-    serves. Unknown shapes give None and the raw notification is kept.
+    The notification carries the thread's cumulative usage under ``total``
+    and the latest increment under ``last``. Only the turn's final
+    notification is kept, and a turn can make several model calls, so
+    ``last`` may cover only the final one; each prompt has a thread of its
+    own, so ``total`` is the prompt's whole usage and is preferred. Unknown
+    shapes give None and the raw notification is kept.
     """
     if not isinstance(params, dict):
         return None
     usage = params.get("tokenUsage") or params.get("token_usage") or params
     if not isinstance(usage, dict):
         return None
-    turn = usage.get("last") or usage.get("total") or usage
+    turn = usage.get("total") or usage.get("last") or usage
     if not isinstance(turn, dict):
         return None
 
