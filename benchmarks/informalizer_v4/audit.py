@@ -67,6 +67,7 @@ from benchmarks.informalizer_v4.reference import Export, build_packet
 from benchmarks.informalizer_v4.sample import load_sample
 from benchmarks.informalizer_v4.verdicts import (
     audited,
+    is_verdict,
     outcome_from_answers,
     render,
     template,
@@ -185,13 +186,13 @@ async def replay_problems(
 
 
 def answers(directory: Path) -> dict[str, str]:
-    """Last usable answer of every key in a grading stage's journal."""
+    """Last answer holding a valid verdict for every key of a grading journal."""
     found: dict[str, str] = {}
     if not (directory / JOURNAL_FILE).exists():
         return found
     for start, finish in CallJournal(directory).calls():
         text = finish.get("text") if finish else None
-        if isinstance(text, str) and text.strip():
+        if isinstance(text, str) and is_verdict(text):
             found[start["key"]] = text
     return found
 

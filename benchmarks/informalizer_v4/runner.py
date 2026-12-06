@@ -90,6 +90,7 @@ from benchmarks.informalizer_v4.tables import (
     table,
 )
 from benchmarks.informalizer_v4.tokens import TokenCounter, load_counter
+from benchmarks.informalizer_v4.verdicts import is_verdict
 
 OFFLINE_PRICE = "fake"
 
@@ -433,6 +434,7 @@ def _stage_generator(
         ledger,
         f"grading:{stage}",
         Pricing(configs.prices.price(settings.price), settings, counter),
+        valid=is_verdict,
     )
 
 

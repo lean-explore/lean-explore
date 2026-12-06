@@ -134,7 +134,7 @@ Two stages grade every arm's descriptions, and neither stage's model family gene
 - The first pass grades every description once at low effort, tuned for recall, and flags it when the vote is not faithful.
 - The reviewer grades every flagged description and a random 5% audit of unflagged ones (seed 7), without the first pass's verdict. A review that is not faithful gets two more votes; the majority decides, and a tie goes to the more severe verdict and is marked as disputed.
 
-Requests carry no arm label, identical descriptions of one declaration are graded once, and items are sent in shuffled order.
+Requests carry no arm label, identical descriptions of one declaration are graded once, and items are sent in shuffled order. An answer without a valid verdict is retried within the stage's attempt limits, and every attempt is journaled and charged.
 
 The gold set has 40 seeds on real Mathlib declarations, 10 each of dropped hypothesis, swapped quantifier, stronger structure and wrong direction, each with a faithful twin. Both descriptions of a seed enter the queue blind. The report gives each stage's recall on seeded errors and its false flags on the twins, with exact intervals. Zero misses on 40 seeded errors still allows a miss rate of up to 7.2% at 95%.
 

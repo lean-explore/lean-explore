@@ -17,7 +17,7 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -113,8 +113,20 @@ class CallJournal:
         """Whether a prompt is stored."""
         return sha256 in self._prompts
 
-    def answer(self, key: str, prompt_sha256: str) -> str | None:
+    def answer(
+        self,
+        key: str,
+        prompt_sha256: str,
+        valid: Callable[[str], bool] | None = None,
+    ) -> str | None:
         """Return the last usable answer journaled for ``key``.
+
+        Args:
+            key: The request key.
+            prompt_sha256: Digest of the prompt the key is asked with now.
+            valid: Further test an answer must pass to be usable, such as
+                parsing as a grader verdict; any non-empty text passes
+                without one.
 
         Raises:
             PromptChanged: If ``key`` was journaled with another prompt.
@@ -125,7 +137,11 @@ class CallJournal:
                 raise PromptChanged(f"{key} was sent with another prompt")
             finished = self.finished.get(call)
             text = finished.get("text") if finished else None
-            if isinstance(text, str) and text.strip():
+            if (
+                isinstance(text, str)
+                and text.strip()
+                and (valid is None or valid(text))
+            ):
                 answer = text
         return answer
 

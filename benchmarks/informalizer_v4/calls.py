@@ -90,6 +90,7 @@ class JournaledGenerator:
         pricing: Pricing,
         *,
         replay_only: bool = False,
+        valid: Callable[[str], bool] | None = None,
     ) -> None:
         """Wrap a provider.
 
@@ -101,6 +102,9 @@ class JournaledGenerator:
             pricing: Prices of the role's model.
             replay_only: Answer only from the journal and fail on any prompt
                 it lacks; used by the audit, which sends nothing.
+            valid: Test an answer must pass to be returned, such as parsing
+                as a grader verdict. An answer that fails it is journaled,
+                charged and retried like an empty one.
         """
         self.inner = inner
         self.journal = journal
@@ -109,6 +113,13 @@ class JournaledGenerator:
         self.pricing = pricing
         self.settings = pricing.settings
         self.replay_only = replay_only
+        self.valid = valid
+
+    def usable(self, text: str | None) -> bool:
+        """Whether an answer is non-empty and passes the role's test."""
+        return bool(text and text.strip()) and (
+            self.valid is None or self.valid(text or "")
+        )
 
     async def generate(self, prompt: str, key: str | None = None) -> str | None:
         """Answer a prompt from the journal or the provider.
@@ -119,7 +130,7 @@ class JournaledGenerator:
                 prompt's digest.
 
         Returns:
-            The answer, or None when every allowed attempt failed.
+            The answer, or None when no allowed attempt gave a usable one.
 
         Raises:
             SpendCapReached: If an attempt would pass a spending cap.
@@ -129,7 +140,7 @@ class JournaledGenerator:
         """
         digest = sha256_text(prompt)
         key = key or f"prompt:{digest}"
-        earlier = self.journal.answer(key, digest)
+        earlier = self.journal.answer(key, digest, self.valid)
         if earlier is not None:
             return earlier
         if self.replay_only or self.inner is None:
@@ -140,7 +151,7 @@ class JournaledGenerator:
             if self.journal.attempts(key) >= self.settings.max_attempts_per_prompt:
                 return None
             text = await self._attempt(key, prompt, digest)
-            if text is not None and text.strip():
+            if self.usable(text):
                 return text
         return None
 
@@ -185,6 +196,7 @@ class JournaledGenerator:
             call,
             {
                 "text": text,
+                "usable": self.usable(text),
                 "error": error,
                 "usage": details.get("usage"),
                 "raw": details.get("raw"),

@@ -76,7 +76,8 @@ def parse_verdict(text: str | None) -> dict[str, Any] | None:
     Returns:
         ``verdict``, ``issues`` (each with a known category, or ``other``)
         and ``summary``; None when the answer has no valid verdict. Such an
-        answer is not retried, and its item stays unresolved.
+        answer is retried within the stage's attempt limits (see
+        ``is_verdict``); an item whose answers never parse stays unresolved.
     """
     if not text:
         return None
@@ -103,6 +104,11 @@ def parse_verdict(text: str | None) -> dict[str, Any] | None:
         "summary": str(value.get("summary", "")),
         "unexplained": verdict != "faithful" and not issues,
     }
+
+
+def is_verdict(text: str) -> bool:
+    """Whether a grader answer holds a valid verdict; others are retried."""
+    return parse_verdict(text) is not None
 
 
 def majority(verdicts: Sequence[str]) -> tuple[str, bool]:
