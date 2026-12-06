@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one request.
 
 ### Changed
+- Descriptions are written for a reader who does not know Lean: type class
+  and function names are replaced by ordinary mathematical words and
+  notation. The prompt version is raised, so the next extraction describes
+  every declaration again.
 - Informalization prompts quote the Lean definitions of the terms a statement
   uses instead of the generated descriptions of its dependencies, so
   declarations no longer have to be described in dependency order.
