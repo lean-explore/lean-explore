@@ -18,8 +18,6 @@ from typing import Any
 from benchmarks.informalizer_v4.config import (
     Arm,
     Prices,
-    Tier,
-    TiersConfig,
 )
 from benchmarks.informalizer_v4.dry_run import (
     PromptCount,
@@ -30,6 +28,10 @@ from benchmarks.informalizer_v4.dry_run import (
 )
 from benchmarks.informalizer_v4.population import CLASSES, COMMON_CLASSES, Frame
 from benchmarks.informalizer_v4.sample import make_sample, sample_from_body
+from benchmarks.informalizer_v4.tiers import (
+    Tier,
+    TiersConfig,
+)
 
 PER_MILLION = 1e6
 

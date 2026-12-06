@@ -24,8 +24,10 @@ from pathlib import Path
 from typing import Any
 
 from benchmarks.informalizer_v4.common import read_json, sha256_json, write_json
-from benchmarks.informalizer_v4.config import Tier
 from benchmarks.informalizer_v4.population import COMMON_CLASSES, Frame, Member
+from benchmarks.informalizer_v4.tiers import (
+    Tier,
+)
 
 SAMPLE_FILE = "sample.json"
 

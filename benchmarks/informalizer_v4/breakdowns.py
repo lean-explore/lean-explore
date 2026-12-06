@@ -19,7 +19,6 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from benchmarks.informalizer_v4.config import TiersConfig
 from benchmarks.informalizer_v4.input_status import STATUSES
 from benchmarks.informalizer_v4.sample import Sample
 from benchmarks.informalizer_v4.stats import (
@@ -28,6 +27,9 @@ from benchmarks.informalizer_v4.stats import (
     intracluster_correlation,
     lower_bound,
     upper_bound,
+)
+from benchmarks.informalizer_v4.tiers import (
+    TiersConfig,
 )
 
 

@@ -21,10 +21,13 @@ from benchmarks.informalizer_v4.compare import (
     one_factor_pairs,
     paired_comparison,
 )
-from benchmarks.informalizer_v4.config import Tier, TiersConfig
 from benchmarks.informalizer_v4.costs import frontier
 from benchmarks.informalizer_v4.sample import Sample, sample_from_body
 from benchmarks.informalizer_v4.stats import upper_bound
+from benchmarks.informalizer_v4.tiers import (
+    Tier,
+    TiersConfig,
+)
 
 TIERS = TiersConfig(0.0001, 0.95, 302000, 500, {"x": Tier("x", "declarations", 1, 1)})
 

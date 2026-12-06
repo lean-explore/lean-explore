@@ -11,7 +11,6 @@ from benchmarks.informalizer_v4.calls import JournaledGenerator, Pricing
 from benchmarks.informalizer_v4.config import (
     Arm,
     Price,
-    Tier,
     load_arms,
     load_assumptions,
     load_prices,
@@ -22,6 +21,9 @@ from benchmarks.informalizer_v4.population import build_frame, read_rows
 from benchmarks.informalizer_v4.providers import FakeGenerator, record
 from benchmarks.informalizer_v4.reference import load_export
 from benchmarks.informalizer_v4.sample import make_sample, sample_from_body
+from benchmarks.informalizer_v4.tiers import (
+    Tier,
+)
 from benchmarks.informalizer_v4.tokens import character_counter
 
 ARM = "exact__deepseek-flash-1017__none__g8"

@@ -25,6 +25,7 @@ from benchmarks.informalizer_v4.config import (
     ModelSettings,
     Price,
     Prices,
+    check_price,
 )
 from benchmarks.informalizer_v4.generate import (
     arm_targets,
@@ -276,6 +277,7 @@ def prices_used(
                 "provider": settings.provider,
                 "effort": settings.reasoning_effort or "default",
                 "price": settings.price,
+                "billing": price.billing,
                 "input": price.input,
                 "output": price.output,
             }
@@ -294,6 +296,9 @@ def reservations(
 
     A request's reservation is computed from its own prompt when it is sent;
     the largest counted prompt only sizes the caps' room for concurrent calls.
+
+    Raises:
+        ValueError: If a paid role's price is zero and billed per token.
     """
     roles = [
         (arm.id, arm.model, generation[arm.id]["largest_prompt_bytes"]) for arm in arms
@@ -305,6 +310,8 @@ def reservations(
             ("reviewer", grading.reviewer),
         )
     ]
+    for _, settings, _ in roles:
+        check_price(settings, prices.price(settings.price))
     return {
         account: {
             "output_cap": settings.output_cap,

@@ -38,6 +38,7 @@ PRICE_COLUMNS: tuple[Column, ...] = (
     ("provider", "provider", ""),
     ("effort", "effort", ""),
     ("price", "price entry", ""),
+    ("billing", "billing", ""),
     ("input", "input $/M", ",.4f"),
     ("output", "output $/M", ",.4f"),
 )

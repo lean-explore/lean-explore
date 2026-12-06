@@ -3,9 +3,8 @@
 ``arms.json`` names the generation models and the arm matrix (input route,
 model, reasoning effort, group size), ``grading.json`` the two grader stages,
 ``assumptions.json`` the token figures a dry run cannot measure, ``prices.json``
-the prices every estimate and spend guard uses, and ``tiers.json`` the sample
-sizes, seeds and stopping rule. Paths to databases and exports are
-command-line arguments, not configuration.
+the prices every estimate and spend guard uses; ``tiers`` reads ``tiers.json``.
+Paths to databases and exports are command-line arguments, not configuration.
 """
 
 import dataclasses
@@ -368,6 +367,10 @@ def load_grading(path: Path, assumptions: Mapping[str, Any]) -> GradingConfig:
     return config
 
 
+BILLING = ("per_token", "subscription", "free")
+"""How a provider charges for a model: per token, or not per token at all."""
+
+
 @dataclass(frozen=True)
 class Price:
     """Dollars per million tokens."""
@@ -376,6 +379,38 @@ class Price:
     output: float
     cached_input: float | None = None
     source: str = ""
+    billing: str = "per_token"
+    """``per_token``, or ``subscription`` or ``free`` for a model whose calls
+    are not billed per token; only those two may list zero prices. A
+    subscription's prices convert its usage to dollars for comparison."""
+
+    def __post_init__(self) -> None:
+        """Reject negative prices and unknown billing."""
+        if self.billing not in BILLING:
+            raise ValueError(f"billing must be one of {BILLING}")
+        if min(self.input, self.output, self.cached_input or 0.0) < 0:
+            raise ValueError("prices must not be negative")
+
+
+def check_price(settings: ModelSettings, price: Price) -> None:
+    """Refuse a zero price for a paid role billed per token.
+
+    A zero price would make every reservation and cap zero or meaningless,
+    so it is accepted only where ``prices.json`` says the model is not
+    billed per token.
+
+    Raises:
+        ValueError: If the role is paid, billed per token, and either its
+            input or its output price is zero.
+    """
+    if settings.provider == "fake" or price.billing != "per_token":
+        return
+    if price.input <= 0 or price.output <= 0:
+        raise ValueError(
+            f"{settings.label}: prices.json lists {settings.price!r} at zero but "
+            'bills it per token; correct the price, or set "billing" to '
+            '"subscription" or "free" if the provider does not charge per token'
+        )
 
 
 @dataclass(frozen=True)
@@ -412,73 +447,4 @@ def load_prices(path: Path) -> Prices:
         raise ValueError("prices.json needs as_of and source")
     return Prices(
         raw["as_of"], raw["source"], raw["status"], entries, sha256_file(path)
-    )
-
-
-@dataclass(frozen=True)
-class Tier:
-    """One sample tier."""
-
-    name: str
-    design: str
-    """``files`` (whole files) or ``declarations`` (stratified random)."""
-
-    size: int
-    """Files for ``files``, graded declarations for ``declarations``."""
-
-    seed: int
-    min_declarations: int = 0
-    """Files design: keep drawing files until this many declarations."""
-
-    supplement_per_class: int = 0
-    looks: tuple[tuple[int, int], ...] = ()
-    """Certification looks: (cumulative graded declarations, acceptance number)."""
-
-    stage_size: int = 500
-    """Declarations generated and graded per stage before the stopping check."""
-
-    input_allocation: dict[str, int] = field(default_factory=dict)
-    """Declarations design: graded declarations per parser-route input label
-    (``wrong``, ``additions``, ``exact``) instead of proportional allocation;
-    they sum to ``size``."""
-
-
-@dataclass(frozen=True)
-class TiersConfig:
-    """Tier definitions and the targets they are judged against."""
-
-    target_wrong_rate: float
-    confidence: float
-    population_declarations: int
-    futility_minimum: int
-    tiers: dict[str, Tier]
-    population_files: int = 0
-    """Files of the population, for projecting the files design."""
-
-
-def load_tiers(path: Path) -> TiersConfig:
-    """Read ``tiers.json``."""
-    raw = read_json(path)
-    tiers = {}
-    for name, value in raw["tiers"].items():
-        looks = tuple((int(n), int(a)) for n, a in value.pop("looks", ()))
-        tier = Tier(name=name, looks=looks, **value)
-        if tier.design not in ("files", "declarations") or tier.size < 1:
-            raise ValueError(f"tier {name}: unknown design or empty size")
-        allocation = tier.input_allocation
-        if allocation and (
-            tier.design != "declarations" or sum(allocation.values()) != tier.size
-        ):
-            raise ValueError(
-                f"tier {name}: input_allocation needs the declarations design "
-                "and must sum to size"
-            )
-        tiers[name] = tier
-    return TiersConfig(
-        target_wrong_rate=raw["target_wrong_rate"],
-        confidence=raw["confidence"],
-        population_declarations=raw["population_declarations"],
-        futility_minimum=raw.get("futility_minimum", 500),
-        tiers=tiers,
-        population_files=raw.get("population_files", 0),
     )

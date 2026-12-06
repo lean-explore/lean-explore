@@ -6,10 +6,12 @@ from pathlib import Path
 import pytest
 
 from benchmarks.informalizer_v4 import sample as sampling
-from benchmarks.informalizer_v4.config import Tier
 from benchmarks.informalizer_v4.input_status import load_input_labels
 from benchmarks.informalizer_v4.population import Frame, build_frame, read_rows
 from benchmarks.informalizer_v4.reference import load_export
+from benchmarks.informalizer_v4.tiers import (
+    Tier,
+)
 
 
 def frame_of(databases: dict[str, Path], export: Path) -> Frame:

@@ -3,7 +3,6 @@
 from collections.abc import Sequence
 from typing import Any
 
-from benchmarks.informalizer_v4.config import TiersConfig
 from benchmarks.informalizer_v4.stats import (
     Look,
     hypergeometric_upper_count,
@@ -15,6 +14,9 @@ from benchmarks.informalizer_v4.stats import (
     upper_bound,
 )
 from benchmarks.informalizer_v4.tables import table
+from benchmarks.informalizer_v4.tiers import (
+    TiersConfig,
+)
 
 SIZES = (626, 700, 950, 2000, 29956, 32188, 57737)
 RATES = (0.0, 0.00001, 0.00002, 0.00005, 0.0001, 0.0002)

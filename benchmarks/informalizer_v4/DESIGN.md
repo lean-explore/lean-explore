@@ -150,7 +150,7 @@ Every request carries an output cap, which OpenRouter receives as `max_tokens` a
 
 A paid command runs only when `prices.json` has `"status": "confirmed"`, `plan.json` matches the current sample, configuration, prices, databases and reference, and `INFORMALIZER_BENCH_CONFIRM` equals the plan id. Before the first call the ledger sums the journals of the plan's arms and of the two grading stages, and it refuses any reservation that would pass a cap. A call that started and never ended keeps its reservation as its cost, and so does a call whose usage lacks the prompt or the completion count. A cost the provider reports is taken as reported. Offline runs (`--provider-override fake`) and paid runs never share a run root.
 
-The dry run charges the per-token list rates in `prices.json`, with all input at the full input rate. OpenRouter requests are synchronous chat completions; the pipeline has no batch route, so a batch price cannot apply to it. Plan-based usage is converted at the list price of the same model through OpenRouter, so that arms can be compared; what a plan actually costs is different.
+The dry run charges the per-token list rates in `prices.json`, with all input at the full input rate. An entry is billed per token unless its `billing` says `subscription` or `free`, and a paid role whose per-token price is zero is refused, by the dry run and again before any call. OpenRouter requests are synchronous chat completions; the pipeline has no batch route, so a batch price cannot apply to it. Plan-based usage is converted at the list price of the same model through OpenRouter, so that arms can be compared; what a plan actually costs is different.
 
 ## Costs and projection
 

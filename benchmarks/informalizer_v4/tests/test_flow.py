@@ -139,6 +139,23 @@ def test_paid_run_needs_plan_confirmed_prices_and_confirmation(
 
 
 @pytest.mark.usefixtures("no_network")
+def test_dry_run_refuses_a_zero_price_billed_per_token(
+    tmp_path: Path, databases: dict[str, Path], export: Path, config_dir: Path
+) -> None:
+    """No plan is written while a paid role would be priced at nothing."""
+    root = tmp_path / "zero"
+    args = [*common(config_dir, databases, export, root), "--arms", FIRST_PAID_ARM]
+    assert main(["sample", "--tier", "pilot", *args]) == 0
+    prices_path = config_dir / "prices.json"
+    prices = json.loads(prices_path.read_text())
+    prices["per_million_tokens"]["test/reviewer"]["input"] = 0.0
+    prices_path.write_text(json.dumps(prices))
+    with pytest.raises(ValueError, match="at zero"):
+        main(["dry-run", *args])
+    assert not (root / "plan.json").exists()
+
+
+@pytest.mark.usefixtures("no_network")
 def test_the_run_lock_is_taken_before_the_ledger_is_loaded(
     tmp_path: Path,
     databases: dict[str, Path],

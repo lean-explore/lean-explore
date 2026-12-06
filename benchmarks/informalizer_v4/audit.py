@@ -43,7 +43,6 @@ from benchmarks.informalizer_v4.config import (
     ModelSettings,
     PacketSettings,
     Prices,
-    TiersConfig,
 )
 from benchmarks.informalizer_v4.generate import (
     DESCRIPTIONS_FILE,
@@ -65,6 +64,9 @@ from benchmarks.informalizer_v4.journal import (
 from benchmarks.informalizer_v4.population import database_digests
 from benchmarks.informalizer_v4.reference import Export, build_packet
 from benchmarks.informalizer_v4.sample import load_sample
+from benchmarks.informalizer_v4.tiers import (
+    TiersConfig,
+)
 from benchmarks.informalizer_v4.verdicts import (
     audited,
     is_verdict,

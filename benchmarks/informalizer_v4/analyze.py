@@ -34,7 +34,9 @@ from benchmarks.informalizer_v4.compare import (
     interactions_by_input,
     route_pairs_by_input,
 )
-from benchmarks.informalizer_v4.config import Prices, TiersConfig
+from benchmarks.informalizer_v4.config import (
+    Prices,
+)
 from benchmarks.informalizer_v4.costs import (
     Usage,
     frontier,
@@ -51,6 +53,9 @@ from benchmarks.informalizer_v4.grade import (
 from benchmarks.informalizer_v4.journal import CallJournal
 from benchmarks.informalizer_v4.sample import Sample
 from benchmarks.informalizer_v4.stats import clopper_pearson, lower_bound, upper_bound
+from benchmarks.informalizer_v4.tiers import (
+    TiersConfig,
+)
 
 ANALYSIS_FILE = "analysis.json"
 ESTIMATE_FILE = "estimate.json"

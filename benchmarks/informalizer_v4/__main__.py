@@ -11,18 +11,20 @@ from typing import Any
 from benchmarks.informalizer_v4 import design_numbers, fixture, review_sheet
 from benchmarks.informalizer_v4.audit import run_audit
 from benchmarks.informalizer_v4.common import write_json
-from benchmarks.informalizer_v4.config import CONFIG_DIRECTORY, load_tiers
+from benchmarks.informalizer_v4.config import (
+    CONFIG_DIRECTORY,
+)
 from benchmarks.informalizer_v4.estimate import estimate_tiers, project
 from benchmarks.informalizer_v4.gold import load_seeds
 from benchmarks.informalizer_v4.grade import gold_packets
 from benchmarks.informalizer_v4.input_status import DEFAULT_PREFIXES
 from benchmarks.informalizer_v4.plan import CAP_HEADROOM, RefusedToSpend
+from benchmarks.informalizer_v4.planning import command_dry_run, render_estimate
 from benchmarks.informalizer_v4.report import write_report
 from benchmarks.informalizer_v4.runner import (
     Setup,
     build_sampling_frame,
     command_analyze,
-    command_dry_run,
     command_generate,
     command_grade,
     command_sample,
@@ -31,13 +33,15 @@ from benchmarks.informalizer_v4.runner import (
     jsonable,
     load_configs,
     reference,
-    render_estimate,
 )
 from benchmarks.informalizer_v4.tables import (
     GENERATION_COLUMNS,
     GRADING_COLUMNS,
     grading_rows,
     table,
+)
+from benchmarks.informalizer_v4.tiers import (
+    load_tiers,
 )
 from lean_explore.util.text_generation import ProviderConfigurationError
 

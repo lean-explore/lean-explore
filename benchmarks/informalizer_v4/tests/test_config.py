@@ -11,6 +11,8 @@ from benchmarks.informalizer_v4.config import (
     load_assumptions,
     load_grading,
     load_prices,
+)
+from benchmarks.informalizer_v4.tiers import (
     load_tiers,
 )
 

@@ -145,3 +145,16 @@ def test_paid_roles_need_a_cap_and_a_pin(tmp_path: Path, config_dir: Path) -> No
     (tmp_path / "grading.json").write_text(json.dumps(grading), encoding="utf-8")
     with pytest.raises(ValueError, match="provider_pin"):
         load_grading(tmp_path / "grading.json", assumptions)
+
+
+def test_a_zero_price_is_refused_for_a_role_billed_per_token() -> None:
+    """Only an entry marked subscription or free may list a zero price."""
+    with pytest.raises(ValueError, match="at zero"):
+        Pricing(Price(input=0.0, output=10.0), pinned())
+    Pricing(Price(input=0.0, output=0.0, billing="subscription"), pinned())
+    Pricing(Price(input=0.0, output=0.0, billing="free"), pinned())
+    Pricing(Price(input=0.0, output=0.0), pinned(provider="fake"))
+    with pytest.raises(ValueError, match="negative"):
+        Price(input=-1.0, output=1.0)
+    with pytest.raises(ValueError, match="billing"):
+        Price(input=1.0, output=1.0, billing="monthly")

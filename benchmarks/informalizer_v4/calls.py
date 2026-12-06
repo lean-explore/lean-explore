@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from benchmarks.informalizer_v4.common import sha256_text
-from benchmarks.informalizer_v4.config import ModelSettings, Price
+from benchmarks.informalizer_v4.config import ModelSettings, Price, check_price
 from benchmarks.informalizer_v4.costs import list_cost
 from benchmarks.informalizer_v4.journal import CallJournal, Ledger
 from benchmarks.informalizer_v4.providers import (
@@ -117,6 +117,10 @@ class Pricing:
 
     price: Price
     settings: ModelSettings
+
+    def __post_init__(self) -> None:
+        """Refuse a zero per-token price for a paid role (see ``check_price``)."""
+        check_price(self.settings, self.price)
 
     def reservation(self, prompt: str) -> float:
         """The most one attempt can cost, held before it is sent."""
