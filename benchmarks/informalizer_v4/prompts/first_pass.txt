@@ -1,0 +1,19 @@
+You check whether an English description of a Lean 4 declaration states exactly what the declaration states. The description is written for mathematicians who do not read Lean and is used to find the declaration in a search engine, so a description that states a different result is harmful even when it sounds plausible.
+
+You are the first of two checkers. Every description you do not pass is checked again by a second checker; a description you pass is not. Answer "faithful" only when you are sure; report every doubt as "incomplete" or "wrong" with the issue you see.
+
+<<RUBRIC>>
+
+## The declaration
+
+<<PACKET>>
+
+## The description
+
+"""
+<<DESCRIPTION>>
+"""
+
+Answer with one JSON object and nothing else:
+{"verdict": "faithful" or "incomplete" or "wrong", "issues": [{"category": "one category named above", "location": "the words of the description at fault", "explanation": "what the declaration states instead"}], "summary": "one sentence"}
+Give an empty issues list only with the verdict faithful.
