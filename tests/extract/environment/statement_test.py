@@ -55,6 +55,15 @@ def test_where_body_starts_a_line():
     assert shown == "structure P : Type\n  extends Q, R\nwhere\n  x : ℕ"
 
 
+def test_body_on_its_own_line_keeps_its_indentation():
+    """Constructors written on their own lines stay aligned with each other."""
+    inductive = constant("T", kind="inductive", info="inductive", signature="T : Type")
+
+    shown = exact_statement(inductive, SourceBody("  | a\n  | b\n"))
+
+    assert shown == "inductive T : Type\n  | a\n  | b"
+
+
 def test_generated_definition_shows_lean_value():
     """Without a source body, the exported value is the definition."""
     definition = constant(

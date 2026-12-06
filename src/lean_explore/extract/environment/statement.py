@@ -44,7 +44,8 @@ class SourceBody:
     """The body of a declaration as written, with the scope it is written in."""
 
     text: str
-    """What follows the signature: ``:= …``, ``where …`` or ``| …``."""
+    """What follows the signature: ``:= …``, ``where …`` or ``| …``, with
+    the indentation of its first line when it starts a line."""
 
     namespace: str = ""
     """The namespace the declaration is written in."""
@@ -111,7 +112,7 @@ def exact_statement(constant: ExportedConstant, body: SourceBody | None) -> str:
             namespace = body.namespace
             scope = [f"namespace {namespace}"] if namespace else []
             scope.extend(body.opens)
-            text = body.text.strip()
+            text = body.text.rstrip().lstrip("\r\n")
             tail = (" " if text.startswith(":=") else "\n") + text
         elif constant.value is not None and not constant.value_truncated:
             tail = f" :=\n{_indented(constant.value)}"

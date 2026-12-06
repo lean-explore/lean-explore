@@ -180,11 +180,18 @@ class _File:
         self.lines = text.splitlines(keepends=True)
 
     def body(self, declaration: dict[str, Any]) -> SourceBody | None:
-        """The body of a declaration as written, with its scope."""
+        """The body of a declaration as written, with its scope.
+
+        A body that starts a line keeps the indentation of that line.
+        """
         span = declaration.get("body")
         if not span:
             return None
-        text = self.data[span[0] : span[3]].decode("utf-8", errors="replace")
+        start = span[0]
+        line_start = self.data.rfind(b"\n", 0, start) + 1
+        if not self.data[line_start:start].strip():
+            start = line_start
+        text = self.data[start : span[3]].decode("utf-8", errors="replace")
         context = self.contexts.get(declaration["index"])
         if context is None:
             return SourceBody(text)

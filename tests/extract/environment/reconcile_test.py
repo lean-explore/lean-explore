@@ -352,3 +352,34 @@ def test_constant_past_the_end_of_the_file(source_file):
 
     assert {row.statement_route for row, _ in rows} == {"fallback"}
     assert report.inconsistent_modules == {"M": "M.late ends past the end of the file"}
+
+
+def test_constructors_keep_their_indentation(tmp_path):
+    """A body that starts its own line keeps the indentation it is written with."""
+    path = tmp_path / "M.lean"
+    path.write_text("inductive T : Type\n  | a\n  | b\n", encoding="utf-8")
+    written = _declaration(
+        0,
+        "T",
+        1,
+        kind="inductive",
+        range=[0, 1, 0, 30, 3, 5],
+        body=[21, 2, 2, 30, 3, 5],
+    )
+    inductive = constant(
+        "T",
+        kind="inductive",
+        info="inductive",
+        range=(1, 0, 3, 5),
+        selection=(1, 10, 1, 11),
+        signature="T : Type",
+    )
+    export = StatementExport("4.32.0", frozenset({"M"}), [inductive])
+
+    rows, _ = environment_rows(
+        [path], ["M"], [[written]], [{}], export, "https://host/", _parser_rows
+    )
+
+    assert [row.statement_context for row, _ in rows] == [
+        "inductive T : Type\n  | a\n  | b"
+    ]
