@@ -1,0 +1,155 @@
+"""The whole flow offline, and the guards that keep a paid run from starting."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from benchmarks.informalizer_v4.__main__ import main
+from benchmarks.informalizer_v4.plan import (
+    CONFIRM_VARIABLE,
+    RefusedToSpend,
+    ensure_mode,
+)
+
+ARM = "exact__deepseek-flash-1017__none__g8"
+FIRST_PAID_ARM = "exact__deepseek-flash-1017__high__g8"
+"""The arm the runbook launches first, alone, on the pilot tier."""
+
+
+def common(
+    config_dir: Path, databases: dict[str, Path], export: Path, root: Path
+) -> list[str]:
+    """Arguments every command of a test run shares."""
+    args = [
+        "--config-dir",
+        str(config_dir),
+        "--tiers",
+        str(config_dir / "tiers.json"),
+        "--reference",
+        str(export),
+        "--run-root",
+        str(root),
+        "--tokenizer",
+        "chars",
+    ]
+    for key, path in databases.items():
+        args += ["--db", f"{key}={path}"]
+    return args
+
+
+@pytest.mark.usefixtures("no_network")
+def test_offline_flow_end_to_end(
+    tmp_path: Path,
+    databases: dict[str, Path],
+    export: Path,
+    config_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Sample, dry run, generate, grade, analyze, report and audit, all offline."""
+    root = tmp_path / "run"
+    args = common(config_dir, databases, export, root)
+    assert main(["sample", "--tier", "screening", *args]) == 0
+    assert main(["dry-run", *args]) == 0
+    printed = capsys.readouterr().out
+    assert "Plan id" in printed and "reasoning $" in printed
+    estimate = json.loads((root / "estimate.json").read_text())["generation"]
+    assert len(estimate) == 17
+    assert estimate["exact__deepseek-flash-1017__high__g8"]["reasoning_tokens"] > 0
+    assert estimate[ARM]["reasoning_tokens"] == 0
+    for command in ("generate", "grade"):
+        assert main([command, "--provider-override", "fake", *args]) == 0
+    assert main(["analyze", *args]) == 0
+    assert main(["report", *args]) == 0
+    report = (root / "report.md").read_text()
+    assert "Does reasoning matter less with exact inputs?" in report
+    analysis = json.loads((root / "analysis.json").read_text())
+    assert analysis["gold"]["wrong:all"]["items"] == 40
+    # Terra low at group sizes 8 and 16; DeepSeek low and high.
+    assert len(analysis["interactions"]) == 4
+    assert main(["audit", *args]) == 0
+    audit = json.loads((root / "audit.json").read_text())
+    assert audit["ok"]
+    assert {check["check"] for check in audit["checks"] if check["ok"]} >= {
+        "journal prompts",
+        "generation replay",
+        "grading outcomes",
+        "grading prompts",
+        "analysis",
+    }
+    with pytest.raises(RefusedToSpend):
+        ensure_mode(root, "paid")
+
+
+@pytest.mark.usefixtures("no_network")
+def test_paid_run_needs_plan_confirmed_prices_and_confirmation(
+    tmp_path: Path,
+    databases: dict[str, Path],
+    export: Path,
+    config_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Every missing approval stops a paid command before anything is sent."""
+    root = tmp_path / "paid"
+    args = [*common(config_dir, databases, export, root), "--arms", FIRST_PAID_ARM]
+    assert main(["sample", "--tier", "pilot", *args]) == 0
+    assert main(["generate", *args]) == 2
+    assert "dry run" in capsys.readouterr().err
+    assert main(["dry-run", *args]) == 0
+    printed = capsys.readouterr().out
+    assert f"| {FIRST_PAID_ARM} |" in printed and "| run |" in printed
+    assert "no batch route" in printed
+    used = json.loads((root / "estimate.json").read_text())["prices"]["used"]
+    assert used[0]["effort"] == "high" and used[0]["provider"] == "openrouter"
+    assert main(["generate", *args]) == 2
+    assert "not confirmed" in capsys.readouterr().err
+    prices_path = config_dir / "prices.json"
+    prices = json.loads(prices_path.read_text())
+    prices["status"] = "confirmed"
+    prices_path.write_text(json.dumps(prices))
+    assert main(["generate", *args]) == 2
+    assert "changed since the dry run" in capsys.readouterr().err
+    assert main(["dry-run", *args]) == 0
+    plan = json.loads((root / "plan.json").read_text())
+    monkeypatch.setenv(CONFIRM_VARIABLE, "not-the-plan")
+    assert main(["generate", *args]) == 2
+    assert plan["id"] in capsys.readouterr().err
+    assert not (root / "generation").exists()
+    assert set(plan["caps"]) == {
+        FIRST_PAID_ARM,
+        "grading:first_pass",
+        "grading:reviewer",
+    }
+
+
+@pytest.mark.usefixtures("no_network")
+def test_input_labels_flow_into_the_report(
+    tmp_path: Path,
+    databases: dict[str, Path],
+    export: Path,
+    labels: Path,
+    config_dir: Path,
+) -> None:
+    """A tier with fixed input labels reports each label and a weighted rate."""
+    root = tmp_path / "inputs"
+    arms = f"{FIRST_PAID_ARM},parser__deepseek-flash-1017__high__g8"
+    args = [*common(config_dir, databases, export, root), "--arms", arms]
+    args += ["--input-status", str(labels), "--input-prefix", "Demo"]
+    assert main(["sample", "--tier", "inputs", *args]) == 0
+    assert main(["dry-run", *args]) == 0
+    for command in ("generate", "grade"):
+        assert main([command, "--provider-override", "fake", *args]) == 0
+    assert main(["analyze", *args]) == 0
+    analysis = json.loads((root / "analysis.json").read_text())
+    result = analysis["arms"][FIRST_PAID_ARM]
+    assert set(result["inputs"]) == {"wrong", "additions", "exact"}
+    assert result["inputs"]["wrong"]["n"] == 2
+    assert result["weighted"]["rate"] is not None
+    assert main(["report", *args]) == 0
+    report = (root / "report.md").read_text()
+    assert "Wrong inputs and wrong descriptions" in report
+    twins = analysis["route_pairs_by_input"]["wrong"]
+    assert len(twins) == 1 and twins[0]["pairs"] == 2
+    assert "Route twins on wrong inputs" in report
+    assert main(["audit", *args]) == 0
