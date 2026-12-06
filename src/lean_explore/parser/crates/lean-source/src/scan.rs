@@ -3067,6 +3067,11 @@ impl<'a> Reader<'a> {
             true => String::new(),
             false => capitalize(last),
         };
+        let definition = matches!(
+            self.parsed.decls[parent as usize].kind,
+            DeclKind::Def | DeclKind::Abbrev
+        );
+        let enumeration = self.is_enumeration(parent);
         let mut j = clause + 1;
         while j < b && toks[j].kind == Kind::Ident {
             let class = self.text(j);
@@ -3092,29 +3097,94 @@ impl<'a> Reader<'a> {
                 true => short,
                 false => format!("{namespace}.{short}"),
             };
-            self.push(Decl {
-                kind: DeclKind::Instance,
-                name: Some(name),
-                generated: true,
-                range: span,
-                selection: span,
-                keyword: span,
-                signature: span,
-                type_: None,
-                body: None,
-                doc: None,
-                attrs: (0, 0),
-                modifiers: 0,
-                parent: Some(parent),
-                origin: None,
-                approximate,
-                low_confidence: false,
-            });
+            // The handlers for a structure or an inductive type define the instance's function
+            // as an auxiliary, except `DecidableEq` on an enumeration, which compares indices.
+            let auxiliary = match class_last {
+                _ if definition => None,
+                "BEq" => Some("beq"),
+                "Repr" => Some("repr"),
+                "Hashable" => Some("hash"),
+                "DecidableEq" if !enumeration => Some("decEq"),
+                _ => None,
+            };
+            let auxiliary = auxiliary.map(|function| format!("{name}.{function}"));
+            for (kind, name) in [(DeclKind::Instance, Some(name)), (DeclKind::Def, auxiliary)] {
+                let Some(name) = name else { continue };
+                self.push(Decl {
+                    kind,
+                    name: Some(name),
+                    generated: true,
+                    range: span,
+                    selection: span,
+                    keyword: span,
+                    signature: span,
+                    type_: None,
+                    body: None,
+                    doc: None,
+                    attrs: (0, 0),
+                    modifiers: 0,
+                    parent: Some(parent),
+                    origin: None,
+                    approximate,
+                    low_confidence: false,
+                });
+            }
             match j < b && toks[j].kind == Kind::Comma {
                 true => j += 1,
                 false => break,
             }
         }
+    }
+
+    /// Whether the declaration `parent` is an enumeration as Lean defines it: an inductive type
+    /// outside `Prop` without parameters or indices whose constructors, which follow it, have
+    /// no fields.
+    fn is_enumeration(&self, parent: u32) -> bool {
+        let decls = &self.parsed.decls;
+        let p = &decls[parent as usize];
+        if p.kind != DeclKind::Inductive {
+            return false;
+        }
+        let header_end = p.type_.map_or(p.signature.end, |t| t.start);
+        let mut header = &self.src[p.selection.end as usize..header_end as usize];
+        // Universe parameters, as in `Foo.{u}`, are not parameters of the type.
+        if let Some(rest) = header.strip_prefix(b".{")
+            && let Some(close) = rest.iter().position(|&c| c == b'}')
+        {
+            header = &rest[close + 1..];
+        }
+        let parameters = header
+            .iter()
+            .any(|&c| !c.is_ascii_whitespace() && c != b':');
+        let sort = |t: &[u8]| {
+            let t = std::str::from_utf8(t).unwrap_or("");
+            (t.starts_with("Type") || t.starts_with("Sort"))
+                && !t.contains('→')
+                && !t.contains("->")
+        };
+        let type_ = p
+            .type_
+            .map(|t| self.src[t.start as usize..t.end as usize].trim_ascii());
+        if parameters || type_.is_some_and(|t| !sort(t)) {
+            return false;
+        }
+        let constructors: Vec<&Decl> = decls[parent as usize + 1..]
+            .iter()
+            .filter(|d| d.parent == Some(parent) && d.kind == DeclKind::Constructor)
+            .collect();
+        // A constructor without fields is its name alone, or its name typed as the type itself.
+        let own = &self.src[p.selection.start as usize..p.selection.end as usize];
+        let fieldless = |c: &&Decl| match c.type_ {
+            None => c.signature.end == c.selection.end,
+            Some(t) => {
+                let between = &self.src[c.selection.end as usize..t.start as usize];
+                between
+                    .iter()
+                    .all(|&b| b.is_ascii_whitespace() || b == b':')
+                    && self.src[t.start as usize..t.end as usize].trim_ascii() == own
+            }
+        };
+        !constructors.is_empty() && constructors.iter().all(fieldless)
     }
 
     /// `where` declarations after the `where` at `w`, up to `b`.

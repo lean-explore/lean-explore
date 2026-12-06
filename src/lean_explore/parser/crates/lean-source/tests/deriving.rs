@@ -119,6 +119,55 @@ end RatFunc
     );
 }
 
+/// The auxiliary definitions that deriving handlers add.
+fn auxiliaries(source: &str) -> Vec<String> {
+    parse(source.as_bytes())
+        .decls
+        .into_iter()
+        .filter(|decl| decl.kind == DeclKind::Def && decl.generated)
+        .filter_map(|decl| decl.name)
+        .collect()
+}
+
+#[test]
+fn handlers_define_the_function_of_an_instance_unless_it_compares_indices() {
+    let names = auxiliaries(
+        "inductive Tree where
+  | leaf
+  | node (l r : Tree)
+  deriving DecidableEq, BEq, Repr, Hashable, Inhabited
+
+inductive Dir where
+  | left
+  | right
+  deriving DecidableEq, Repr
+
+inductive Step
+  | up : Step
+  | down : Step
+  deriving DecidableEq
+
+inductive Hom : Nat → Nat → Type
+  | id : Hom 0 0
+  deriving DecidableEq
+
+def Code := Nat
+  deriving DecidableEq, BEq
+",
+    );
+    assert_eq!(
+        names,
+        [
+            "instDecidableEqTree.decEq",
+            "instBEqTree.beq",
+            "instReprTree.repr",
+            "instHashableTree.hash",
+            "instReprDir.repr",
+            "instDecidableEqHom.decEq",
+        ]
+    );
+}
+
 #[test]
 fn a_class_with_arguments_gives_an_approximate_name() {
     let names = derived(

@@ -88,7 +88,8 @@ fn structures() {
             "P.v",
             "P.x",
             "P.y",
-            "instReprP"
+            "instReprP",
+            "instReprP.repr"
         ]
     );
     assert_eq!(range_text(src, "P.x"), "x");
@@ -101,7 +102,15 @@ fn inductives() {
     let src = "inductive T\n  /-- first -/\n  | a\n  | local (n : Nat)\n  | /-- doc -/\n    prefix (s : Nat)\n  deriving Repr\ndef after := 1\n";
     assert_eq!(
         names(src),
-        ["T", "T.a", "T.local", "T.prefix", "instReprT", "after"]
+        [
+            "T",
+            "T.a",
+            "T.local",
+            "T.prefix",
+            "instReprT",
+            "instReprT.repr",
+            "after"
+        ]
     );
     assert_eq!(range_text(src, "T.a"), "/-- first -/\n  | a");
 }
