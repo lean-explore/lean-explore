@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that to the model in place of the declaration's own source.
 - `--informalize-group-size`: several declarations of a module are asked for in
   one request.
+- `lean-source --derive-names` derives the names of anonymous instances and of the lemmas of `simps` attributes that list no projections from types elaborated from source. Names that depend on what only Lean's elaborator knows are marked approximate or left out. On Mathlib, recall over the constants an index needs rises from 88.75% to 94.07%.
+- `validation/coverage.py` and `validation/DumpFacts.lean` measure that recall and the precision of derived names.
 
 ### Changed
 - Descriptions are written for a reader who does not know Lean: type class
@@ -36,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed request no longer ends the run. A rejected credential or model
   does, and so does a provider that answers none of the first requests.
 - The cache scan of earlier extraction databases no longer loads embeddings.
+
+### Fixed
+- The source parser no longer ends a notation command before its `=>` when the pattern goes on at the start of a line.
 
 ## [1.3.0] - 2026-08-02
 
