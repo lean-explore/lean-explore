@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--informalize-group-size`: several declarations of a module are asked for in
   one request.
 - `--statement-export PACKAGE=FILE` reads a source package's statements from a build of it, exported by `lean/ExportStatements.lean`. Each statement is then the signature Lean prints, with every argument and assumption, and anonymous instances and attribute-generated constants are stored under their Lean names. Modules that the build does not match keep the reconstructed statements. The `route` column of `statement_contexts` records which one each declaration got (`environment`, `source`, or `fallback` for a reconstructed statement in a package with an export), and the parse step logs the number of fallback rows and modules.
+- `python -m lean_explore.extract.environment.scopes` writes the namespace and `open` commands of each declaration of a package, and `lean/ExportStatements.lean --scopes FILE` uses them to print scoped notation, such as `≫` or `π`, as the source writes it.
 
 ### Changed
 - Descriptions are written for a reader who does not know Lean: type class

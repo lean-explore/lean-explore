@@ -35,6 +35,7 @@ HEADER_FIELDS = {
     "value_characters",
     "value_nodes",
     "width",
+    "scoped_notation",
 }
 REQUIRED_FIELDS = {
     "name",

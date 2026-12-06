@@ -63,6 +63,17 @@ def test_constants_the_parser_cannot_name(rows):
     assert rows["Pkg.Point.ext_iff"].source_link == f"{LINK_BASE}Pkg/Basic.lean#L11-L11"
 
 
+def test_scoped_and_local_instances_are_instances(rows):
+    """Scoped and local instances are rows under Lean's names, as instances."""
+    assert rows["Pkg.instNonemptyPoint"].statement_context == (
+        "instance Pkg.instNonemptyPoint : Nonempty Pkg.Point"
+    )
+    assert rows["Pkg.instInhabitedPoint3"].statement_context == (
+        "instance Pkg.instInhabitedPoint3 : Inhabited Pkg.Point3 := "
+        "⟨{ x := 1, y := 1, z := 1 }⟩"
+    )
+
+
 def test_package_checkout_with_an_export_file(tmp_path):
     """A source package given an export file reads it for its own modules."""
     pytest.importorskip("lean_source_parser")

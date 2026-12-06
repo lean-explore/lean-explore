@@ -25,6 +25,8 @@ INDEXED = {
     "Pkg.Point.add_x",
     "Pkg.Point3",
     "Pkg.double",
+    "Pkg.instNonemptyPoint",
+    "Pkg.instInhabitedPoint3",
 }
 """The constants of the fixture package that are indexed."""
 
@@ -46,6 +48,22 @@ class TestReadStatementExport:
         assert sq.docstring == "The square of an element. "
         assert by_name["Pkg.Point3"].extends == "Pkg.Point"
         assert "instance" in by_name["Pkg.instInhabitedPoint"].flags
+
+    def test_scoped_and_local_instances(self):
+        """A scoped instance is exported as one; Lean forgets a local one."""
+        export = read_statement_export(EXPORT, include_pkg)
+        by_name = {c.name: c for c in export.constants}
+
+        scoped = by_name["Pkg.instNonemptyPoint"]
+        local = by_name["Pkg.instInhabitedPoint3"]
+        assert (scoped.kind, scoped.info, scoped.range) == (
+            "instance",
+            "theorem",
+            (33, 0, 33, 45),
+        )
+        assert "instance" in scoped.flags
+        assert (local.kind, local.range) == ("def", (36, 0, 36, 65))
+        assert "instance" not in local.flags
 
     def test_other_packages_are_left_out(self, tmp_path):
         """A module outside the package contributes nothing."""

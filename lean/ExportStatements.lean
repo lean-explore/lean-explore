@@ -5,12 +5,14 @@ Usage, from the package's Lake workspace once its build is in place (for Mathlib
 `lake exe cache get` downloads it):
 
     lake env lean --run path/to/ExportStatements.lean OUT.jsonl PREFIX... [--import MODULE,...]
+      [--scopes FILE]
 
 Every module whose name is a PREFIX or lies below one is exported. The PREFIX modules are
 imported unless `--import` names the modules to import instead. The first line describes the
 export; every further line is one constant of a selected module, in the order of the
-environment's module list and of each module's own constants. Nothing is filtered out: the
-`flags` of a constant say what Lean knows about it, and the consumer decides what to index.
+environment's module list and, within a module, in source order (constants without a
+declaration range last). Nothing is filtered out: the `flags` of a constant say what Lean knows
+about it, and the consumer decides what to index.
 
 Each constant has `name`, `module`, `kind` (`theorem`, `def`, `abbrev`, `instance`,
 `projection`, `class`, `structure`, `inductive`, `constructor`, `recursor`, `opaque`, `axiom`
@@ -18,15 +20,24 @@ or `quot`), `info` (the `ConstantInfo` constructor), `flags`, `binders` (kind an
 binder printed before the colon) and `type_constants`. It has `range` and `selection` (line,
 column, end line, end column, as Lean records them) when Lean has a declaration range, `doc`
 when it has a docstring, `signature` when printing succeeds, `extends` for a structure with
-parents, and `value` for a definition whose value prints within the caps below.
+parents, and `value` for a definition whose value prints within the caps below. A `scoped`
+instance has kind `instance` and the `instance` flag, although Lean registers it only where
+its namespace is open.
 
 Signatures are printed the way `#check` prints a constant, with these options, chosen for a
 reader that writes mathematics from them:
 - no universe parameters after the name (`Type u` inside the type is kept);
 - unnamed instance binders as `[Group G]` (Lean's own rule for inaccessible names);
 - proofs inside terms as `⋯` (`pp.proofs` off), notation on;
-- names in full, since no namespace is open: `Polynomial.eval x p`, `Real.pi`, and scoped
-  notation such as `π` or `≫` is printed as the constant it stands for;
+- names in full, since the printer opens no namespace: `Polynomial.eval x p`, `Nat.Prime p`;
+- scoped notation such as `π` or `≫` printed as the constant it stands for, unless
+  `--scopes FILE` gives, for each constant, the namespace it is declared in and the `open`
+  commands in effect there, as the source writes them (one JSON object per line with `name`,
+  `namespace` and `opens`). Those commands are then run before the constant is printed, so
+  the scoped notation of the namespaces they enter or open is used, and the header's
+  `scoped_notation` is true. An anonymous instance or a constant an attribute generates,
+  which the file cannot name, takes the scope of the closest constant before it in its
+  module that the file names;
 - coercions with their target type, `(↑n : ℝ)`, so that the type a cast lands in is stated;
 - no abbreviation of deep terms (`pp.deepTerms`, `pp.maxSteps`): the text is cut only by the
   length caps below, and a cut is recorded in `signature_truncated` or `value_truncated`.
@@ -68,18 +79,29 @@ def ppOptions : Options :=
   let o := pp.maxSteps.set o 1000000
   o
 
+/-- The instances that modules declare `scoped`. `isInstanceCore` does not see them unless
+their namespace is open. -/
+def scopedInstances (env : Environment) : NameSet := Id.run do
+  let mut names : NameSet := {}
+  for index in [0:env.header.moduleNames.size] do
+    for entry in instanceExtension.ext.getModuleEntries env index do
+      if let .«scoped» _ e := entry then
+        if let some name := e.globalName? then
+          names := names.insert name
+  return names
+
 /-- The kind of a constant, from its `ConstantInfo` and Lean's own predicates. -/
-def kindOf (env : Environment) (name : Name) : ConstantInfo → String
+def kindOf (env : Environment) (name : Name) (inst : Bool) : ConstantInfo → String
   | .thmInfo _ =>
     if env.isProjectionFn name then "projection"
-    else if isInstanceCore env name then "instance" else "theorem"
+    else if inst then "instance" else "theorem"
   | .defnInfo d =>
     if env.isProjectionFn name then "projection"
-    else if isInstanceCore env name then "instance"
+    else if inst then "instance"
     else match d.hints with
       | .abbrev => "abbrev"
       | _ => "def"
-  | .opaqueInfo _ => if isInstanceCore env name then "instance" else "opaque"
+  | .opaqueInfo _ => if inst then "instance" else "opaque"
   | .axiomInfo _ => "axiom"
   | .quotInfo _ => "quot"
   | .inductInfo _ =>
@@ -99,7 +121,8 @@ def infoOf : ConstantInfo → String
   | .recInfo _ => "recursor"
 
 /-- The names of Lean's predicates that hold for a constant, each a separate flag. -/
-def flagsOf (env : Environment) (name : Name) (info : ConstantInfo) : Array String := Id.run do
+def flagsOf (env : Environment) (name : Name) (inst : Bool) (info : ConstantInfo) :
+    Array String := Id.run do
   let mut flags := #[]
   let checks : List (String × Bool) := [
     ("private", isPrivateName name),
@@ -110,7 +133,7 @@ def flagsOf (env : Environment) (name : Name) (info : ConstantInfo) : Array Stri
     ("recursor", isRecCore env name),
     ("matcher", Meta.isMatcherCore env name),
     ("reserved", isReservedName env name),
-    ("instance", isInstanceCore env name),
+    ("instance", inst),
     ("projection", env.isProjectionFn name),
     ("structure", isStructure env name),
     ("class", isClass env name),
@@ -186,6 +209,86 @@ def parents (name : Name) : MetaM Format := do
       PrettyPrinter.ppExpr body)
   return Format.joinSep parts.toList ", "
 
+/-- The scope a declaration is written in, as the source writes it: its namespace and the
+`open` commands in effect. -/
+structure Scope where
+  «namespace» : Name := .anonymous
+  opens : Array String := #[]
+  deriving BEq, Inhabited
+
+/-- Read a `--scopes` file: one JSON object per line, with a constant's `name`, the
+`namespace` it is declared in and the `opens` in effect there. -/
+def readScopes (path : String) : IO (Std.HashMap String Scope) := do
+  let mut table : Std.HashMap String Scope := {}
+  for line in ← IO.FS.lines path do
+    if line.all Char.isWhitespace then continue
+    let json ← IO.ofExcept (Json.parse line)
+    let name ← IO.ofExcept (json.getObjValAs? String "name")
+    let ns ← IO.ofExcept (json.getObjValAs? String "namespace")
+    let opens ← IO.ofExcept (json.getObjValAs? (Array String) "opens")
+    table := table.insert name { «namespace» := ns.toName, opens }
+  return table
+
+/-- The environment after running the `namespace` and `open` commands of a scope, which
+activate the scoped notation of the namespaces they enter or open. A command that fails, such
+as an `open` of a namespace the build lacks, changes nothing. -/
+def withScope (env : Environment) (scope : Scope) : IO Environment := do
+  let entering := if scope.namespace.isAnonymous then #[] else #[s!"namespace {scope.namespace}"]
+  let input := "\n".intercalate (entering ++ scope.opens).toList ++ "\n"
+  let state ← Elab.IO.processCommands (Parser.mkInputContext input "<scopes>") {}
+    (Elab.Command.mkState env {} ppOptions)
+  return state.commandState.env
+
+/-- Lean's declaration ranges of a constant, if it has them. -/
+def declarationRanges (env : Environment) (name : Name) : IO (Option DeclarationRanges) := do
+  let (ranges, _) ← (findDeclarationRangesCore? name : CoreM _).toIO
+    { fileName := "<export>", fileMap := default } { env }
+  return ranges
+
+/-- Whether Lean has a declaration range for a constant. -/
+def hasRange (env : Environment) (name : Name) : IO Bool :=
+  return (← declarationRanges env name).isSome
+
+/-- A module's constants in source order: by the start of their declaration range, then by
+name, with the constants that have no range last. -/
+def sourceOrder (env : Environment) (names : Array Name) : IO (Array Name) := do
+  let mut keyed : Array (Nat × Nat × String × Name) := #[]
+  for name in names do
+    let (line, column) := match ← declarationRanges env name with
+      | some r => (r.range.pos.line, r.range.pos.column)
+      | none => (0, 0)
+    let last := if line == 0 then 1 else 0
+    keyed := keyed.push (last * 1000000000 + line, column, name.toString, name)
+  let sorted := keyed.qsort fun (a1, a2, a3, _) (b1, b2, b3, _) =>
+    a1 < b1 || (a1 == b1 && (a2 < b2 || (a2 == b2 && decide (a3 < b3))))
+  return sorted.map fun (_, _, _, name) => name
+
+/-- The environment a constant is printed in. With a `--scopes` table it is the one inside the
+constant's scope. A constant that the table does not name but that has a declaration range
+(an anonymous instance, or a constant an attribute generates) takes the scope of the last
+constant of its module that the table names, kept in `nearby`, or else the namespace its name
+lies in. Any other constant is printed without a scope. Neighbouring constants mostly share a
+scope, so the last environment, kept in `active`, is reused. -/
+def printEnvironment (env : Environment) (scopes : Option (Std.HashMap String Scope))
+    (active : IO.Ref (Scope × Environment)) (nearby : IO.Ref (Option Scope)) (name : Name) :
+    IO Environment := do
+  let some table := scopes | return env
+  let found ← match table.get? name.toString with
+    | some scope => do
+      nearby.set (some scope)
+      pure (some scope)
+    | none => do
+      if ← hasRange env name then
+        pure (some ((← nearby.get).getD { «namespace» := name.getPrefix }))
+      else
+        pure none
+  let some scope := found | return env
+  let (last, lastEnv) ← active.get
+  if scope == last then return lastEnv
+  let scopedEnv ← withScope env scope
+  active.set (scope, scopedEnv)
+  return scopedEnv
+
 /-- Run a printing step under the export's options and heartbeat limit. -/
 def runMeta (env : Environment) (x : MetaM Format) : IO String := do
   let context : Core.Context := {
@@ -225,13 +328,15 @@ def attempt (env : Environment) (stage : String) (x : MetaM Format) :
   catch e =>
     return .error { stage, message := toString e }
 
-/-- The line of one constant, and whether any step failed. -/
-def exportConstant (env : Environment) (module name : Name) (info : ConstantInfo) :
-    IO (Json × Bool) := do
+/-- The line of one constant, and whether any step failed. Its text is printed in `printEnv`,
+which may have scoped notation active. -/
+def exportConstant (env printEnv : Environment) (scopedNames : NameSet) (module name : Name)
+    (info : ConstantInfo) : IO (Json × Bool) := do
+  let inst := isInstanceCore env name || scopedNames.contains name
   let mut fields : List (String × Json) := [
     ("name", toJson name.toString), ("module", toJson module.toString),
-    ("kind", toJson (kindOf env name info)), ("info", toJson (infoOf info)),
-    ("flags", toJson (flagsOf env name info))]
+    ("kind", toJson (kindOf env name inst info)), ("info", toJson (infoOf info)),
+    ("flags", toJson (flagsOf env name inst info))]
   let mut errors : Array Step := #[]
   let (ranges, _) ← (findDeclarationRangesCore? name : CoreM _).toIO
     { fileName := "<export>", fileMap := default } { env }
@@ -241,14 +346,14 @@ def exportConstant (env : Environment) (module name : Name) (info : ConstantInfo
     if let some doc ← findDocString? env name then
       fields := fields ++ [("doc", toJson doc)]
   catch e => errors := errors.push { stage := "doc", message := toString e }
-  match ← attempt env "signature" (signature name) with
+  match ← attempt printEnv "signature" (signature name) with
   | .ok text =>
     let (text, cut) := capped text signatureCharacters
     fields := fields ++ [("signature", toJson text)]
     if cut then fields := fields ++ [("signature_truncated", toJson true)]
   | .error step => errors := errors.push step
   if isStructure env name && !(getStructureParentInfo env name).isEmpty then
-    match ← attempt env "extends" (parents name) with
+    match ← attempt printEnv "extends" (parents name) with
     | .ok text => fields := fields ++ [("extends", toJson text)]
     | .error step => errors := errors.push step
   if let some body := info.value? (allowOpaque := true) then
@@ -256,7 +361,7 @@ def exportConstant (env : Environment) (module name : Name) (info : ConstantInfo
       if nodesUpTo valueNodes body > valueNodes then
         fields := fields ++ [("value_truncated", toJson true)]
       else
-        match ← attempt env "value" (value info body) with
+        match ← attempt printEnv "value" (value info body) with
         | .ok text =>
           let (text, cut) := capped text valueCharacters
           fields := fields ++ [("value", toJson text)]
@@ -273,29 +378,36 @@ def exportConstant (env : Environment) (module name : Name) (info : ConstantInfo
 def selected (prefixes : Array Name) (module : Name) : Bool :=
   prefixes.any (·.isPrefixOf module)
 
-/-- The command line: output file, module prefixes and modules to import. -/
+/-- The command line: output file, module prefixes, modules to import and scopes file. -/
 structure Arguments where
   output : String
   prefixes : Array Name
   imports : Array Name
+  scopes : Option String
 
 /-- Read the command line, or `none` when it names no prefix. -/
 def parseArguments : List String → Option Arguments
   | output :: rest => do
     let mut prefixes := #[]
     let mut imports := #[]
+    let mut scopes := none
     let mut pending := rest
     while !pending.isEmpty do
       match pending with
       | "--import" :: list :: tail =>
         imports := imports ++ (list.splitOn ",").toArray.map String.toName
         pending := tail
+      | "--scopes" :: path :: tail =>
+        scopes := some path
+        pending := tail
       | item :: tail =>
         prefixes := prefixes.push item.toName
         pending := tail
       | [] => pending := []
     if prefixes.isEmpty then none
-    else some { output, prefixes, imports := if imports.isEmpty then prefixes else imports }
+    else some {
+      output, prefixes, scopes,
+      imports := if imports.isEmpty then prefixes else imports }
   | [] => none
 
 /-- The first line: format, Lean version, selection and caps. -/
@@ -308,14 +420,15 @@ def headerJson (args : Arguments) (modules : Array Name) : Json :=
     ("modules", toJson (modules.map toString)),
     ("signature_characters", toJson signatureCharacters),
     ("value_characters", toJson valueCharacters), ("value_nodes", toJson valueNodes),
-    ("width", toJson width)]
+    ("width", toJson width), ("scoped_notation", toJson args.scopes.isSome)]
 
 end ExportStatements
 
 open ExportStatements in
 unsafe def main (argv : List String) : IO UInt32 := do
   let some args := parseArguments argv | do
-    IO.eprintln "usage: ExportStatements OUT.jsonl PREFIX... [--import MODULE,...]"
+    IO.eprintln
+      "usage: ExportStatements OUT.jsonl PREFIX... [--import MODULE,...] [--scopes FILE]"
     return 2
   initSearchPath (← findSysroot) (← addSearchPathFromEnv {})
   enableInitializersExecution
@@ -323,16 +436,22 @@ unsafe def main (argv : List String) : IO UInt32 := do
     (loadExts := true)
   let names := env.header.moduleNames
   let modules := names.filter (selected args.prefixes)
+  let scopedNames := scopedInstances env
+  let scopes ← args.scopes.mapM readScopes
   let handle ← IO.FS.Handle.mk args.output IO.FS.Mode.write
   handle.putStrLn (headerJson args modules).compress
   let mut constants := 0
   let mut failed := 0
+  let active ← IO.mkRef ((default : Scope), env)
+  let nearby ← IO.mkRef (none : Option Scope)
   for index in [0:names.size] do
     let module := names[index]!
     unless selected args.prefixes module do continue
-    for name in env.header.moduleData[index]!.constNames do
+    nearby.set none
+    for name in ← sourceOrder env env.header.moduleData[index]!.constNames do
       let some info := env.find? name | continue
-      let (line, hasErrors) ← exportConstant env module name info
+      let printEnv ← printEnvironment env scopes active nearby name
+      let (line, hasErrors) ← exportConstant env printEnv scopedNames module name info
       handle.putStrLn line.compress
       constants := constants + 1
       if hasErrors then failed := failed + 1

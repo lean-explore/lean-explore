@@ -30,6 +30,12 @@ def double (n : Nat) : Nat := go n
 where
   go (k : Nat) : Nat := k + k
 
+scoped instance : Nonempty Point := ⟨default⟩
+
+section
+local instance : Inhabited Point3 := ⟨{ x := 1, y := 1, z := 1 }⟩
+end
+
 private theorem hidden : True := trivial
 
 end Pkg
