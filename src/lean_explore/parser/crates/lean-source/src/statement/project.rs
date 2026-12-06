@@ -13,7 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// A declaration that can be shown, with where it stands: one the source states itself, or
-/// a generated constant, which stands with its parent's statement and a note.
+/// a generated constant, which stands with its parent's statement and a note. An anonymous
+/// instance whose name was derived states itself.
 #[derive(Clone, Debug)]
 struct Entry {
     file: usize,
@@ -116,7 +117,7 @@ fn own_statements(
     file.declarations
         .iter()
         .map(|declaration| {
-            if declaration.generated {
+            if !declaration.states_itself(file.source) {
                 return None;
             }
             let scope = scope_for(&scopes, declaration.range.start).unwrap_or(&empty);
@@ -153,7 +154,7 @@ fn named_entries<'a>(
         let Some(name) = declaration.name else {
             continue;
         };
-        if !declaration.generated {
+        if declaration.states_itself(file.source) {
             named
                 .entry(name)
                 .or_insert_with(|| Entry::written(index, position));
@@ -327,7 +328,7 @@ impl<'f, 'a> Project<'f, 'a> {
     fn context_of(&self, file: usize, position: usize) -> Option<StatementContext> {
         let declaration = &self.files[file].declarations[position];
         let name = declaration.name?;
-        if declaration.generated {
+        if !declaration.states_itself(self.files[file].source) {
             let parent = written_parent(declaration, &self.written[file])?;
             let parent_name = self.files[file].declarations[parent].name;
             let note = generated_note(name, declaration.origin, parent_name);

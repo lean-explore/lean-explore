@@ -4,7 +4,7 @@
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use lean_source::json::{JsonOptions, write_commands, write_decls, write_statements};
-use lean_source::refs::{Project, SourceFile};
+use lean_source::refs::{Project, SourceFile, apply_derived_names, derive_names};
 use lean_source::statement::{File as StatementFile, statement_contexts_with};
 use rayon::prelude::*;
 use std::io::Write;
@@ -25,7 +25,8 @@ options:
   --commands     write one object per command (kind, range, namespace) instead
   --statements   write one object per named declaration instead: its statement with the
                  namespace, opens and section variables it uses, and for an alias or a
-                 generated constant the statement it comes from and a note
+                 generated constant the statement it comes from and a note; with
+                 --derive-names, the declarations named by it too
   --known-names FILE
                  names declared outside the files and the context, one per line, that
                  --statements resolves alias targets against
@@ -125,9 +126,6 @@ fn args() -> Result<Opts, String> {
     }
     if o.no_project && o.derive_names {
         return Err("--derive-names cannot be combined with --no-project".into());
-    }
-    if o.statements && o.derive_names {
-        return Err("--derive-names cannot be combined with --statements".into());
     }
     Ok(o)
 }
@@ -253,8 +251,78 @@ fn source_files<'a>(
         .collect()
 }
 
+/// Context files as reference resolution reads them. Each takes part in the modules that
+/// import it under its whole path, which ends with the name that imports use.
+fn context_sources<'a>(
+    context: &'a [(Data, lean_source::Parsed)],
+    modules: &'a [String],
+) -> Vec<SourceFile<'a>> {
+    context
+        .iter()
+        .zip(modules)
+        .map(|((data, parsed), module)| SourceFile {
+            module,
+            source: data,
+            parsed,
+        })
+        .collect()
+}
+
+/// Reads the files as one project with the context files: after a first pass, the files that
+/// read differently against what the project declares are read again
+/// (`Parsed::needs_project`).
+fn read_project(
+    o: &Opts,
+    jobs: &[Job],
+    context: &[(Data, lean_source::Parsed)],
+) -> std::io::Result<Vec<(Data, lean_source::Parsed)>> {
+    let first = read_parsed(jobs, o.mmap)?;
+    let needs_project = jobs.len() > 1
+        || o.derive_names
+        || !context.is_empty()
+        || first
+            .iter()
+            .any(|(_, parsed)| parsed.needs_structure_context || parsed.needs_simps_context);
+    if !needs_project {
+        return Ok(first);
+    }
+    let ctx = lean_source::Context::build(
+        context.iter().chain(&first).map(|(_, parsed)| parsed),
+        o.name_ranges,
+    );
+    Ok(first
+        .into_par_iter()
+        .map(|(data, parsed)| {
+            if parsed.needs_project(&data) {
+                let again = lean_source::parse_in(&data, &ctx);
+                (data, again)
+            } else {
+                (data, parsed)
+            }
+        })
+        .collect())
+}
+
+/// Adds the names that `--derive-names` derives to the declarations of every file.
+fn add_derived_names(
+    files: &mut [(Data, lean_source::Parsed)],
+    jobs: &[Job],
+    context: &[(Data, lean_source::Parsed)],
+    context_modules: &[String],
+    ranges_at_name: bool,
+) {
+    let derived = derive_names(
+        &source_files(files, jobs),
+        &context_sources(context, context_modules),
+    );
+    for ((_, parsed), names) in files.iter_mut().zip(&derived) {
+        apply_derived_names(parsed, names, ranges_at_name);
+    }
+}
+
 /// Parses the files as one project with the context files, resolves the references of every
 /// declaration, and writes the statement context of each named declaration in file order.
+/// With `--derive-names` the derived names are added before references are resolved.
 fn write_statement_contexts(o: &Opts, jobs: &[Job], context_jobs: &[Job]) -> std::io::Result<()> {
     let known_names: Vec<String> = match &o.known_names {
         Some(path) => std::fs::read_to_string(path)?
@@ -265,34 +333,14 @@ fn write_statement_contexts(o: &Opts, jobs: &[Job], context_jobs: &[Job]) -> std
         None => Vec::new(),
     };
     let context = read_parsed(context_jobs, o.mmap)?;
-    let first = read_parsed(jobs, o.mmap)?;
-    let needs_project = jobs.len() > 1
-        || !context_jobs.is_empty()
-        || first
-            .iter()
-            .any(|(_, parsed)| parsed.needs_structure_context || parsed.needs_simps_context);
-    let files = if needs_project {
-        let ctx = lean_source::Context::build(
-            context.iter().chain(&first).map(|(_, parsed)| parsed),
-            o.name_ranges,
-        );
-        first
-            .into_par_iter()
-            .map(|(data, parsed)| {
-                if parsed.needs_project(&data) {
-                    let again = lean_source::parse_in(&data, &ctx);
-                    (data, again)
-                } else {
-                    (data, parsed)
-                }
-            })
-            .collect()
-    } else {
-        first
-    };
+    let context_modules: Vec<String> = context_jobs.iter().map(|j| full_module(&j.path)).collect();
+    let mut files = read_project(o, jobs, &context)?;
+    if o.derive_names {
+        add_derived_names(&mut files, jobs, &context, &context_modules, o.name_ranges);
+    }
     let (sources, context_sources) = (
         source_files(&files, jobs),
-        source_files(&context, context_jobs),
+        context_sources(&context, &context_modules),
     );
     let references = Project::with_context(&sources, &context_sources, &known_names, false)
         .detailed_references();
@@ -355,30 +403,6 @@ fn full_module(path: &Path) -> String {
         _ => None,
     });
     parts.collect::<Vec<_>>().join(".")
-}
-
-/// The names of the anonymous instances and of the default `simps` lemmas of every file,
-/// per file.
-fn derived_names(
-    jobs: &[Job],
-    parsed: &[(Data, lean_source::Parsed)],
-    context: &[(String, &[u8], &lean_source::Parsed)],
-) -> (
-    Vec<Vec<lean_source::refs::InstanceName>>,
-    Vec<Vec<lean_source::refs::SimpsName>>,
-) {
-    let files = source_files(parsed, jobs);
-    let context: Vec<SourceFile> = context
-        .iter()
-        .map(|(module, source, parsed)| SourceFile {
-            module,
-            source,
-            parsed,
-        })
-        .collect();
-    let known: [&str; 0] = [];
-    let project = Project::with_context(&files, &context, &known, false);
-    (project.instance_names(), project.simps_names())
 }
 
 fn main() {
@@ -503,34 +527,30 @@ fn main() {
     let mut bytes = 0;
     let mut decls = 0;
     if o.derive_names {
-        let parsed: Vec<(Data, lean_source::Parsed)> = first
+        let mut parsed: Vec<(Data, lean_source::Parsed)> = first
             .par_iter_mut()
             .map(|first| {
                 let (data, parsed) = first.take().expect("all source files were read");
                 let parsed = match &ctx {
-                    Some(ctx) => lean_source::parse_in(&data, ctx),
-                    None => parsed,
+                    Some(ctx) if parsed.needs_project(&data) => lean_source::parse_in(&data, ctx),
+                    _ => parsed,
                 };
                 (data, parsed)
             })
             .collect();
-        let context: Vec<(String, &[u8], &lean_source::Parsed)> = context_jobs
-            .iter()
-            .zip(context_kept.iter().flatten())
-            .filter_map(|(j, (_, parsed, data))| {
-                Some((full_module(&j.path), &**data.as_ref()?, parsed))
-            })
+        let context: Vec<(Data, lean_source::Parsed)> = context_kept
+            .into_iter()
+            .flatten()
+            .map(|(_, parsed, data)| (data.expect("kept with --derive-names"), parsed))
             .collect();
-        let (instances, simps) = derived_names(&jobs, &parsed, &context);
-        let named = instances.into_iter().zip(simps);
-        for ((j, (data, mut parsed)), (instances, simps)) in jobs.iter().zip(parsed).zip(named) {
-            lean_source::refs::apply_instance_names(&mut parsed, &instances, o.name_ranges);
-            lean_source::refs::apply_simps_names(&mut parsed, &simps);
+        let modules: Vec<String> = context_jobs.iter().map(|j| full_module(&j.path)).collect();
+        add_derived_names(&mut parsed, &jobs, &context, &modules, o.name_ranges);
+        for (j, (data, parsed)) in jobs.iter().zip(&parsed) {
             bytes += data.len();
             decls += parsed.decls.len();
             if let Some(writer) = &mut writer {
                 let mut out = String::new();
-                write_decls(&mut out, &j.file, &j.module, &data, &parsed, opts);
+                write_decls(&mut out, &j.file, &j.module, data, parsed, opts);
                 writer.write_all(out.as_bytes()).expect("write failed");
             }
         }

@@ -32,8 +32,15 @@ result instead of parsing again, and `structured=True` adds the parts of each
 statement, with a `confidence` of `"exact"` or `"approximated"` and the
 `heuristics` that approximate it. The classes and notation tokens of the context
 files count.
+
+`derive_names=True`, for `parse_files` and `statement_contexts`, names anonymous
+instances and adds the lemmas of `simps` attributes that list no projections and the
+translations of anonymous instances, as `lean-source --derive-names` does; each name
+carries its `approximate` and `low_confidence` flags. `scopes(source)` returns the
+scope that statement contexts replay at each command of a file: namespace, opens,
+section variables, and what `include` and `omit` change.
 """
 
-from ._native import commands, parse, parse_files, statement_contexts
+from ._native import commands, parse, parse_files, scopes, statement_contexts
 
-__all__ = ["commands", "parse", "parse_files", "statement_contexts"]
+__all__ = ["commands", "parse", "parse_files", "scopes", "statement_contexts"]

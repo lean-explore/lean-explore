@@ -62,6 +62,10 @@ pub struct Declaration<'a> {
     pub kind: DeclKind,
     pub name: Option<&'a str>,
     pub generated: bool,
+    /// Whether the name comes from a naming rule that may differ from Lean's result.
+    pub approximate: bool,
+    /// Whether an approximate name rests on a guess that is often wrong.
+    pub low_confidence: bool,
     /// Index of the enclosing or generating declaration in the same file.
     pub parent: Option<usize>,
     /// The attribute that generates the declaration, as written.
@@ -73,6 +77,19 @@ pub struct Declaration<'a> {
     pub doc: Option<Span>,
     /// Full names the signature refers to, as [`crate::refs::Project`] resolves them.
     pub references: Vec<&'a str>,
+}
+
+impl Declaration<'_> {
+    /// Whether the source states the declaration with a command of its own: it is not
+    /// generated, or it is an anonymous instance whose name a naming rule derived. The
+    /// selection of an anonymous instance is its `instance` keyword.
+    pub fn states_itself(&self, source: &[u8]) -> bool {
+        !self.generated
+            || (self.kind == DeclKind::Instance
+                && self.parent.is_none()
+                && self.origin.is_none()
+                && slice(source, self.selection) == "instance")
+    }
 }
 
 /// One file of a project: its source, its commands and its declarations, each at the
@@ -102,6 +119,8 @@ impl<'a> File<'a> {
                 kind: decl.kind,
                 name: decl.name.as_deref(),
                 generated: decl.generated,
+                approximate: decl.approximate,
+                low_confidence: decl.low_confidence,
                 parent: decl.parent.map(|parent| parent as usize),
                 origin: decl.origin.map(|span| slice(source, span)),
                 private: decl.modifiers & Modifier::Private.bit() != 0,

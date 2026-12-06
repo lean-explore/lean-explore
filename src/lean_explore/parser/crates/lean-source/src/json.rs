@@ -163,8 +163,9 @@ fn push_strs(out: &mut String, values: &[String]) {
 }
 
 /// Writes one JSON object per statement context of a file to `out`: the declaration's index
-/// and name, the `statement` as shown and its `note`, the parts of the statement (`namespace`,
-/// `opens`, `variables` with their `names`, `type` and `bracket`, `included` and `source`),
+/// and name with its `approximate` and `low_confidence` flags, the `statement` as shown and
+/// its `note`, the parts of the statement (`namespace`, `opens`, `variables` with their
+/// `names`, `type` and `bracket`, `included` and `source`),
 /// its `confidence` and `heuristics` (see [`crate::statement::Statement::confidence`]),
 /// and the file and index of the declaration whose statement it is. `files` names the files
 /// that [`StatementContext::shown`] indexes.
@@ -184,10 +185,17 @@ pub fn write_statements(
         out.push_str(",\"module\":");
         push_str(out, module);
         let _ = write!(out, ",\"index\":{index},\"name\":");
-        match declarations.get(*index).and_then(|d| d.name) {
+        let declaration = declarations.get(*index);
+        match declaration.and_then(|d| d.name) {
             Some(name) => push_str(out, name),
             None => out.push_str("null"),
         }
+        let (approximate, low_confidence) =
+            declaration.map_or((false, false), |d| (d.approximate, d.low_confidence));
+        let _ = write!(
+            out,
+            ",\"approximate\":{approximate},\"low_confidence\":{low_confidence}"
+        );
         out.push_str(",\"statement\":");
         push_str(out, &context.text());
         out.push_str(",\"note\":");

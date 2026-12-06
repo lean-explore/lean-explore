@@ -148,6 +148,8 @@ fn files(test_files: &[TestFile]) -> Vec<File<'_>> {
                     kind: spec.kind,
                     name: spec.name,
                     generated: spec.generated,
+                    approximate: false,
+                    low_confidence: false,
                     parent: spec.parent,
                     origin: spec.origin,
                     private: spec.private,

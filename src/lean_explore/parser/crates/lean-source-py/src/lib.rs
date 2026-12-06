@@ -2,7 +2,7 @@
 
 use lean_source::keywords::Modifier;
 use lean_source::pos::LineIndex;
-use lean_source::refs::{Project, References, SourceFile};
+use lean_source::refs::{Project, References, SourceFile, apply_derived_names, derive_names};
 use lean_source::statement::{self, Binder, Declaration, File, StatementContext};
 use lean_source::{DeclKind, Parsed, Span};
 use pyo3::exceptions::PyValueError;
@@ -187,11 +187,14 @@ struct ParsedFiles {
 }
 
 impl ParsedFiles {
+    /// Reads the files and the context files; with `derive_names`, names the declarations
+    /// that `lean-source --derive-names` names.
     fn read(
         py: Python<'_>,
         paths: &[PathBuf],
         root: Option<&Path>,
         context_paths: &[PathBuf],
+        derive_names: bool,
     ) -> PyResult<ParsedFiles> {
         let (results, context) = py
             .detach(|| read_project(paths, context_paths))
@@ -207,20 +210,20 @@ impl ParsedFiles {
             .iter()
             .map(|path| module_of(path, None).1)
             .collect();
-        Ok(ParsedFiles {
+        let mut parsed = ParsedFiles {
             files,
             context,
             context_modules,
-        })
+        };
+        if derive_names {
+            py.detach(|| parsed.add_derived_names());
+        }
+        Ok(parsed)
     }
 
-    /// The references of every declaration of every file.
-    fn references<'s>(
-        &'s self,
-        known_names: &'s [String],
-        include_approximate: bool,
-    ) -> Vec<Vec<References<'s>>> {
-        let sources: Vec<SourceFile> = self
+    /// The files of the project and the context files as reference resolution reads them.
+    fn sources(&self) -> (Vec<SourceFile<'_>>, Vec<SourceFile<'_>>) {
+        let sources = self
             .files
             .iter()
             .map(|(_, module, src, parsed)| SourceFile {
@@ -229,7 +232,7 @@ impl ParsedFiles {
                 parsed,
             })
             .collect();
-        let context: Vec<SourceFile> = self
+        let context = self
             .context
             .iter()
             .zip(&self.context_modules)
@@ -239,6 +242,28 @@ impl ParsedFiles {
                 parsed,
             })
             .collect();
+        (sources, context)
+    }
+
+    /// Names the anonymous instances and adds the default `simps` lemmas and the translations
+    /// of anonymous instances, from the files and the context files.
+    fn add_derived_names(&mut self) {
+        let derived = {
+            let (sources, context) = self.sources();
+            derive_names(&sources, &context)
+        };
+        for ((_, _, _, parsed), names) in self.files.iter_mut().zip(&derived) {
+            apply_derived_names(parsed, names, false);
+        }
+    }
+
+    /// The references of every declaration of every file.
+    fn references<'s>(
+        &'s self,
+        known_names: &'s [String],
+        include_approximate: bool,
+    ) -> Vec<Vec<References<'s>>> {
+        let (sources, context) = self.sources();
         Project::with_context(&sources, &context, known_names, include_approximate)
             .detailed_references()
     }
@@ -261,6 +286,11 @@ impl ParsedFiles {
 /// only shadow others, such as private declarations and structure fields, and can include
 /// the declaration's own name. `include_approximate` lets names that a naming rule derived
 /// be referred to as well.
+///
+/// With `derive_names=True` the files are read as `lean-source --derive-names` reads them:
+/// anonymous instances are named, and the lemmas of `simps` attributes that list no
+/// projections and the translations of anonymous instances are added, each with its
+/// `approximate` and `low_confidence` flags. A named anonymous instance has `generated` set.
 #[pyfunction]
 #[pyo3(signature = (
     paths,
@@ -270,6 +300,7 @@ impl ParsedFiles {
     references = false,
     known_names = None,
     include_approximate = false,
+    derive_names = false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn parse_files<'py>(
@@ -281,9 +312,10 @@ fn parse_files<'py>(
     references: bool,
     known_names: Option<Vec<String>>,
     include_approximate: bool,
+    derive_names: bool,
 ) -> PyResult<Bound<'py, PyList>> {
     let context_paths = context_paths.unwrap_or_default();
-    let parsed = ParsedFiles::read(py, &paths, root.as_deref(), &context_paths)?;
+    let parsed = ParsedFiles::read(py, &paths, root.as_deref(), &context_paths, derive_names)?;
     let known_names = known_names.unwrap_or_default();
     let resolved =
         references.then(|| py.detach(|| parsed.references(&known_names, include_approximate)));
@@ -321,11 +353,50 @@ fn commands<'py>(py: Python<'py>, source: &str) -> PyResult<Bound<'py, PyList>> 
     Ok(out)
 }
 
+/// The scope in force at each command of a file that is not a scope command, as statement
+/// contexts replay it. Returns one dict per such command, in order: `offset`, the byte offset
+/// where the command starts; `namespace`; `opens`; `variables`, every section variable in
+/// force (dicts with `names`, `type` and `bracket`); `included` and `omitted`, the names that
+/// `include` adds and `omit` removes; and `omitted_positions`, the positions in `variables` of
+/// the instances that `omit` removes by their type.
+#[pyfunction]
+fn scopes<'py>(py: Python<'py>, source: &[u8]) -> PyResult<Bound<'py, PyList>> {
+    let found = py.detach(|| {
+        let parsed = lean_source::parse(source);
+        statement::scope::scopes_at_declarations(source, &parsed.commands, &parsed.namespaces)
+    });
+    let out = PyList::empty(py);
+    for (offset, scope) in found {
+        let entry = PyDict::new(py);
+        entry.set_item("offset", offset)?;
+        entry.set_item("namespace", &scope.namespace)?;
+        entry.set_item("opens", &scope.opens)?;
+        let variables = PyList::empty(py);
+        for binder in &scope.binders {
+            variables.append(binder_to_py(py, binder)?)?;
+        }
+        entry.set_item("variables", variables)?;
+        let mut included: Vec<&String> = scope.included.iter().collect();
+        included.sort();
+        entry.set_item("included", included)?;
+        let mut omitted: Vec<&String> = scope.omitted.iter().collect();
+        omitted.sort();
+        entry.set_item("omitted", omitted)?;
+        let mut positions: Vec<usize> = scope.omitted_positions.iter().copied().collect();
+        positions.sort_unstable();
+        entry.set_item("omitted_positions", positions)?;
+        out.append(entry)?;
+    }
+    Ok(out)
+}
+
 /// A declaration read from a dict that `parse_files` returned.
 struct GivenDeclaration {
     kind: DeclKind,
     name: Option<String>,
     generated: bool,
+    approximate: bool,
+    low_confidence: bool,
     parent: Option<usize>,
     origin: Option<String>,
     private: bool,
@@ -338,6 +409,14 @@ struct GivenDeclaration {
 
 fn byte_span(tuple: SpanTuple) -> Span {
     Span::new(tuple.0, tuple.3)
+}
+
+/// The value of an optional flag of a declaration dict, false when it is missing.
+fn flag(dict: &Bound<'_, PyDict>, key: &str) -> PyResult<bool> {
+    match dict.get_item(key)? {
+        Some(value) if !value.is_none() => value.extract(),
+        _ => Ok(false),
+    }
 }
 
 /// The value of a required key of a declaration dict.
@@ -371,6 +450,8 @@ impl GivenDeclaration {
             kind,
             name: required(dict, "name")?,
             generated: required(dict, "generated")?,
+            approximate: flag(dict, "approximate")?,
+            low_confidence: flag(dict, "low_confidence")?,
             parent: required(dict, "parent")?,
             origin: required(dict, "origin")?,
             private: modifiers.iter().any(|modifier| modifier == "private"),
@@ -387,6 +468,8 @@ impl GivenDeclaration {
             kind: self.kind,
             name: self.name.as_deref(),
             generated: self.generated,
+            approximate: self.approximate,
+            low_confidence: self.low_confidence,
             parent: self.parent,
             origin: self.origin.as_deref(),
             private: self.private,
@@ -479,7 +562,8 @@ fn contexts_to_py<'py>(
 /// known_names=..., include_approximate=...)` parses them, in parallel and without the GIL.
 /// `declarations` takes that result instead, when the caller has it already: the declaration
 /// dicts of each path, in order, with their references. The classes and notation tokens of
-/// the context files count in either case.
+/// the context files count in either case. `derive_names` is passed on to the parse when
+/// `declarations` is not given; given declarations carry the names they were parsed with.
 #[pyfunction]
 #[pyo3(signature = (
     paths,
@@ -489,6 +573,7 @@ fn contexts_to_py<'py>(
     include_approximate = false,
     declarations = None,
     structured = false,
+    derive_names = false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn statement_contexts<'py>(
@@ -500,6 +585,7 @@ fn statement_contexts<'py>(
     include_approximate: bool,
     declarations: Option<Vec<Vec<Bound<'py, PyDict>>>>,
     structured: bool,
+    derive_names: bool,
 ) -> PyResult<Bound<'py, PyList>> {
     let contexts = match declarations {
         Some(declarations) => {
@@ -546,7 +632,8 @@ fn statement_contexts<'py>(
         }
         None => {
             let context_paths = context_paths.unwrap_or_default();
-            let parsed = ParsedFiles::read(py, &paths, root.as_deref(), &context_paths)?;
+            let parsed =
+                ParsedFiles::read(py, &paths, root.as_deref(), &context_paths, derive_names)?;
             let known_names = known_names.unwrap_or_default();
             py.detach(|| {
                 let references = parsed.references(&known_names, include_approximate);
@@ -575,6 +662,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse, m)?)?;
     m.add_function(wrap_pyfunction!(parse_files, m)?)?;
     m.add_function(wrap_pyfunction!(commands, m)?)?;
+    m.add_function(wrap_pyfunction!(scopes, m)?)?;
     m.add_function(wrap_pyfunction!(statement_contexts, m)?)?;
     Ok(())
 }

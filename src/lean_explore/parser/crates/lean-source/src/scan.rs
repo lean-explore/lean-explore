@@ -3411,8 +3411,9 @@ impl<'a> Reader<'a> {
 
     /// `deriving instance C₁, C₂ for T₁, T₂` in `[p, e)`: an instance of each class for each
     /// type, named as for a `deriving` clause in the current namespace, with the type as its
-    /// range. A class or a type with arguments, or one that may stand for a namespace prefix,
-    /// gives an approximate name.
+    /// range and, when the file declares the type before the command, the type as its parent.
+    /// A class or a type with arguments, or one that may stand for a namespace prefix, gives
+    /// an approximate name.
     fn deriving_command(&mut self, p: usize, e: usize) {
         let toks = self.toks;
         if !self.ident_is(p, b"instance") {
@@ -3461,6 +3462,16 @@ impl<'a> Reader<'a> {
         for &(t, type_arguments) in &types {
             let (type_part, type_unsure) = part(self.text(t));
             let span = Span::new(toks[t].start, toks[t].end);
+            let (full, declared) = self.attribute_target(self.text(t));
+            let parent = declared
+                .then(|| {
+                    let decls = &self.parsed.decls;
+                    decls
+                        .iter()
+                        .position(|d| !d.generated && d.name.as_deref() == Some(full.as_str()))
+                })
+                .flatten()
+                .map(|index| index as u32);
             for &(c, class_arguments) in &classes {
                 let (class_part, class_unsure) = part(self.text(c));
                 let short = format!("inst{class_part}{type_part}");
@@ -3479,7 +3490,7 @@ impl<'a> Reader<'a> {
                     doc: None,
                     attrs: (0, 0),
                     modifiers: 0,
-                    parent: None,
+                    parent,
                     origin: None,
                     approximate,
                     low_confidence: false,
