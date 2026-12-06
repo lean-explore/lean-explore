@@ -1,0 +1,139 @@
+"""Tests for reading statement exports and choosing the indexed constants."""
+
+import pytest
+
+from lean_explore.extract.environment.export import (
+    exclusions,
+    read_statement_export,
+)
+from tests.extract.environment.fixtures import (
+    EXPORT,
+    constant,
+    include_pkg,
+    write_export,
+)
+
+INDEXED = {
+    "Pkg.sq",
+    "Pkg.sq_def",
+    "Pkg.Point",
+    "Pkg.Point.ext",
+    "Pkg.Point.ext_iff",
+    "Pkg.instReprPoint",
+    "Pkg.instInhabitedPoint",
+    "Pkg.Point.add",
+    "Pkg.Point.add_x",
+    "Pkg.Point3",
+    "Pkg.double",
+}
+"""The constants of the fixture package that are indexed."""
+
+
+class TestReadStatementExport:
+    """Reading an export file."""
+
+    def test_reads_the_package_part(self):
+        """Modules and constants of the package are kept, with their fields."""
+        export = read_statement_export(EXPORT, include_pkg)
+
+        assert export.lean_version == "4.32.0"
+        assert export.modules == {"Pkg.Basic"}
+        by_name = {c.name: c for c in export.constants}
+        sq = by_name["Pkg.sq"]
+        assert (sq.kind, sq.info, sq.range) == ("def", "definition", (5, 0, 6, 27))
+        assert sq.signature == "Pkg.sq {α : Type} [Mul α] (a : α) : α"
+        assert sq.value == "a * a"
+        assert sq.docstring == "The square of an element. "
+        assert by_name["Pkg.Point3"].extends == "Pkg.Point"
+        assert "instance" in by_name["Pkg.instInhabitedPoint"].flags
+
+    def test_other_packages_are_left_out(self, tmp_path):
+        """A module outside the package contributes nothing."""
+        path = write_export(
+            tmp_path / "e.jsonl",
+            [
+                {"name": "A.x", "module": "A", "kind": "theorem"},
+                {"name": "B.y", "module": "B", "kind": "theorem"},
+            ],
+            ["A", "B"],
+        )
+
+        export = read_statement_export(path, lambda module: module == "A")
+
+        assert export.modules == {"A"}
+        assert [c.name for c in export.constants] == ["A.x"]
+
+    @pytest.mark.parametrize(
+        ("first_line", "message"),
+        [
+            ('{"name": "x"}', "not a statement export"),
+            ('{"schema": "lean-explore-statements", "version": 99}', "version 99"),
+        ],
+    )
+    def test_rejects_other_files(self, tmp_path, first_line, message):
+        """A file without the expected header is refused."""
+        path = tmp_path / "e.jsonl"
+        path.write_text(first_line + "\n", encoding="utf-8")
+
+        with pytest.raises(ValueError, match=message):
+            read_statement_export(path, include_pkg)
+
+
+class TestExclusions:
+    """Which constants are indexed, and why the others are not."""
+
+    def test_fixture_package(self):
+        """Lean's auxiliary constants, fields, mk and helpers are left out."""
+        export = read_statement_export(EXPORT, include_pkg)
+
+        reasons = exclusions(export.constants)
+
+        assert {c.name for c in export.constants} - set(reasons) == INDEXED
+        assert reasons["Pkg.Point.rec"] == "no declaration range"
+        assert reasons["Pkg.Point.x"] == "structure field"
+        assert reasons["Pkg.Point.mk"] == "mk constructor"
+        assert reasons["_private.Pkg.Basic.0.Pkg.hidden"] == "private"
+        assert reasons["Pkg.double.go"] == "auxiliary definition of Pkg.double"
+        assert reasons["Pkg.instReprPoint.repr"] == (
+            "auxiliary definition of Pkg.instReprPoint"
+        )
+
+    @pytest.mark.parametrize(
+        ("flag", "reason"),
+        [
+            ("internal_detail", "internal name"),
+            ("aux_recursor", "auxiliary recursor"),
+            ("no_confusion", "noConfusion"),
+            ("recursor", "recursor"),
+            ("matcher", "matcher"),
+            ("reserved", "reserved name"),
+            ("projection", "structure field"),
+        ],
+    )
+    def test_flags(self, flag, reason):
+        """Each of Lean's predicates for auxiliary constants excludes one."""
+        assert exclusions([constant("c", flags=frozenset({flag}))]) == {"c": reason}
+
+    def test_indexed_kinds(self):
+        """Instances, written constructors and deprecated aliases are indexed."""
+        constants = [
+            constant("i", kind="instance", flags=frozenset({"instance"})),
+            constant("T.cons", kind="constructor"),
+            constant("old", flags=frozenset({"deprecated"})),
+        ]
+
+        assert exclusions(constants) == {}
+
+    def test_attribute_constant_inside_its_parent_is_indexed(self):
+        """A constant recorded at an attribute before the name is no helper."""
+        parent = constant(
+            "S", kind="structure", range=(1, 0, 9, 0), selection=(2, 10, 2, 11)
+        )
+        generated = constant("S.ext", range=(1, 2, 1, 5), selection=(1, 2, 1, 5))
+        helper = constant(
+            "S.go", kind="def", range=(5, 2, 5, 9), selection=(5, 2, 5, 4)
+        )
+
+        assert exclusions([parent, generated, helper]) == {
+            "S.go": "auxiliary definition of S"
+        }
