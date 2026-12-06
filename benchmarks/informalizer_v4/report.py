@@ -19,6 +19,7 @@ ARM_COLUMNS = (
     ("other", "unresolved or undescribed", "d"),
     ("wrong_pct", "wrong %", ".3f"),
     ("upper_pct", "95% upper %", ".3f"),
+    ("file_upper_pct", "file-bootstrap upper %", ".3f"),
     ("weighted_pct", "weighted wrong %", ".3f"),
     ("weighted_upper_pct", "weighted upper %", ".3f"),
     ("error_upper_pct", "error upper %", ".3f"),
@@ -65,6 +66,7 @@ def arm_row(arm: str, result: Mapping[str, Any]) -> dict[str, Any]:
         "other": counts.get("unresolved", 0) + counts.get("undescribed", 0),
         "wrong_pct": _pct(main.get("wrong_rate")),
         "upper_pct": _pct(main.get("wrong_upper")),
+        "file_upper_pct": _pct(result["files"].get("wrong_upper_file_bootstrap")),
         "weighted_pct": _pct(weighted.get("rate")),
         "weighted_upper_pct": _pct(weighted.get("wrong_upper")),
         "error_upper_pct": _pct(
@@ -243,7 +245,12 @@ def render_report(
         table(rows, ARM_COLUMNS),
         "",
         "Upper bounds are exact one-sided Clopper-Pearson bounds on the wrong "
-        "rate. Weighted figures appear when the tier fixed the number of "
+        "rate, which treat declarations as independent. For a sample of whole "
+        "files, the file-bootstrap bound resamples files and so allows for "
+        "errors that cluster within a file; it is not exact, it is 0 when no "
+        "error was seen, and it is unreliable with few files, so it sits beside "
+        "the exact bound rather than replacing it. Weighted figures appear when "
+        "the tier fixed the number of "
         "declarations per input label. The error upper bound, weighted when "
         "the tier fixed labels, counts wrong, undescribed and unresolved "
         "items as errors and is what the status certifies against; futility "

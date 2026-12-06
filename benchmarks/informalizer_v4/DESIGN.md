@@ -73,7 +73,7 @@ The frame is every declaration stored in both V4 databases and in the grading re
 
 | tier | design | graded | what it can show |
 |---|---|---|---|
-| pilot | 26 whole files, at least 700 declarations | about 950 | token and cost figures, grader flag and escalation rates, gross error rates; zero wrong in 700 bounds the rate at 0.43% |
+| pilot | 26 whole files, at least 700 declarations | about 950 | token and cost figures, grader flag and escalation rates, gross error rates; it cannot show a low error rate, since its declarations come from 26 files (see [Statistics](#statistics)) |
 | screening | 2,000 declarations, input allocation 800 / 200 / 1,000, plus up to 50 per rare class | 2,000 in the main sample, about 2,500 with the supplement | rates per input label, paired arm comparisons, the arms worth certifying |
 | certification | proportional, looks at 32,188 (accept 0 wrong) and 57,737 (accept 1) | up to 57,737 | the 0.01% target at 95% |
 
@@ -81,7 +81,7 @@ Supplement declarations top up rare classes and route-differing declarations. Th
 
 ## Statistics
 
-Every bound is exact: Clopper-Pearson for rates, exact McNemar for paired arms, hypergeometric for the finite population. The figures below are printed by `python -m benchmarks.informalizer_v4 stats`.
+Every bound a decision rests on is exact: Clopper-Pearson for rates, exact McNemar for paired arms, hypergeometric for the finite population. The one approximate figure is the file bootstrap described below, reported beside the exact bound for samples of whole files. The figures below are printed by `python -m benchmarks.informalizer_v4 stats`.
 
 Upper bounds (%, one-sided, exact) for 0, 1 and 2 wrong:
 
@@ -112,7 +112,7 @@ Futility applies in every tier once 500 declarations are graded: an exact lower 
 
 Zero wrong in 30,000 of 302,000 declarations leaves at most 28 wrong ones in the population. For files, a pilot of 26 files with no wrong description still allows up to 10.88% of files to hold one.
 
-Errors within one file may be correlated. The pilot samples whole files, and there every paired comparison is repeated over files with a sign test, since files are independent.
+Errors within one file may be correlated. The pilot samples whole files, and there every paired comparison is repeated over files with a sign test, since files are independent. The exact bound on a rate treats declarations as independent, so for whole files it is too narrow: zero wrong in 700 declarations gives 0.43%, but those declarations come from 26 files, and zero files with an error in 26 bounds that share only at 10.88%. For the files design the analysis therefore adds a file-bootstrap upper bound, the 95th percentile of the rate over 4,000 resamples of whole files with replacement, on the wrong rate and on the error rate with unresolved items counted as wrong, and the report shows it beside the exact bound. The bootstrap is approximate, is 0 whenever no error was seen, and is unreliable with 26 files or few errors. It shows how much clustering widens the interval once errors are seen; when none are, the share-of-files bound is the conservative figure.
 
 The report's "upper with misses" column allows for wrong descriptions the first pass let through. Over the arm's `n` judged main-sample declarations, with `w` wrong, `u` unflagged and `a` of those audited, and `m` wrong found among the `A` descriptions the pooled audit reviewed, it is `UB(w, n) + (u - a) / n * UB(m, A)`, each exact bound at half the error allowance. Audited descriptions are already in `w`, so only the unaudited unflagged share carries the miss rate. The audit pools every arm, which assumes the first pass misses at the same rate in each.
 

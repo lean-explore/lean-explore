@@ -4,13 +4,11 @@ from typing import Any
 
 import pytest
 
-from benchmarks.informalizer_v4.analyze import (
-    adjusted_upper,
-    stopping_status,
-    unflagged_counts,
-)
+from benchmarks.informalizer_v4.analyze import stopping_status
 from benchmarks.informalizer_v4.breakdowns import (
+    cluster_bootstrap_upper,
     error_counts,
+    file_breakdown,
     input_breakdown,
     weighted_estimate,
     weighted_status,
@@ -22,6 +20,7 @@ from benchmarks.informalizer_v4.compare import (
     paired_comparison,
 )
 from benchmarks.informalizer_v4.costs import frontier
+from benchmarks.informalizer_v4.misses import adjusted_upper, unflagged_counts
 from benchmarks.informalizer_v4.sample import Sample, sample_from_body
 from benchmarks.informalizer_v4.stats import upper_bound
 from benchmarks.informalizer_v4.tiers import (
@@ -273,3 +272,33 @@ def test_frontier_keeps_non_dominated_arms() -> None:
         {"arm": "unpriced", "wrong_rate": 0.0, "cost_per_1000": None},
     ]
     assert frontier(points) == ["cheap", "good"]
+
+
+def test_file_bootstrap_widens_the_bound_when_errors_cluster() -> None:
+    """Hand-computed: ten files of ten, all ten errors in one file.
+
+    Each draw takes ten files, so the rate is K / 10 with K ~ Binomial(10,
+    0.1); P(K <= 2) = 0.930 and P(K <= 3) = 0.987, so the 95% bound is 0.3,
+    against 0.164 for the exact bound on 100 independent declarations.
+    """
+    clustered = [(10, 10)] + [(10, 0)] * 9
+    assert cluster_bootstrap_upper(clustered, 0.95) == pytest.approx(0.3)
+    assert upper_bound(10, 100, 0.95) == pytest.approx(0.1637, abs=1e-4)
+    spread = [(10, 1)] * 10
+    assert cluster_bootstrap_upper(spread, 0.95) == pytest.approx(0.1)
+    assert cluster_bootstrap_upper([(10, 0)] * 10, 0.95) == 0.0
+    assert cluster_bootstrap_upper([], 0.95) is None
+
+
+def test_file_breakdown_bootstraps_wrong_and_error_rates() -> None:
+    """Undescribed and unresolved items count in the error bound only."""
+    verdicts = {f"f{i}.d{j}": "faithful" for i in range(10) for j in range(10)}
+    verdicts.update({f"f0.d{j}": "wrong" for j in range(5)})
+    verdicts.update({f"f0.d{j}": "unresolved" for j in range(5, 10)})
+    modules = {name: name.split(".")[0] for name in verdicts}
+    plain = file_breakdown(verdicts, modules, 0.95)
+    assert "wrong_upper_file_bootstrap" not in plain
+    result = file_breakdown(verdicts, modules, 0.95, bootstrap=True)
+    assert result["files_with_wrong"] == 1
+    assert result["wrong_upper_file_bootstrap"] == pytest.approx(0.15)
+    assert result["error_upper_file_bootstrap"] == pytest.approx(0.3)

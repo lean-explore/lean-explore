@@ -13,10 +13,16 @@ Errors are counted as in the unweighted analysis (see ``error_counts``): an
 undescribed declaration is always an error, and an unresolved item is
 bounded both ways, as faithful for the lower figures and as wrong for the
 upper ones.
+
+Exact bounds treat graded declarations as independent. A sample of whole
+files is not: errors can cluster within a file, so for that design the file
+breakdown adds a bootstrap over files beside the exact bounds.
 """
 
+import math
+import random
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from benchmarks.informalizer_v4.input_status import STATUSES
@@ -221,23 +227,82 @@ def weighted_status(
     return "not ruled out"
 
 
+BOOTSTRAP_DRAWS = 4000
+BOOTSTRAP_SEED = 20261206
+
+
+def cluster_bootstrap_upper(
+    clusters: Sequence[tuple[int, int]],
+    confidence: float,
+    draws: int = BOOTSTRAP_DRAWS,
+    seed: int = BOOTSTRAP_SEED,
+) -> float | None:
+    """One-sided percentile bootstrap upper bound on a rate, resampling whole clusters.
+
+    Each draw takes as many clusters as there are, with replacement, and
+    computes their events over their size; the bound is the ``confidence``
+    quantile of the draws. Unlike an exact bound on independent trials, it
+    allows for events that cluster, as wrong descriptions may within a file.
+    It is not exact: it is 0 whenever no event was seen, and it is unreliable
+    with few clusters or few events, so it is reported beside the exact
+    bound and never replaces it. The fixed seed keeps the analysis
+    reproducible.
+
+    Args:
+        clusters: ``(size, events)`` of each cluster.
+        confidence: One-sided confidence.
+        draws: Bootstrap draws.
+        seed: Seed of the draws.
+
+    Returns:
+        The bound, or None without clusters.
+    """
+    if not clusters:
+        return None
+    rng = random.Random(seed)
+    count = len(clusters)
+    rates = []
+    for _ in range(draws):
+        size = events = 0
+        for _ in range(count):
+            cluster_size, cluster_events = clusters[rng.randrange(count)]
+            size += cluster_size
+            events += cluster_events
+        rates.append(events / size if size else 0.0)
+    rates.sort()
+    return rates[min(draws - 1, math.ceil(confidence * draws) - 1)]
+
+
+ERROR_VERDICTS = frozenset({"wrong", "undescribed", "unresolved"})
+"""Verdicts ``errors_high`` counts (see ``error_counts``)."""
+
+
 def file_breakdown(
-    verdicts: Mapping[str, str], modules: Mapping[str, str], confidence: float
+    verdicts: Mapping[str, str],
+    modules: Mapping[str, str],
+    confidence: float,
+    bootstrap: bool = False,
 ) -> dict[str, Any]:
-    """Wrong verdicts by file, with the clustering they show."""
-    clusters: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    """Wrong verdicts by file, with the clustering they show.
+
+    With ``bootstrap``, for a sample of whole files, it adds file-bootstrap
+    upper bounds on the wrong rate and on the error rate with unresolved
+    items counted as wrong (see ``cluster_bootstrap_upper``).
+    """
+    clusters: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     for name, verdict in verdicts.items():
         if verdict != "no_reference":
             cluster = clusters[modules.get(name, "unknown")]
             cluster[0] += 1
             cluster[1] += verdict == "wrong"
-    pairs = [(size, wrong) for size, wrong in clusters.values()]
+            cluster[2] += verdict in ERROR_VERDICTS
+    pairs = [(size, wrong) for size, wrong, _ in clusters.values()]
     if not pairs:
         return {"files": 0}
     with_wrong = sum(1 for _, wrong in pairs if wrong)
     correlation = intracluster_correlation(pairs)
     mean_size = sum(size for size, _ in pairs) / len(pairs)
-    return {
+    result = {
         "files": len(pairs),
         "files_with_wrong": with_wrong,
         "share_of_files_with_wrong_upper": upper_bound(
@@ -249,3 +314,12 @@ def file_breakdown(
         else design_effect(mean_size, correlation),
         "wrong_by_file": {m: c[1] for m, c in sorted(clusters.items()) if c[1]},
     }
+    if bootstrap:
+        errors = [(size, error) for size, _, error in clusters.values()]
+        result["wrong_upper_file_bootstrap"] = cluster_bootstrap_upper(
+            pairs, confidence
+        )
+        result["error_upper_file_bootstrap"] = cluster_bootstrap_upper(
+            errors, confidence
+        )
+    return result
