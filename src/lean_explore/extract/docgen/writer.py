@@ -16,7 +16,7 @@ from lean_explore.models import (
     create_table_if_missing,
 )
 
-_ADDED_CONTEXT_COLUMNS = ("confidence", "name_confidence")
+_ADDED_CONTEXT_COLUMNS = ("confidence", "name_confidence", "route")
 """Columns of ``statement_contexts`` that databases made earlier lack."""
 
 
@@ -49,6 +49,7 @@ def _context_statement(declaration: Declaration) -> Insert:
             note=declaration.statement_note,
             confidence=declaration.statement_confidence,
             name_confidence=declaration.name_confidence,
+            route=declaration.statement_route,
         )
         .on_conflict_do_nothing(index_elements=["name"])
     )

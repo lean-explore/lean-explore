@@ -1,6 +1,8 @@
 """Settings of the extraction pipeline's steps."""
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -48,10 +50,15 @@ class ParseSettings:
         min_name_confidence: The least trusted names that are stored, one of
             ``NAME_CONFIDENCES``. The default keeps the names the source
             settles.
+        statement_exports: For each package that has one, the file that
+            ``lean/ExportStatements.lean`` wrote from a build of it. The
+            exact statements in it replace the reconstructed ones wherever it
+            covers the package's sources.
     """
 
     derive_names: bool = True
     min_name_confidence: str = "exact"
+    statement_exports: Mapping[str, Path] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Reject an unknown confidence level."""

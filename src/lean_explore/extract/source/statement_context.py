@@ -33,6 +33,14 @@ class StatementContext:
     """How the declaration differs from the statement, when the statement is
     that of the declaration it is an alias of or is generated from."""
 
+    namespace: str = field(default="", compare=False)
+    """The namespace the declaration is written in."""
+
+    opens: tuple[str, ...] = field(default=(), compare=False)
+    """The ``open`` commands in effect at the declaration, as written. With
+    ``namespace`` these are parts of ``statement``, kept for a caller that
+    shows a body written under them."""
+
     confidence: str | None = field(default=None, compare=False)
     """``exact`` when Lean's rule decides each section variable on the text,
     ``approximated`` when a heuristic decides some."""
@@ -71,7 +79,11 @@ def statement_contexts(
     return [
         {
             index: StatementContext(
-                context["statement"], context["note"], context["confidence"]
+                context["statement"],
+                context["note"],
+                namespace=context["namespace"],
+                opens=tuple(context["opens"]),
+                confidence=context["confidence"],
             )
             for index, context in file_contexts.items()
         }

@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `validation/coverage.py` and `validation/DumpFacts.lean` measure that recall and the precision of derived names.
 - With derived names (`lean-source --statements --derive-names`, `derive_names=True` in `parse_files` and `statement_contexts`), an anonymous instance gets a statement context under its derived name, and its translations and the lemmas of `simps` attributes that list no projections get the statement they come from. On Mathlib that adds 27,116 contexts. Each `--statements` record carries the name's `approximate` and `low_confidence` flags.
 - `lean_source_parser.scopes` returns the namespace, `open` commands, section variables, `include` and `omit` in force at each declaration of a file.
+- `--statement-export PACKAGE=FILE` reads a source package's statements from a build of it, exported by `lean/ExportStatements.lean`. Each statement is then the signature Lean prints, with every argument and assumption, and anonymous instances and attribute-generated constants are stored under their Lean names. Modules that the build does not match keep the reconstructed statements. The `route` column of `statement_contexts` records which one each declaration got (`environment`, `source`, or `fallback` for a reconstructed statement in a package with an export), and the parse step logs the number of fallback rows and modules.
+- `python -m lean_explore.extract.environment.scopes` writes the namespace and `open` commands of each declaration of a package, and `lean/ExportStatements.lean --scopes FILE` uses them to print scoped notation, such as `≫` or `π`, as the source writes it.
+- When two different terms in a signature print alike, such as the sides of `a * b = a * b` with a different multiplication on each side, the statement exporter prints the signature again with the least detail that tells them apart. The export records the plain signature, the kind of ambiguity, its cause and the detail added (`signature_plain`, `ambiguity`, `ambiguity_causes`, `disambiguation`).
+- A constant that an attribute or a `deriving` clause generates, and that the source does not write, is shown with the declaration it is generated from: that declaration's source text and link, its definition among the terms used, and a note naming it.
 
 ### Changed
 - Descriptions are written for a reader who does not know Lean: type class
@@ -49,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The instances of a `deriving instance` command for a type the file declares are shown with that type's statement.
 - `lean-source` marks the instances of a `deriving instance` command approximate when the file does not declare the type, since Lean adds the project's suffix when the class and the type both come from other projects.
 - `lean-source` no longer marks `reassoc` and `elementwise` names approximate, and it looks up the target of an `attribute` command among the declarations of the file before taking it in the current namespace.
+- The statement exporter writes each name once, from the module Lean assigns it to, and lists the other modules in `also_in`; the header's `duplicates_dropped` counts the lines left out. Reconciliation keeps one row per name, and a module that declares another module's constant again still matches the export.
+- A module whose build does not match its source is reported in a `STALE BUILD` warning that names the module to rebuild.
 
 ### Fixed
 - The source parser no longer ends a notation command before its `=>` when the pattern goes on at the start of a line.

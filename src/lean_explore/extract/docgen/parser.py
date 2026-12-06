@@ -33,7 +33,7 @@ from lean_explore.extract.docgen.sqlite_reader import (
     validate_docgen_sqlite,
 )
 from lean_explore.extract.docgen.writer import insert_declarations_batch
-from lean_explore.extract.packages.config import ExtractionMethod
+from lean_explore.extract.packages.config import ExtractionMethod, PackageConfig
 from lean_explore.extract.settings import ParseSettings
 from lean_explore.extract.source.reader import extract_source_package
 from lean_explore.extract.types import Declaration
@@ -98,7 +98,8 @@ def _extract_package(
         package_name: Registry name of the package (and its workspace).
         known_names: Names extracted from earlier packages, which a source
             package's signatures can refer to.
-        settings: How a source package's names are derived and kept.
+        settings: How a source package's names are derived and kept, and the
+            statement export of each source package that has one.
 
     Returns:
         The package's declarations, or an empty list if the workspace has no
@@ -107,8 +108,34 @@ def _extract_package(
     from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 
     package_config = PACKAGE_REGISTRY[package_name]
+    statement_export = (settings or ParseSettings()).statement_exports.get(package_name)
     if package_config.extraction is ExtractionMethod.SOURCE:
-        return extract_source_package(lean_root, package_config, known_names, settings)
+        return extract_source_package(
+            lean_root, package_config, known_names, settings, statement_export
+        )
+    if statement_export is not None:
+        logger.warning(
+            "[%s] Ignoring the statement export: the package is read from "
+            "doc-gen4 output",
+            package_name,
+        )
+    return _extract_docgen_package(lean_root, package_name, package_config)
+
+
+def _extract_docgen_package(
+    lean_root: Path, package_name: str, package_config: PackageConfig
+) -> list[Declaration]:
+    """Extract the declarations of a package from its doc-gen4 output.
+
+    Args:
+        lean_root: Root directory containing the package workspaces.
+        package_name: Registry name of the package (and its workspace).
+        package_config: Configuration of the package.
+
+    Returns:
+        The package's declarations, or an empty list if the workspace has no
+        doc-gen4 output.
+    """
     workspace_path = lean_root / package_name
     docgen_format = _detect_docgen_format(workspace_path)
 
@@ -157,7 +184,8 @@ def _extract_all_packages(
 
     Args:
         lean_root: Root directory containing the package workspaces.
-        settings: How source packages' names are derived and kept.
+        settings: How source packages' names are derived and kept, and their
+            statement exports.
 
     Returns:
         All extracted declarations, with auto-generated projections removed.
@@ -203,8 +231,9 @@ async def extract_declarations(
     Args:
         engine: SQLAlchemy async engine for database connection.
         batch_size: Number of declarations to insert per database transaction.
-        settings: How source packages' names are derived and kept; defaults
-            to ``ParseSettings()``.
+        settings: How source packages' names are derived and kept, and the
+            files ``lean/ExportStatements.lean`` wrote from builds of source
+            packages; defaults to ``ParseSettings()``.
 
     Raises:
         FileNotFoundError: If no declarations were extracted from any package.

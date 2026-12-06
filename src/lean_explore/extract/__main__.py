@@ -18,6 +18,7 @@ import click
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from lean_explore.config import Config
+from lean_explore.extract.environment.options import statement_export_option
 from lean_explore.extract.settings import (
     EmbeddingSettings,
     InformalizeSettings,
@@ -137,7 +138,8 @@ async def _run_extract_step(
 
     Args:
         engine: SQLAlchemy async engine instance.
-        settings: How source packages' names are derived and kept.
+        settings: How source packages' names are derived and kept, and the
+            statement exports to use.
     """
     from lean_explore.extract.docgen.parser import extract_declarations
 
@@ -290,8 +292,8 @@ async def run_pipeline(
         informalize_reasoning_effort: Reasoning effort to request, or None for
             the provider's default
         informalize_group_size: Declarations asked for in one request
-        parse_settings: Whether source packages' names are derived and which
-            are kept; defaults to ``ParseSettings()``
+        parse_settings: How source packages' names are derived and kept, and
+            their statement exports; defaults to ``ParseSettings()``
 
     Raises:
         RuntimeError: If informalization runs through OpenRouter but
@@ -370,6 +372,7 @@ async def run_pipeline(
     help="Run FAISS index building step (uses latest extraction)",
 )
 @name_options
+@statement_export_option
 @click.option(
     "--informalize-provider",
     type=click.Choice(["openrouter", "codex", "codex-server", "claude"]),
@@ -442,6 +445,7 @@ def main(
     index: bool | None,
     derive_names: bool,
     min_name_confidence: str,
+    statement_exports: dict[str, Path],
     informalize_provider: str,
     informalize_model: str | None,
     informalize_reasoning_effort: str | None,
@@ -484,7 +488,9 @@ def main(
             embedding_max_seq_length=embedding_max_seq_length,
             embedding_server_url=embedding_server_url,
             verbose=verbose,
-            parse_settings=ParseSettings(derive_names, min_name_confidence),
+            parse_settings=ParseSettings(
+                derive_names, min_name_confidence, statement_exports
+            ),
         )
     )
 

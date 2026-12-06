@@ -123,6 +123,13 @@ class StatementContext(Base):
     when that guess is often wrong. Null in databases made before the column
     existed."""
 
+    route: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """What wrote ``context``: ``source`` when it is reconstructed from the
+    source, ``environment`` when it is the statement a built Lean environment
+    exported, and ``fallback`` when it is reconstructed in a module that the
+    package's export does not cover or match. Null in databases made before
+    the column existed."""
+
 
 class InformalizationInput(Base):
     """A fingerprint of what the model was shown when it described a declaration.

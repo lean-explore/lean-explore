@@ -29,6 +29,10 @@ from types import ModuleType
 from typing import Any
 
 from lean_explore.extract.docgen.lean_source import select_source_lines
+from lean_explore.extract.environment.export import (
+    StatementExport,
+    read_statement_export,
+)
 from lean_explore.extract.packages.config import PackageConfig
 from lean_explore.extract.settings import ParseSettings
 from lean_explore.extract.source.context import context_source_files
@@ -52,6 +56,9 @@ _UNSTORED_KINDS = {
 """Parser kinds that doc-gen4 extraction does not store as declarations."""
 
 _IGNORED_DIRECTORIES = {".git", ".lake", "lake-packages"}
+
+SOURCE_ROUTE = "source"
+"""Route of a statement context that the parser reconstructs from source."""
 
 
 def load_parser() -> ModuleType:
@@ -250,6 +257,7 @@ def _stored_rows(
             row.statement_context = context.statement
             row.statement_note = context.note
             row.statement_confidence = context.confidence
+            row.statement_route = SOURCE_ROUTE
         rows.append((row, declaration["references"]))
     return rows
 
@@ -261,11 +269,14 @@ def _read_rows(
     settings: ParseSettings,
     known_names: Collection[str],
     context_paths: Sequence[Path],
+    statement_export: StatementExport | None = None,
 ) -> dict[str, tuple[Declaration, list[str]]]:
     """Parse the files and build the stored rows by name, in file order.
 
     Each row comes with the names the parser resolved in its signature and
-    carries its statement context. The parser's output is released on return,
+    carries its statement context. With a statement export, the export
+    decides the rows and their statements wherever it covers the sources (see
+    ``environment.reconcile``). The parser's output is released on return,
     before the rows are worked on.
     """
     parser = load_parser()
@@ -280,15 +291,34 @@ def _read_rows(
         derive_names=settings.derive_names,
     )
     contexts = statement_contexts(parser, paths, parsed, context_paths)
+
+    def parser_rows(
+        path: Path,
+        declarations: list[dict[str, Any]],
+        file_contexts: dict[int, StatementContext],
+    ) -> list[tuple[Declaration, list[str]]]:
+        return _stored_rows(path, declarations, link_base, settings, file_contexts)
+
+    if statement_export is None:
+        ordered = [
+            row
+            for path, declarations, file_contexts in zip(
+                paths, parsed, contexts, strict=True
+            )
+            for row in parser_rows(path, declarations, file_contexts)
+        ]
+    else:
+        from lean_explore.extract.environment.reconcile import environment_rows
+
+        modules = [_module_name(path, source_root) for path in paths]
+        ordered, report = environment_rows(
+            paths, modules, parsed, contexts, statement_export, link_base, parser_rows
+        )
+        report.log()
     rows: dict[str, tuple[Declaration, list[str]]] = {}
-    for path, file_declarations, file_contexts in zip(
-        paths, parsed, contexts, strict=True
-    ):
-        for row in _stored_rows(
-            path, file_declarations, link_base, settings, file_contexts
-        ):
-            # A name declared twice keeps its first declaration.
-            rows.setdefault(row[0].name, row)
+    for row in ordered:
+        # A name declared twice keeps its first declaration.
+        rows.setdefault(row[0].name, row)
     return rows
 
 
@@ -321,6 +351,7 @@ def parse_package_sources(
     settings: ParseSettings | None = None,
     known_names: Collection[str] = (),
     context_paths: Sequence[Path] = (),
+    statement_export: StatementExport | None = None,
 ) -> list[Declaration]:
     """Parse a package checkout into declaration rows.
 
@@ -340,6 +371,9 @@ def parse_package_sources(
             nothing) and the declarations that fields are looked up in. A
             file takes part in the modules that import it, so its path must
             end with its module name, as ``.../Init/Core.lean`` does.
+        statement_export: The package's constants as a build of it exported
+            them. Where it covers the sources, it decides which declarations
+            are rows and what statement each is shown with.
 
     Returns:
         One row per stored declaration name, in file order.
@@ -348,7 +382,13 @@ def parse_package_sources(
     paths = package_files(source_root, include_module)
     known_names = frozenset(known_names)
     rows = _read_rows(
-        paths, source_root, link_base, settings, known_names, context_paths
+        paths,
+        source_root,
+        link_base,
+        settings,
+        known_names,
+        context_paths,
+        statement_export,
     )
     _set_dependencies(rows, known_names)
     confidences = Counter(row.name_confidence for row, _ in rows.values())
@@ -366,6 +406,7 @@ def extract_source_package(
     package_config: PackageConfig,
     known_names: Collection[str] = (),
     settings: ParseSettings | None = None,
+    statement_export: Path | None = None,
 ) -> list[Declaration]:
     """Extract a source package from its checkout under ``lean_root``.
 
@@ -376,6 +417,8 @@ def extract_source_package(
             which this package's signatures can refer to.
         settings: Whether to derive names, and the least trusted names to
             keep; see ``parse_package_sources``.
+        statement_export: File written by ``lean/ExportStatements.lean`` from
+            a build of the package at the same commit, if one is available.
 
     Returns:
         The package's declarations, or an empty list if it was not fetched.
@@ -396,6 +439,19 @@ def extract_source_package(
         package_config.name,
         len(context_paths),
     )
+    export = None
+    if statement_export is not None:
+        export = read_statement_export(
+            statement_export, package_config.should_include_module
+        )
+        logger.info(
+            "[%s] Read %d constants of %d modules from %s (Lean %s)",
+            package_config.name,
+            len(export.constants),
+            len(export.modules),
+            statement_export,
+            export.lean_version,
+        )
     return parse_package_sources(
         directory,
         link_base,
@@ -403,4 +459,5 @@ def extract_source_package(
         settings,
         known_names=known_names,
         context_paths=context_paths,
+        statement_export=export,
     )

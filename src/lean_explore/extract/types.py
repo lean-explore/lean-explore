@@ -44,3 +44,9 @@ class Declaration(BaseModel):
     """How far the name can be trusted when source extraction reports it:
     ``exact``, ``approximate`` or ``low`` (see ``settings.NAME_CONFIDENCES``);
     None on the doc-gen4 path."""
+
+    statement_route: str | None = None
+    """What wrote ``statement_context``: ``source`` when it is reconstructed
+    from the source, ``environment`` when it is Lean's exported statement,
+    ``fallback`` when it is reconstructed in a module that the package's
+    export does not cover or match."""

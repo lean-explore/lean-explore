@@ -44,8 +44,8 @@ async def test_database_made_before_statement_contexts(tmp_path):
     await engine.dispose()
 
 
-async def test_context_table_made_before_the_confidence_columns(tmp_path):
-    """A context table without the confidence columns gets them on first use."""
+async def test_context_table_made_before_the_added_columns(tmp_path):
+    """A context table without the newer columns gets them on first use."""
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'old.db'}")
     async with engine.begin() as connection:
         await connection.run_sync(DBDeclaration.__table__.create)
@@ -60,6 +60,7 @@ async def test_context_table_made_before_the_confidence_columns(tmp_path):
             "statement_context": "theorem t : True",
             "statement_confidence": "approximated",
             "name_confidence": "approximate",
+            "statement_route": "source",
         }
     )
 
@@ -72,13 +73,15 @@ async def test_context_table_made_before_the_confidence_columns(tmp_path):
     async with AsyncSession(engine) as session:
         [stored] = (await session.execute(select(StatementContext))).scalars().all()
     await engine.dispose()
-    assert [column["name"] for column in columns][-2:] == [
+    assert [column["name"] for column in columns][-3:] == [
         "confidence",
         "name_confidence",
+        "route",
     ]
-    assert (stored.confidence, stored.name_confidence) == (
+    assert (stored.confidence, stored.name_confidence, stored.route) == (
         "approximated",
         "approximate",
+        "source",
     )
 
 
@@ -137,6 +140,27 @@ class TestInsertDeclarationsBatch:
         assert [
             (c.name, c.confidence, c.name_confidence) for c in result.scalars()
         ] == [("Test.Declaration0", "exact", "exact")]
+
+    async def test_route_is_stored_with_the_context(self, async_db_session):
+        """The route that wrote a statement is kept beside it."""
+        rows = [
+            _declaration(0).model_copy(
+                update={"statement_context": "s", "statement_route": "source"}
+            ),
+            _declaration(1).model_copy(
+                update={"statement_context": "e", "statement_route": "environment"}
+            ),
+        ]
+
+        await insert_declarations_batch(async_db_session, rows)
+
+        result = await async_db_session.execute(
+            select(StatementContext.name, StatementContext.route)
+        )
+        assert sorted(result.all()) == [
+            ("Test.Declaration0", "source"),
+            ("Test.Declaration1", "environment"),
+        ]
 
     async def test_skipped_duplicate_does_not_bring_its_context(self, async_db_session):
         """A row that is not inserted cannot attach its statement to the stored one."""
