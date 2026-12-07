@@ -198,7 +198,7 @@ class Member:
 
     exact_route: str | None = None
     """Route of the exact database's context: ``environment`` when it is
-    Lean's exported statement, ``source`` when the exact route fell back to
+    Lean's exported statement, ``fallback`` when the exact route fell back to
     the parser."""
 
     @property
