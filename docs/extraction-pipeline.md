@@ -366,7 +366,7 @@ The exporter looks for this on the elaborated term. It compares the hypotheses a
 
 The line then also has `signature_plain`, the signature as first printed, `ambiguity`, which parts print alike, `ambiguity_causes`, what tells them apart, and `disambiguation`, the level used, or `unresolved` when some pair of parts prints alike at every level; the signature then shows apart only the other pairs. The instructions tell the model to keep these differences in its description.
 
-On Mathlib at commit aae61ae, 15,443 of the 304,125 indexed constants have parts that print alike. 15,419 are printed again, 13,813 with type ascriptions, 958 with universe levels or binder types, 365 with explicit applications, 234 with named arguments, 39 with full function names and 10 with every argument, and these signatures become 19% longer. Most differ in an implicit or instance argument, often the type of a numeral, as in `(1 : ℚ)` and `(1 : ℕ)`. The other 24 are left `unresolved`: they are numerals, coercions and terms that differ only in universe levels, and in those checked the rest of the statement fixes their type. A text check for an equation or equivalence with the same text on both sides, or a last hypothesis that reads like the conclusion, still finds 32 theorems: in 26 the two sides are the same term, and in 6 they differ only inside proofs.
+On Mathlib at commit aae61ae, 15,366 of the 304,125 indexed constants have parts that print alike, and all of them are printed again: 13,819 with type ascriptions, 899 with universe levels or binder types, 344 with explicit applications, 230 with named arguments, 39 with full function names, 28 with proofs and 7 with explicit paths. These signatures become 19% longer. Most differ in an implicit or instance argument, often the type of a numeral, as in `(1 : ℚ)` and `(1 : ℕ)`. None is left `unresolved`. A text check for an equation or equivalence with the same text on both sides, or a last hypothesis that reads like the conclusion, still finds 26 theorems, and in each the two sides are the same term.
 
 ### Parsing with an export
 
@@ -406,6 +406,8 @@ tail -n +2 bar.jsonl >> refreshed.jsonl
 
 ### Limitations
 
+- The printer leaves out the type of a numeral. A statement in which no two parts print alike is printed as it is, so `Nat.eq_sq_add_sq_iff_eq_sq_mul` reads `IsSquare (-1)` where its source has `IsSquare (-1 : ZMod b)`.
+- Detail is added only at the positions of the parts that print alike. The type that the printer adds to a coercion is not such a position and keeps its first form: in `Localization.liftOn_zero`, the two `↥S` that use different instances are printed in full, but the `↥S` in `(Localization.r S : M × ↥S → M × ↥S → Prop)` is not.
 - Core is read by the parser alone, which does not apply the module system's rule that a declaration of a `module` file is private unless it is public, so core's private declarations are stored as rows. Where Mathlib's export has a constant of the same name, the exported row is kept and core's is left out. At Mathlib commit aae61ae these are `List.orderedInsert` and `Lean.Elab.Command.withWeakNamespace`, which core declares privately in `Lean.LibrarySuggestions.SineQuaNon` and `Lean.Elab.Command.WithWeakNamespace`.
 
 ### Which route to use
