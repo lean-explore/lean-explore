@@ -396,8 +396,11 @@ class CodexAppServerGenerator:
 
     async def _stop(self) -> None:
         """Stop the server; the caller holds the start lock."""
-        for release in list(self._releases):
+        releases = list(self._releases)
+        for release in releases:
             release.cancel()
+        # Waited for, so that none is left pending when the loop closes.
+        await asyncio.gather(*releases, return_exceptions=True)
         process, self._process = self._process, None
         if process is not None:
             self._kill(process)
