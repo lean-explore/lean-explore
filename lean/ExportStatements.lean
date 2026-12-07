@@ -240,9 +240,10 @@ parts are the same terms, which finds `MeasurableSet s ↔ ∀ i, MeasurableSet 
 structure on each side. Terms that differ only in how their universe levels are written
 (`max u v` and `max v u`), by a beta reduction, or in which of two variables with one name they
 use, which their binders tell apart, state the same thing and are not counted. Two proofs count
-only when they prove the same proposition: a proof's place in a term says what it proves. When two
-parts differ but print the same, the signature is printed again with the least detail that
-separates them, tried in this order, and showing one of several differences when that is enough:
+only when they are printed, as `⋯`, and prove the same proposition: a proof's place in a term
+says what it proves. When two parts differ but print the same, the signature is printed again
+with the least detail that separates them, tried in this order, and showing one of several
+differences when that is enough:
 - `universe_or_binder`: only the universe levels or `fun` binder types that differ;
 - `proof_term`: the proofs that differ, in full, when nothing else does;
 - `type_ascription`: each part with its type, `(a * b : ↑(MonCat.of A)) = (a * b : A)`, when
@@ -420,16 +421,18 @@ def sameDomain (f : Expr) (args : Array Expr) (i j : Nat) : MetaM Bool := do
 /-- The differences between two terms, found by walking both in step. Two terms that are the
 same up to `sameTerm` do not differ. Neither do two local variables reached without a hidden
 step, which the signature names apart, or two with the same name, which their binders tell
-apart. Two proofs of one proposition differ as a whole, and the walk does not enter them; two
-proofs of different propositions, such as two fields of a structure, are told apart by where
-they stand. `typed` records that the two terms are known to have one type, as two arguments of
-one function after the same earlier arguments do. -/
+apart. Two proofs of one proposition that the printer shows as `⋯` differ as a whole, and the walk
+does not enter them. Two proofs of different propositions, such as two fields of a structure,
+are told apart by where they stand, and a proof inside a hidden argument is not printed at all,
+so neither counts. `typed` records that the two terms are known to have one type, as two
+arguments of one function after the same earlier arguments do. -/
 partial def differences (a b : Expr) (pa pb : Path) (hidden : Array Hidden)
     (typed : Bool := false) : MetaM (Array Difference) := do
   if sameTerm a b then return #[]
   if a.isFVar && b.isFVar then
     if hidden.isEmpty || (← userName a) == (← userName b) then return #[]
   if ← proofTerm a then
+    if hidden.any (!·.binder) then return #[]
     if !typed then
       unless ← sameProposition a b do return #[]
     return #[{ left := pa, right := pb, leftTerm := a, rightTerm := b, hidden, levels := false,

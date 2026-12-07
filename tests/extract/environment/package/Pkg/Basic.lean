@@ -104,6 +104,15 @@ theorem seen_add (n : Nat)
     (h : seen (fun k => @HAdd.hAdd Nat Nat Nat (@instHAdd Nat ⟨Nat.add⟩) k k) n = n) :
     seen (fun k => k + k) n = n := h
 
+/-- Positivity of a number, as a class of propositions. -/
+class Pos (n : Nat) : Prop where
+  pos : 0 < n
+
+/-- Half of a positive number. -/
+def half (n : Nat) [Pos n] : Nat := n / 2
+
+theorem half_proofs (n : Nat) (h₁ h₂ : Pos n) : @half n h₁ = @half n h₂ := rfl
+
 private theorem hidden : True := trivial
 
 end Pkg

@@ -49,6 +49,9 @@ INDEXED = {
     "Pkg.proof_sides",
     "Pkg.proof_inside",
     "Pkg.seen_add",
+    "Pkg.Pos",
+    "Pkg.half",
+    "Pkg.half_proofs",
 }
 """The constants of the fixture package that are indexed."""
 
@@ -191,15 +194,21 @@ class TestReadStatementExport:
                 "Pkg.shadowed",
                 "Pkg.shadowed (n : Nat) (h : 0 = 0) : (∀ (n : Nat), 0 = 0) → 0 = 0",
             ),
+            (
+                "Pkg.half_proofs",
+                "Pkg.half_proofs (n : Nat) (h₁ h₂ : Pkg.Pos n) : "
+                "Pkg.half n = Pkg.half n",
+            ),
         ],
     )
     def test_same_terms_are_not_ambiguous(self, name, signature):
         """Parts that are the same term are left as printed.
 
         So are parts whose universe levels are written differently, as
-        ``max u v + 1`` and ``max (u + 1) (v + 1)``, and parts that use
+        ``max u v + 1`` and ``max (u + 1) (v + 1)``, parts that use
         different variables of one name, as the numerals of ``Fin (n + 1)``
-        inside and outside ``∀ n``.
+        inside and outside ``∀ n``, and parts that differ only in a proof
+        inside a hidden argument.
         """
         export = read_statement_export(EXPORT, include_pkg)
         by_name = {c.name: c for c in export.constants}
