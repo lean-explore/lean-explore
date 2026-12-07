@@ -108,7 +108,7 @@ Expected: each run ends with `Pipeline completed successfully!`. At `aae61ae` th
 
 Failure: `No sources found for mathlib` followed by `No declarations extracted from any package workspace` means the parse did not run in `$W`, or `$W/lean` is not laid out as in step 2.1. A `STALE BUILD` warning, or fallback rows above zero, means part of the build does not match the checkout. Those declarations keep parser-route statements on the exact route; the benchmark records each declaration's route, so the run can go on, but the warning goes into the results sent back.
 
-### 2.4 Label the parser-route inputs (about 10 minutes, 9 GB)
+### 2.4 Label the parser-route inputs (about 10 minutes, 10 GB)
 
 A comparison of the parser route's statements with the ones Lean elaborates says which parser-route inputs are wrong. It runs on the same code as the parser database, so it has to be repeated whenever that code changes:
 
@@ -210,7 +210,7 @@ cp runs/pilot-estimate/assumptions-measured.json benchmarks/informalizer_v4/conf
 
 `estimate` reads the pilot's journals and writes `assumptions-measured.json`: `assumptions.json` with the measured visible and reasoning tokens per generated declaration for each model and effort, the request overhead (the provider's prompt tokens per request less the same prompts counted here, never below zero), the tokens per grading request, and the flag and escalation rates. It then estimates every tier from those figures. Arms the pilot did not finish are left out. Copying the file over `config/assumptions.json` makes the next dry runs use it; the change goes into the results sent back.
 
-Expected: a table of the measured figures beside the assumed ones, then generation and grading tables for each tier, measured on the inputs and projected to all of Mathlib; `runs/pilot-estimate/estimate-tiers.json` holds the same figures. Counting the certification tier's prompts takes a while, since it runs production offline on about 250,000 declarations for each input route and group size: at `aae61ae`, the four pilot arms, which share one route and group size, take about 12 minutes and 7.5 GB of memory.
+Expected: a table of the measured figures beside the assumed ones, then generation and grading tables for each tier, measured on the inputs and projected to all of Mathlib; `runs/pilot-estimate/estimate-tiers.json` holds the same figures. Counting the certification tier's prompts takes a while, since it runs production offline on about 250,000 declarations for each input route and group size: at `aae61ae`, the four pilot arms, which share one route and group size, take about 12 minutes and 7.6 GB of memory.
 
 ## 5. Screening
 
