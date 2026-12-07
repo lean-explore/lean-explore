@@ -60,6 +60,8 @@ def answer_turn(behaviour: str, thread: str, prompt: str) -> None:
         words = {"type": "agentMessage", "phase": "commentary", "text": "Done."}
         notify("item/completed", thread, item=words)
     notify("turn/completed", thread, turn={"status": "completed"})
+    if behaviour == "answers-then-exits":
+        sys.exit(0)
 
 
 def main(behaviour: str) -> None:
@@ -93,6 +95,11 @@ def main(behaviour: str) -> None:
             notify("turn/completed", "another-thread", turn={})
             send({"id": identifier, "result": {"thread": {"id": f"thread-{threads}"}}})
         elif method == "turn/start":
+            if behaviour == "late":
+                # The turn runs, but the request for it is never answered.
+                thread = message["params"]["threadId"]
+                notify("turn/started", thread, turn={"id": "turn-late"})
+                continue
             send({"id": identifier, "result": {"turn": {"id": "turn-1"}}})
             if behaviour == "dies":
                 sys.exit(1)

@@ -42,6 +42,9 @@ from lean_explore.util.text_generation import (
 
 logger = logging.getLogger(__name__)
 
+_RELEASE_SECONDS = 10
+"""How long telling the server to drop a thread may take."""
+
 _LINE_LIMIT_BYTES = 64 * 1024 * 1024
 """Longest message read from the server; one message holds a whole answer."""
 
@@ -64,9 +67,14 @@ def _environment(directory: Path) -> dict[str, str]:
         to create links.
     """
     environment = dict(os.environ)
-    user_home = Path(environment.get("CODEX_HOME") or Path.home() / ".codex")
-    # Absolute, because the link is read from another directory.
-    sign_in = (user_home / "auth.json").resolve()
+    # Absolute, because the server runs in another directory. The path is
+    # not resolved: a sign-in that is itself a link is followed when read.
+    user_home = Path(
+        os.path.abspath(environment.get("CODEX_HOME") or Path.home() / ".codex")
+    )
+    if "CODEX_HOME" in environment:
+        environment["CODEX_HOME"] = str(user_home)
+    sign_in = user_home / "auth.json"
     if not sign_in.is_file():
         return environment
     home = directory / "codex-home"
@@ -134,6 +142,7 @@ class CodexAppServerGenerator:
         self._identifiers = itertools.count(1)
         self._answers: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._turns: dict[str, _Turn] = {}
+        self._releases: set[asyncio.Task[None]] = set()
         self._starting = asyncio.Lock()
         self._writing = asyncio.Lock()
 
@@ -220,8 +229,10 @@ class CodexAppServerGenerator:
                 if not answer.done():
                     answer.set_exception(stopped)
             for turn in self._turns.values():
-                turn.failure = turn.failure or str(stopped)
-                turn.done.set()
+                # A turn that has finished keeps its outcome.
+                if not turn.done.is_set():
+                    turn.failure = turn.failure or str(stopped)
+                    turn.done.set()
 
     def _dispatch(self, message: dict[str, Any]) -> None:
         """Route one message: an answer, a request, or a notification."""
@@ -251,6 +262,9 @@ class CodexAppServerGenerator:
             # Commentary is the model talking before it answers.
             if item.get("phase") != "commentary":
                 turn.text = item.get("text")
+        elif method == "turn/started":
+            # Known from here even if the answer to ``turn/start`` is late.
+            turn.identifier = (params.get("turn") or {}).get("id") or turn.identifier
         elif method == "error" and not params.get("willRetry"):
             turn.failure = _reason(params.get("error") or {})
         elif method == "turn/completed":
@@ -286,12 +300,24 @@ class CodexAppServerGenerator:
                     "input": [{"type": "text", "text": prompt}],
                 },
             )
-            turn.identifier = (begun.get("turn") or {}).get("id")
+            turn.identifier = (begun.get("turn") or {}).get("id") or turn.identifier
             await turn.done.wait()
         finally:
             self._turns.pop(thread, None)
-            await self._release(thread, turn)
+            # In the background and with a limit of its own, so that a
+            # server that takes no input cannot hold up the caller.
+            release = asyncio.create_task(
+                asyncio.wait_for(self._release(thread, turn), _RELEASE_SECONDS)
+            )
+            self._releases.add(release)
+            release.add_done_callback(self._released)
         return turn
+
+    def _released(self, release: "asyncio.Task[None]") -> None:
+        """Forget a finished release; running out of time is no error."""
+        self._releases.discard(release)
+        if not release.cancelled():
+            release.exception()
 
     async def _release(self, thread: str, turn: _Turn) -> None:
         """Tell the server that a thread is no longer wanted.
@@ -347,20 +373,34 @@ class CodexAppServerGenerator:
 
     async def close(self) -> None:
         """Stop the server and every program it started."""
-        # Not while the server is being started, or the start would finish
-        # after this returned and leave a server running.
+        # Stopping the process first ends a start that hangs on it. The rest
+        # waits for the start lock: a start that had not yet stored its
+        # process would otherwise finish after this returned.
+        self._kill(self._process)
         async with self._starting:
             await self._stop()
 
+    @staticmethod
+    def _kill(process: asyncio.subprocess.Process | None) -> None:
+        """Stop the server's process and every program it started."""
+        if process is None:
+            return
+        if os.name == "posix":
+            # Also when the server has exited: its programs may live on.
+            # A group with nothing left to stop is reported as missing or,
+            # on macOS, as not permitted.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+        elif process.returncode is None:  # pragma: no cover - not POSIX
+            process.kill()
+
     async def _stop(self) -> None:
         """Stop the server; the caller holds the start lock."""
+        for release in list(self._releases):
+            release.cancel()
         process, self._process = self._process, None
         if process is not None:
-            if os.name == "posix":
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-            elif process.returncode is None:  # pragma: no cover - not POSIX
-                process.kill()
+            self._kill(process)
             await process.wait()
         reader, self._reader = self._reader, None
         if reader is not None:
