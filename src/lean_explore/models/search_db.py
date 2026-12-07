@@ -115,7 +115,9 @@ class StatementContext(Base):
     confidence: Mapped[str | None] = mapped_column(Text, nullable=True)
     """How the section variables of ``context`` were chosen: ``exact`` when
     Lean's rule decides each on the text, ``approximated`` when a heuristic
-    decides some. Null in databases made before the column existed."""
+    decides some. A statement from a build's export is ``exact``, or
+    ``ambiguous`` when two of its parts still print alike. Null in databases
+    made before the column existed."""
 
     name_confidence: Mapped[str | None] = mapped_column(Text, nullable=True)
     """How far the declaration's name can be trusted: ``exact`` when the

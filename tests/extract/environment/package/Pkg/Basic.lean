@@ -87,6 +87,36 @@ macro_rules
 
 theorem seen_id (n : Nat) (h : seen (fun k => k) n = n) : seen id n = n := h
 
+set_option linter.unusedVariables false in
+theorem levels_same.{u, v} (α : Sort u) (β : Sort v) :
+    @Eq PUnit.{max u v + 1} PUnit.unit.{max u v + 1} PUnit.unit.{max (u + 1) (v + 1)} := rfl
+
+theorem shadowed (n : Nat) (h : (0 : Fin (n + 1)) = 0) (_ : ∀ n : Nat, (0 : Fin (n + 1)) = 0) :
+    (0 : Fin (n + 1)) = 0 := h
+
+theorem proof_sides {α β : Type} (f : α → β) (a : α) :
+    congrArg f (Eq.refl a) = Eq.refl (f a) := rfl
+
+theorem proof_inside (p : Prop) (h₁ h₂ : p) (f : p → Nat) :
+    f (id h₁) + 1 = Nat.succ (f (id h₂)) := rfl
+
+theorem seen_add (n : Nat)
+    (h : seen (fun k => @HAdd.hAdd Nat Nat Nat (@instHAdd Nat ⟨Nat.add⟩) k k) n = n) :
+    seen (fun k => k + k) n = n := h
+
+/-- Positivity of a number, as a class of propositions. -/
+class Pos (n : Nat) : Prop where
+  pos : 0 < n
+
+/-- Half of a positive number. -/
+def half (n : Nat) [Pos n] : Nat := n / 2
+
+theorem half_proofs (n : Nat) (h₁ h₂ : Pos n) : @half n h₁ = @half n h₂ := rfl
+
+set_option linter.unusedVariables false in
+theorem sigma_domain (h : ([] : List Nat).length = 0) :
+    ((i : Fin ([] : List Int).length) × Fin i.val) = ((i : Fin 0) × Fin i.val) := rfl
+
 private theorem hidden : True := trivial
 
 end Pkg

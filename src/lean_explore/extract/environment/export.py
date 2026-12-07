@@ -116,7 +116,7 @@ class ExportedConstant:
     disambiguation: str | None = None
     """The detail ``signature`` adds, from ``universe_or_binder`` through
     ``explicit_signature`` in the order the exporter tries them, or
-    ``unresolved`` when none separates the parts."""
+    ``unresolved`` when no level separates some pair of parts."""
 
     extends: str | None = None
     """The parents of a structure, comma-separated."""

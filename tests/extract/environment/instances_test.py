@@ -1,5 +1,6 @@
 """Tests for the rows of anonymous instances and their confidences."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -56,6 +57,23 @@ def test_rows_from_the_export_are_exact(source_file):
     assert {(row.statement_confidence, row.name_confidence) for row, _ in rows} == {
         ("exact", "exact")
     }
+
+
+def test_unresolved_signature_is_ambiguous(source_file):
+    """A signature whose parts still print alike has an ambiguous statement."""
+    unresolved = replace(
+        CONSTANTS[0],
+        signature_plain="M.a : True",
+        ambiguity=("sides",),
+        disambiguation="unresolved",
+    )
+    rows, report = _reconcile(source_file, [unresolved, *CONSTANTS[1:]])
+
+    confidences = {row.name: row.statement_confidence for row, _ in rows}
+    assert confidences["M.a"] == "ambiguous"
+    assert confidences["M.b"] == "exact"
+    assert {row.name_confidence for row, _ in rows} == {"exact"}
+    assert report.disambiguated["unresolved"] == 1
 
 
 @pytest.mark.parametrize("derived", [False, True])

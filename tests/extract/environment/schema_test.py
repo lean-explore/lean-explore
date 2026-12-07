@@ -74,6 +74,7 @@ AMBIGUITIES = {
 CAUSES = {
     "universe",
     "binder_type",
+    "proof",
     "instance",
     "implicit",
     "notation",
@@ -82,10 +83,13 @@ CAUSES = {
 }
 DISAMBIGUATIONS = {
     "universe_or_binder",
+    "proof_term",
     "type_ascription",
     "named_argument",
     "function_name",
     "explicit_application",
+    "explicit_path",
+    "full_detail",
     "explicit_signature",
     "unresolved",
 }
