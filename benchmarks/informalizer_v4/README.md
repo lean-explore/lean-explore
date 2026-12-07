@@ -67,21 +67,20 @@ mkdir -p "$W"
 
 ### 2.1 Package sources
 
-The extraction reads each package from `$LEAN_EXPLORE_PACKAGES_ROOT/<package>/source`, which has to be a git checkout. Mathlib and Batteries come from the Mathlib checkout, and core comes from the Lean repository at the tag of Mathlib's toolchain:
+The parse step reads each package from `lean/<package>/source` below the directory it runs in, and each has to be a git checkout. Mathlib and Batteries come from the Mathlib checkout, and core comes from the Lean repository at the tag of Mathlib's toolchain:
 
 ```sh
-P=$W/packages
+P=$W/lean
 mkdir -p "$P/mathlib" "$P/batteries" "$P/lean"
 ln -sfn "$MATHLIB" "$P/mathlib/source"
 ln -sfn "$MATHLIB/.lake/packages/batteries" "$P/batteries/source"
 git clone --quiet --depth 1 --branch "$TOOLCHAIN" https://github.com/leanprover/lean4 "$P/lean/source"
-export LEAN_EXPLORE_PACKAGES_ROOT=$P
 ls "$P/lean/source/src/Init.lean" "$P/batteries/source/Batteries.lean" "$P/mathlib/source/Mathlib.lean"
 ```
 
-Expected: `ls` lists the three files. Failure: `Remote branch ... not found` means the toolchain tag is spelled differently; check `$MATHLIB/lean-toolchain`.
+Expected: `git clone` notes that the checkout is a detached HEAD, and `ls` lists the three files. Failure: `Remote branch ... not found` means the toolchain tag is spelled differently; check `$MATHLIB/lean-toolchain`.
 
-### 2.2 Export the exact statements (about 25 minutes, 8 GB)
+### 2.2 Export the exact statements (about 30 minutes, 9 GB)
 
 ```sh
 cd "$MATHLIB"
@@ -97,17 +96,19 @@ Failure: an error about a missing `.olean` file means the build is incomplete; r
 ### 2.3 Parse both routes (about 5 minutes and 6 GB each)
 
 ```sh
+cd "$W"
 LEAN_EXPLORE_DATA_DIR=$W/parser python -m lean_explore.extract --parse-docs
 LEAN_EXPLORE_DATA_DIR=$W/exact python -m lean_explore.extract --parse-docs --statement-export mathlib="$W/mathlib.jsonl"
+cd "$REPO"
 PARSER_DB=$(ls "$W"/parser/*/lean_explore.db | tail -n 1)
 EXACT_DB=$(ls "$W"/exact/*/lean_explore.db | tail -n 1)
 ```
 
-Expected: each run ends with `Pipeline completed successfully!`. At `aae61ae` the parser run logs `Parsed 8265 source files into 247891 declarations` for Mathlib, and the exact run logs `Fallback to reconstructed statements: 0 rows from 0 modules` and `Parsed 8265 source files into 304125 declarations`. The warnings `No sources found for physlean` (and for `flt`, `formal-conjectures` and `cslib`) are expected: those packages are not part of the benchmark.
+Expected: each run ends with `Pipeline completed successfully!`. At `aae61ae` the parser run logs `Parsed 8265 source files into 263602 declarations` for Mathlib, and the exact run logs `Fallback to reconstructed statements: 0 rows from 0 modules` and `Parsed 8265 source files into 304125 declarations`. The warnings `No sources found for physlean` (and for `flt`, `formal-conjectures` and `cslib`) are expected: those packages are not part of the benchmark.
 
-Failure: a `STALE BUILD` warning, or fallback rows above zero, means part of the build does not match the checkout. Those declarations keep parser-route statements on the exact route; the benchmark records each declaration's route, so the run can go on, but the warning goes into the results sent back.
+Failure: `No sources found for mathlib` followed by `No declarations extracted from any package workspace` means the parse did not run in `$W`, or `$W/lean` is not laid out as in step 2.1. A `STALE BUILD` warning, or fallback rows above zero, means part of the build does not match the checkout. Those declarations keep parser-route statements on the exact route; the benchmark records each declaration's route, so the run can go on, but the warning goes into the results sent back.
 
-### 2.4 Label the parser-route inputs (about 12 minutes, 9 GB)
+### 2.4 Label the parser-route inputs (about 10 minutes, 9 GB)
 
 A comparison of the parser route's statements with the ones Lean elaborates says which parser-route inputs are wrong. It runs on the same code as the parser database, so it has to be repeated whenever that code changes:
 
@@ -122,7 +123,7 @@ FINDINGS=$W/compare/mismatches
 ls "$FINDINGS" | head
 ```
 
-Expected: the dump's first line on standard error gives the number of constants and of constants with errors; the compare stage writes `$W/compare/metrics.json` and one JSON Lines file per category in `$FINDINGS`, `lean-additions.jsonl` among them.
+Expected: the dump's first line on standard error reads `DumpStatements: 567167 constants, 80 with errors` at `aae61ae`; the compare stage writes `$W/compare/metrics.json` and one JSON Lines file per category in `$FINDINGS`, eight in all, `lean-additions.jsonl` among them. At `aae61ae` the metrics count 261,240 declarations: 247,826 exact, 4,638 mismatched and 8,776 Lean additions.
 
 Failure: an empty or missing `$FINDINGS`.
 
