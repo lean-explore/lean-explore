@@ -145,8 +145,14 @@ class CodexAppServerGenerator:
             )
             self._reader = asyncio.create_task(self._read(self._process))
             client = {"name": "lean-explore", "version": "1"}
-            await self._request("initialize", {"clientInfo": client})
-            await self._send({"method": "initialized"})
+            try:
+                await self._request("initialize", {"clientInfo": client})
+                await self._send({"method": "initialized"})
+            except BaseException:
+                # A server that was never greeted answers nothing, so it
+                # must not be taken for a running one by the next request.
+                await self.close()
+                raise
 
     async def _send(self, message: dict[str, Any]) -> None:
         """Write one message to the server."""
@@ -169,6 +175,10 @@ class CodexAppServerGenerator:
         )
         self._answers[identifier] = answer
         try:
+            if self._reader is None or self._reader.done():
+                # The reader has already failed everything that was waiting,
+                # so nothing would ever settle this answer.
+                raise CodexServerError("the Codex app server stopped")
             await self._send({"id": identifier, "method": method, "params": params})
             return await answer
         finally:
@@ -250,10 +260,15 @@ class CodexAppServerGenerator:
                     "input": [{"type": "text", "text": prompt}],
                 },
             )
-            await asyncio.wait_for(turn.done.wait(), REQUEST_TIMEOUT_SECONDS)
+            await turn.done.wait()
         finally:
             self._turns.pop(thread, None)
         return turn
+
+    async def _run(self, prompt: str) -> _Turn:
+        """Start the server if needed, then run one prompt."""
+        await self._ensure_started()
+        return await self._answer(prompt)
 
     async def generate(self, prompt: str) -> str | None:
         """Answer a prompt.
@@ -267,8 +282,9 @@ class CodexAppServerGenerator:
                 a reason that will repeat, such as a missing sign-in.
         """
         try:
-            await self._ensure_started()
-            turn = await self._answer(prompt)
+            # One limit for the whole request: a server that hangs while
+            # starting or opening a thread must not hold a worker for ever.
+            turn = await asyncio.wait_for(self._run(prompt), REQUEST_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             logger.warning("Codex app server request timed out")
             return None

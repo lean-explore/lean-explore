@@ -149,6 +149,37 @@ async def test_request_that_runs_out_of_time(server, monkeypatch, caplog):
     assert "timed out" in caplog.text
 
 
+@pytest.mark.parametrize("behaviour", ["mute", "hangs"])
+async def test_server_that_never_answers_a_request(server, behaviour, monkeypatch):
+    """A server that hangs while starting or opening a thread gives no answer."""
+    monkeypatch.setattr(codex_app_server, "REQUEST_TIMEOUT_SECONDS", 0.5)
+
+    assert await server(behaviour).generate("Prompt.") is None
+
+
+async def test_server_that_was_never_greeted_is_stopped(server, monkeypatch):
+    """A start that runs out of time leaves no half-started server behind."""
+    monkeypatch.setattr(codex_app_server, "REQUEST_TIMEOUT_SECONDS", 0.5)
+    generator = server("mute")
+
+    await generator.generate("Prompt.")
+
+    assert generator._process is None
+    assert generator._reader is None
+
+
+async def test_request_after_the_reader_has_ended(server):
+    """A request sent once the server's output has closed fails at once."""
+    generator = server()
+    await generator.generate("Prompt.")
+    generator._reader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await generator._reader
+
+    with pytest.raises(codex_app_server.CodexServerError):
+        await generator._request("thread/start", {})
+
+
 async def test_close_stops_the_server(server):
     """Closing stops the process, and closing twice is harmless."""
     generator = server()

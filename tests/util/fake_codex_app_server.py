@@ -49,6 +49,8 @@ def main(behaviour: str) -> None:
         message = json.loads(line)
         method, identifier = message.get("method"), message.get("id")
         if method == "initialize":
+            if behaviour == "mute":
+                continue
             if behaviour == "refused":
                 error = {"code": -1, "message": "Not logged in"}
                 send({"id": identifier, "error": error})
@@ -58,6 +60,8 @@ def main(behaviour: str) -> None:
             threads += 1
             if behaviour == "crash" and threads == 2:
                 sys.exit(1)
+            if behaviour == "hangs":
+                continue
             # Messages a client must pass over: noise, an answer nobody
             # asked for, a request from the server, news of another thread.
             sys.stdout.write("not json\n")
