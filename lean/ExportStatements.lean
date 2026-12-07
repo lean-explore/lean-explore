@@ -430,7 +430,8 @@ partial def differences (a b : Expr) (pa pb : Path) (hidden : Array Hidden)
   if a.isFVar && b.isFVar then
     if hidden.isEmpty || (← userName a) == (← userName b) then return #[]
   if ← proofTerm a then
-    unless typed || (← sameProposition a b) do return #[]
+    if !typed then
+      unless ← sameProposition a b do return #[]
     return #[{ left := pa, right := pb, leftTerm := a, rightTerm := b, hidden, levels := false,
                proof := true, typesDiffer := false }]
   let here : MetaM (Array Difference) := do
@@ -1080,13 +1081,18 @@ def disambiguate (name : Name) : MetaM (Option Disambiguated) := do
   let (outerNotes, outerLevel) := combine outer
   let mut notes := outerNotes
   let mut level := outerLevel
-  if level ≤ 8 && !(← allApart notes false) then
-    let (allNotes, allLevel) := combine found
-    if allLevel ≤ 8 && (← allApart allNotes false) then
-      notes := allNotes
-      level := allLevel
-    else level := 9
-  if level == 9 && !(← allApart notes true) then level := 10
+  -- Each check prints every part again, so it runs only when the level before it fails. A `←`
+  -- inside an `if` condition would run before the condition is tested.
+  if level ≤ 8 then
+    unless ← allApart notes false do
+      let (allNotes, allLevel) := combine found
+      level := 9
+      if allLevel ≤ 8 then
+        if ← allApart allNotes false then
+          notes := allNotes
+          level := allLevel
+  if level == 9 then
+    unless ← allApart notes true do level := 10
   -- Printing every argument does not help when it leaves the parts alike; the pairs that some
   -- level separates are still shown apart.
   if level == 10 then notes := (combine found).1
