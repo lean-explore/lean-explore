@@ -51,11 +51,7 @@ base dependencies.
 
 ### Lean toolchain
 
-You only need this if you plan to run `--run-doc-gen4` or to export
-statements from a build. Install
-[`elan`](https://github.com/leanprover/elan) (the Lean version manager),
-which provides `lake`. The pipeline fetches the correct Lean toolchain per
-package from GitHub.
+You only need this if you plan to run `--run-doc-gen4` or to export statements from a build. Install [`elan`](https://github.com/leanprover/elan) (the Lean version manager), which provides `lake`. The pipeline fetches the correct Lean toolchain per package from GitHub.
 
 ### Environment variables
 
@@ -77,19 +73,7 @@ variables it uses and the hypotheses that `include` adds are written elsewhere
 in the file. A model shown only `theorem foo : a * b = b * a` has to guess what
 `a` and `b` are, and guesses wrong often. Each request therefore holds:
 
-- **The statement with its scope.** Source extraction records, for every
-  declaration, the namespace, the opened namespaces, a `variable` line with
-  exactly the section variables the declaration uses, and the declaration up
-  to its proof. The Rust parser writes it (`lean_source_parser.statement_contexts`,
-  documented in `src/lean_explore/parser/crates/lean-source/src/statement.rs`),
-  called from `extract/source/statement_context.py`. An alias or a
-  constant that an attribute generates (`to_additive`, `to_dual`, `reassoc`,
-  `simps` and so on) gets the statement it comes from and a sentence saying
-  how it differs. An anonymous instance named by `--derive-names` gets its
-  own statement. Declarations extracted through doc-gen4 have no recorded
-  scope and are shown their source up to the proof. With a statement export
-  the statement is the one Lean prints instead (see
-  [Exact statements from a build](#exact-statements-from-a-build)).
+- **The statement with its scope.** Source extraction records, for every declaration, the namespace, the opened namespaces, a `variable` line with exactly the section variables the declaration uses, and the declaration up to its proof. The Rust parser writes it (`lean_source_parser.statement_contexts`, documented in `src/lean_explore/parser/crates/lean-source/src/statement.rs`), called from `extract/source/statement_context.py`. An alias or a constant that an attribute generates (`to_additive`, `to_dual`, `reassoc`, `simps` and so on) gets the statement it comes from and a sentence saying how it differs. An anonymous instance named by `--derive-names` gets its own statement. Declarations extracted through doc-gen4 have no recorded scope and are shown their source up to the proof. With a statement export the statement is the one Lean prints instead (see [Exact statements from a build](#exact-statements-from-a-build)).
 - **The Lean definitions of the terms it uses.** For each dependency, its
   own statement context when one was recorded and otherwise its stored source
   up to the proof. The names listed in
