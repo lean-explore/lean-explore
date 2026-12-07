@@ -547,7 +547,8 @@ fn contexts_to_py<'py>(
 /// Writes the statement context of every named declaration of a project: the namespace, the
 /// `open` commands, a `variable` line with exactly the section variables the declaration
 /// uses, and the declaration up to its proof. An alias, or a constant that an attribute
-/// generates, gets the statement it comes from and a note saying how it differs.
+/// generates, gets the statement it comes from and a note saying how it differs; a field or
+/// a constructor gets the header of its type and a note saying which arguments Lean gives it.
 ///
 /// Returns, per path, a dict from declaration index to `(statement, note)`, where `note` is
 /// None for a declaration shown with its own statement. With `structured=True` each value is
@@ -556,7 +557,8 @@ fn contexts_to_py<'py>(
 /// variables that `include` adds), `source`, `confidence` (`"exact"` when Lean's rule decides
 /// every variable on the text, `"approximated"` otherwise), `heuristics` (the names of the
 /// heuristics that decide some), and `shown`, the path index and declaration index whose
-/// statement it is.
+/// statement it is. An alias may stand for a declaration of a context file, whose index
+/// counts on from the last path: `len(paths)` is the first of `context_paths`.
 ///
 /// The files are parsed as `parse_files(paths, root, context_paths=..., references=True,
 /// known_names=..., include_approximate=...)` parses them, in parallel and without the GIL.

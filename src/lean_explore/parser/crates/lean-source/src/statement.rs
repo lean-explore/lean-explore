@@ -9,7 +9,12 @@
 //! namespace and the opened namespaces, a `variable` line with exactly the section variables
 //! the declaration uses, then the declaration up to its proof. A declaration that the source
 //! does not state itself (an alias, or a constant an attribute such as `to_additive`
-//! generates) gets the statement it comes from and a sentence saying how it differs.
+//! generates) gets the statement it comes from and a sentence saying how it differs. A field
+//! is shown under the header of its structure or class and a constructor under that of its
+//! inductive type, with the type's variables and a sentence saying which arguments Lean gives
+//! it; a constructor of a structure is shown the whole structure, whose fields it takes. An
+//! alias may stand for a declaration of a context file; one whose target is not found keeps
+//! its own command, marked [`Heuristic::UnresolvedAlias`].
 //!
 //! Which variables a declaration uses is decided on the text, following Lean's rule: a
 //! variable is used when the statement mentions it, when a used variable mentions it, when
@@ -168,6 +173,9 @@ pub enum Heuristic {
     LocalNotation,
     /// Syntax that an elaborator expands, such as `MDiffAt`: what it uses is not written.
     ElaboratorConstruct,
+    /// An alias whose target is not found among the declarations of the project and of its
+    /// context files: the `alias` command is shown in place of the target's statement.
+    UnresolvedAlias,
 }
 
 impl Heuristic {
@@ -179,6 +187,7 @@ impl Heuristic {
             Heuristic::DefinitionBody => "definition-body",
             Heuristic::LocalNotation => "local-notation",
             Heuristic::ElaboratorConstruct => "elaborator-construct",
+            Heuristic::UnresolvedAlias => "unresolved-alias",
         }
     }
 }
@@ -238,10 +247,12 @@ impl Statement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatementContext {
     /// The file and declaration index whose statement is shown: the declaration itself, the
-    /// declaration an alias stands for, or the one a generated constant comes from.
+    /// declaration an alias stands for, or the one a generated constant comes from. A file
+    /// index past the project's files is that of a context file, in the order given.
     pub shown: (usize, usize),
     pub statement: Arc<Statement>,
-    /// How the declaration differs from the statement shown, when it is not its own.
+    /// How the declaration differs from the statement shown, when it is not its own, and
+    /// which arguments Lean gives a field or a constructor.
     pub note: Option<String>,
 }
 

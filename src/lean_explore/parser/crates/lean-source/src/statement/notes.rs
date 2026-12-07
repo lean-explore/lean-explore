@@ -2,7 +2,9 @@
 //!
 //! An attribute such as `to_additive` creates a constant that the source never states, and
 //! `alias a := b` states nothing itself. Both are shown the statement they come from, with a
-//! note saying what the attribute does to it or which name it is another name for.
+//! note saying what the attribute does to it or which name it is another name for. A field or
+//! a constructor is shown under the header of its type, with a note saying which arguments
+//! Lean gives it.
 
 /// What each generating attribute does to the statement it is written on.
 const ORIGIN_NOTES: [(&str, &str); 8] = [
@@ -79,5 +81,124 @@ pub fn alias_note(name: &str, target: &str, reverse: Option<bool>) -> String {
     format!(
         "`{name}` is one direction of the equivalence `{target}`, the declaration shown: \
          {direction}."
+    )
+}
+
+/// The type that a field or constructor belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Structure,
+    Class,
+    Inductive,
+}
+
+/// The last component of a name, `«»` escapes kept.
+fn last_component(name: &str) -> &str {
+    let mut depth = 0;
+    let mut start = 0;
+    for (at, c) in name.char_indices() {
+        match c {
+            '«' => depth += 1,
+            '»' => depth -= 1,
+            '.' if depth == 0 => start = at + 1,
+            _ => {}
+        }
+    }
+    &name[start..]
+}
+
+/// Explains the projection `name` of a field of the structure or class `owner`, which is
+/// shown under the header of its type. `updates` are the field's binders that name
+/// parameters again without a type, such as `(f)`: those parameters take the brackets
+/// written there.
+pub fn field_note(name: &str, owner: &str, kind: Owner, updates: &[String]) -> String {
+    let field = last_component(name);
+    let except = match updates {
+        [] => String::new(),
+        _ => format!(
+            ", except those that the field writes again without a type, `{}`, which take \
+             the brackets written there",
+            updates.join(" ")
+        ),
+    };
+    match kind {
+        Owner::Class => format!(
+            "`{name}` is the projection to the field `{field}` of the class `{owner}`, whose \
+             header is shown with the field: it takes an instance `[self : {owner} …]` and the \
+             field's own arguments and gives the field `{field}` of that instance. The class's \
+             parameters, instance arguments included, are implicit arguments of \
+             `{name}`{except}."
+        ),
+        _ => format!(
+            "`{name}` is the projection to the field `{field}` of the structure `{owner}`, \
+             whose header is shown with the field: it takes `self : {owner} …` and the field's \
+             own arguments and gives the field `{field}` of `self`. The structure's explicit \
+             parameters are implicit arguments of `{name}`{except}."
+        ),
+    }
+}
+
+/// Explains the constructor `name` of the type `owner`. A generated constructor is the `mk`
+/// that Lean adds to a structure without a written one; `extends` says whether the structure
+/// extends another.
+pub fn constructor_note(
+    name: &str,
+    owner: &str,
+    kind: Owner,
+    generated: bool,
+    extends: bool,
+) -> String {
+    if kind == Owner::Inductive {
+        return format!(
+            "`{name}` is a constructor of the inductive type `{owner}`, whose header is shown \
+             with the constructor. The type's explicit parameters are implicit arguments of \
+             `{name}`."
+        );
+    }
+    let what = if kind == Owner::Class {
+        "class"
+    } else {
+        "structure"
+    };
+    let lead = match generated {
+        true => format!(
+            "`{name}` is not written in the source: it is the constructor that Lean gives the \
+             {what} `{owner}`, the declaration shown."
+        ),
+        false => {
+            format!("`{name}` is the constructor of the {what} `{owner}`, the declaration shown.")
+        }
+    };
+    let parents = match extends {
+        true => format!(
+            " A structure that `{owner}` extends comes before the fields as one argument, named \
+             as its projection `toParent`, unless it shares fields with an earlier parent: then \
+             each of its fields that no earlier parent has is an argument of its own."
+        ),
+        false => String::new(),
+    };
+    format!(
+        "{lead} It takes the fields in order, each in the brackets it is written with, and gives \
+         a term of `{owner}`.{parents} The {what}'s explicit parameters are implicit arguments \
+         of `{name}`."
+    )
+}
+
+/// Explains the projection `name` of the structure or class `owner` to a parent that it
+/// extends, written `parent` after `extends` when it is known.
+pub fn parent_note(name: &str, owner: &str, parent: Option<&str>, kind: Owner) -> String {
+    let what = if kind == Owner::Class {
+        "class"
+    } else {
+        "structure"
+    };
+    let parent = match parent {
+        Some(parent) => format!("`{parent}`"),
+        None => "the structure".to_string(),
+    };
+    format!(
+        "`{name}` is not written in the source: it is the projection of the {what} `{owner}`, \
+         the declaration shown, to {parent}, which it extends. The {what}'s explicit \
+         parameters are implicit arguments of `{name}`."
     )
 }

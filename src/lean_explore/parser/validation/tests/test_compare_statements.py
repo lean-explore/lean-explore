@@ -12,7 +12,9 @@ from compare_statements import (  # noqa: E402
     SourceBinder,
     Sources,
     _add_inductive_header,
+    _add_structure_header,
     _declaration_record,
+    _field_updates,
     _groups,
     after_colon_binders,
     apply_binder_updates,
@@ -34,6 +36,7 @@ from compare_statements import (  # noqa: E402
     normalize_type,
     own_binders,
     parse_binder_list,
+    projection_parameters_implicit,
     provenance,
     redeclared_after,
     through_parent,
@@ -491,6 +494,158 @@ class DeclarationTests(unittest.TestCase):
         self.assertEqual(
             [binder.names for binder in own_binders(record["parameters_text"])],
             [["r"], ["a"]],
+        )
+
+    @staticmethod
+    def structure_records(source: bytes, header: str, kind: str):
+        """Parser records of a structure ``S`` and its members in ``source``."""
+
+        def span(text: str, after: int = 0) -> list[int]:
+            start = source.index(text.encode(), after)
+            return [start, 0, 0, start + len(text.encode()), 0, 0]
+
+        parent = {
+            "kind": kind,
+            "name": "S",
+            "parent": None,
+            "signature": span(header),
+            "selection": span("S"),
+            "type": None,
+        }
+        group = source.index(b"(a b")
+        field_a, field_b = (
+            {
+                "kind": "field",
+                "name": f"S.{name}",
+                "parent": 0,
+                "signature": span("(a b : α)"),
+                "selection": span(name, group),
+                "type": span("α", group),
+                "type_text": "α",
+            }
+            for name in ("a", "b")
+        )
+        field_f = {
+            "kind": "field",
+            "name": "S.f",
+            "parent": 0,
+            "signature": span("f (n : ℕ) : α"),
+            "selection": span("f (n"),
+            "type": span("α", source.index(b"f (n")),
+            "type_text": "α",
+        }
+        field_f["selection"][3] = field_f["selection"][0] + 1
+        parent_projection = {
+            "kind": "parent_projection",
+            "name": "S.toInhabited",
+            "parent": 0,
+            "signature": span("Inhabited α", source.index(b"extends")),
+            "selection": span("Inhabited α", source.index(b"extends")),
+            "type": None,
+        }
+        return {0: parent, 1: parent_projection, 2: field_a, 3: field_b, 4: field_f}
+
+    def test_field_shown_under_its_structure_header(self):
+        """A projection has the header's binders, then ``self``, then its own."""
+        header = "structure S (α : Type) [Inhabited α] extends Inhabited α"
+        source = f"{header} where\n  (a b : α)\n  f (n : ℕ) : α\n".encode()
+        by_index = self.structure_records(source, header, "structure")
+        record = {
+            "statement": f"variable (m : ℕ)\n{header} where\n  f (n : ℕ) : α",
+            "binders_text": " (n : ℕ) : ",
+        }
+        _add_structure_header(record, by_index[4], by_index, source)
+        self.assertEqual(
+            names_and_brackets(own_binders(record["binders_text"])),
+            [
+                (["α"], "Type", "("),
+                ([], "Inhabited α", "["),
+                (["self"], "S m α", "("),
+                (["n"], "ℕ", "("),
+            ],
+        )
+        self.assertEqual(record["parameters_text"].strip(), "(α : Type) [Inhabited α]")
+        # A field in a group has no binders of its own.
+        record = {"statement": f"{header} where\n  (a b : α)", "binders_text": " b : "}
+        _add_structure_header(record, by_index[2], by_index, source)
+        self.assertEqual(
+            [binder.names for binder in own_binders(record["binders_text"])],
+            [["α"], [], ["self"]],
+        )
+
+    def test_constructor_of_a_structure_takes_parents_and_fields(self):
+        """A structure's constructor takes its parameters, parents and fields."""
+        header = "class S (α : Type) [Inhabited α] extends Inhabited α"
+        source = f"{header} where\n  (a b : α)\n  f (n : ℕ) : α\n".encode()
+        by_index = self.structure_records(source, header, "class")
+        record = {"statement": source.decode(), "binders_text": " :: "}
+        constructor = {"kind": "constructor", "name": "S.mk", "parent": 0}
+        _add_structure_header(record, constructor, by_index, source)
+        self.assertEqual(
+            names_and_brackets(own_binders(record["binders_text"])),
+            [
+                (["α"], "Type", "("),
+                ([], "Inhabited α", "["),
+                (["toInhabited"], "Inhabited α", "("),
+                (["a"], "α", "("),
+                (["b"], "α", "("),
+                (["f"], "∀ (n : ℕ), α", "("),
+            ],
+        )
+
+    def test_field_binder_update_gives_the_parameter_its_brackets(self):
+        """``(f)`` in a field makes the header's ``f`` explicit; ``{x}`` is its own."""
+        parameters, own = _field_updates(
+            " {X Y : Scheme} {f : X ⟶ Y} [inst : Fact p]",
+            " (f) [inst] {x} (U : Y.Opens) : ",
+        )
+        self.assertEqual(
+            names_and_brackets(own_binders(parameters)),
+            [
+                (["X", "Y"], "Scheme", "{"),
+                (["f"], "X ⟶ Y", "("),
+                (["inst"], "Fact p", "["),
+            ],
+        )
+        self.assertEqual(
+            names_and_brackets(own_binders(own)),
+            [(["x"], "", "{"), (["U"], "Y.Opens", "(")],
+        )
+        unchanged = (" (R : Type*)", " (n : ℕ) : ")
+        self.assertEqual(_field_updates(*unchanged), unchanged)
+
+    def test_class_projection_parameters_are_implicit(self):
+        """A class's parameters, instances included, are implicit in a projection."""
+        telescope = [
+            lean_binder("R", "implicit", "Type u_1"),
+            lean_binder("inst", "implicit", "Semiring R", deps=[0], hygienic=True),
+            lean_binder(
+                "self",
+                "instImplicit",
+                "C R",
+                deps=[0, 1],
+                **{"class": "C", "args": ["R"], "pi": 0},
+            ),
+            lean_binder("r", "strictImplicit", "R", deps=[0]),
+        ]
+        statement = "class C (R : Type*) [Semiring R] where\n  f ⦃r : R⦄ : r = r"
+        parameters = " (R : Type*) [Semiring R]"
+        shown = {
+            "binders_text": f"{parameters} [self : C R]  ⦃r : R⦄ : ",
+            "type_text": "r = r",
+        }
+        comparison, binders = compare_declaration(statement, shown, telescope, Facts())
+        self.assertEqual(comparison.status, "mismatch")
+        projection_parameters_implicit(
+            comparison, binders, own_binders(parameters), True
+        )
+        self.assertEqual(comparison.status, "lean-additions")
+        self.assertEqual(
+            comparison.additions,
+            [
+                ("projection-parameter-implicit", "R"),
+                ("class-parameter-implicit", "Semiring R"),
+            ],
         )
 
     def test_priority_of_an_anonymous_instance_is_not_a_binder(self):

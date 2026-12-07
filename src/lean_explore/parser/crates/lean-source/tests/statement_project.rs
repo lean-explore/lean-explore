@@ -738,8 +738,248 @@ fn constructors_show_the_header_of_their_type() {
         "variable {M : Type*}\ninductive ConGen.Rel [Mul M] (r : M → M → Prop) : M → M → Prop\n\
          | of : ∀ x y, r x y → ConGen.Rel r x y"
     );
-    // The constructor of a structure is not shown under an inductive header.
-    assert_eq!(by_name["Pair.intro"].0, "intro");
+    // The constructor of a structure takes its fields: it is shown the whole structure.
+    assert_eq!(by_name["Pair.intro"].0, by_name["Pair"].0);
+    assert!(note(&by_name["Pair.intro"]).starts_with(
+        "`Pair.intro` is the constructor of the structure `Pair`, the declaration shown. It \
+         takes the fields in order"
+    ));
+    assert!(
+        note(&by_name["Palindrome.nil"]).ends_with(
+            "The type's explicit parameters are implicit arguments of `Palindrome.nil`."
+        )
+    );
+}
+
+/// Structures, a class and their members, as `Mathlib/Order/CompleteLattice/
+/// MulticoequalizerDiagram.lean`, `Mathlib/Algebra/Polynomial/Basic.lean` and
+/// `Mathlib/Algebra/Module/Torsion/Free.lean` declare them.
+const MEMBERS: &str = r#"namespace Lattice
+variable {T : Type u} (x₁ x₂ x₃ x₄ : T) [Lattice T]
+/-- A bicartesian square. -/
+structure BicartSq : Prop where
+  max_eq : x₂ ⊔ x₃ = x₄
+  /-- The infimum. -/
+  min_eq : x₂ ⊓ x₃ = x₁
+alias BicartSq.sup_eq := BicartSq.max_eq
+end Lattice
+structure Polynomial (R : Type*) [Semiring R] where ofFinsupp ::
+  toFinsupp : AddMonoidAlgebra R ℕ
+structure Wrapper (α : Type) extends Inhabited α where
+  (a b : Nat)
+class Module.IsTorsionFree (R M : Type*) [Semiring R] [AddCommMonoid M] [Module R M] : Prop where
+  isSMulRegular ⦃r : R⦄ : IsRegular r → IsSMulRegular M r
+alias IsRegular.isSMulRegular := Module.IsTorsionFree.isSMulRegular
+class IsClosedImmersion {X Y : Scheme} (f : X ⟶ Y) : Prop extends SurjectiveOnStalks f where
+  isClosedEmbedding (f) : IsClosedEmbedding f
+structure Subgroup (G : Type) [Group G] where
+  carrier : Set G
+  inv_mem' {x} : x ∈ carrier → x⁻¹ ∈ carrier
+"#;
+
+#[test]
+fn fields_show_the_header_of_their_type_with_a_note() {
+    let [by_name] = <[_; 1]>::try_from(parsed_contexts(&[("Members", MEMBERS)])).unwrap();
+    // A projection takes every variable of its structure, and the field reads in the
+    // structure's namespace.
+    assert_eq!(
+        by_name["Lattice.BicartSq.max_eq"],
+        shown(
+            "namespace Lattice\nvariable {T : Type u} (x₁ x₂ x₃ x₄ : T) [Lattice T]\n\
+             structure BicartSq : Prop where\n  max_eq : x₂ ⊔ x₃ = x₄",
+            Some(
+                "`Lattice.BicartSq.max_eq` is the projection to the field `max_eq` of the \
+                 structure `Lattice.BicartSq`, whose header is shown with the field: it takes \
+                 `self : Lattice.BicartSq …` and the field's own arguments and gives the field \
+                 `max_eq` of `self`. The structure's explicit parameters are implicit \
+                 arguments of `Lattice.BicartSq.max_eq`."
+            )
+        )
+    );
+    assert!(
+        by_name["Lattice.BicartSq.min_eq"]
+            .0
+            .ends_with("where\n  /-- The infimum. -/\n  min_eq : x₂ ⊓ x₃ = x₁")
+    );
+    assert_eq!(
+        by_name["Polynomial.toFinsupp"].0,
+        "structure Polynomial (R : Type*) [Semiring R] where\n  toFinsupp : AddMonoidAlgebra R ℕ"
+    );
+    assert_eq!(
+        by_name["Wrapper.b"].0,
+        "structure Wrapper (α : Type) extends Inhabited α where\n  (a b : Nat)"
+    );
+    assert!(
+        note(&by_name["Module.IsTorsionFree.isSMulRegular"]).contains(
+            "it takes an instance `[self : Module.IsTorsionFree …]` and the field's own arguments"
+        )
+    );
+    // A constructor written after the header is shown the structure and its fields.
+    assert_eq!(by_name["Polynomial.ofFinsupp"].0, by_name["Polynomial"].0);
+    // Its note names no parent, since `Polynomial` extends none.
+    assert_eq!(
+        note(&by_name["Polynomial.ofFinsupp"]),
+        "`Polynomial.ofFinsupp` is the constructor of the structure `Polynomial`, the \
+         declaration shown. It takes the fields in order, each in the brackets it is written \
+         with, and gives a term of `Polynomial`. The structure's explicit parameters are \
+         implicit arguments of `Polynomial.ofFinsupp`."
+    );
+    // The constructor and parent projection that Lean adds say what they take.
+    assert!(note(&by_name["Wrapper.mk"]).starts_with(
+        "`Wrapper.mk` is not written in the source: it is the constructor that Lean gives the \
+         structure `Wrapper`, the declaration shown."
+    ));
+    assert!(note(&by_name["Wrapper.mk"]).contains(
+        "A structure that `Wrapper` extends comes before the fields as one argument, named as \
+         its projection `toParent`"
+    ));
+    assert!(note(&by_name["Wrapper.toInhabited"]).contains("to `Inhabited α`, which it extends"));
+    // An alias of a field is shown the field, and its note says both steps.
+    assert_eq!(
+        by_name["Lattice.BicartSq.sup_eq"].0,
+        by_name["Lattice.BicartSq.max_eq"].0
+    );
+    assert!(note(&by_name["Lattice.BicartSq.sup_eq"]).starts_with(
+        "`Lattice.BicartSq.sup_eq` is another name for `Lattice.BicartSq.max_eq`, the \
+         declaration shown. `Lattice.BicartSq.max_eq` is the projection to the field `max_eq`"
+    ));
+    assert_eq!(
+        by_name["IsRegular.isSMulRegular"].0,
+        "class Module.IsTorsionFree (R M : Type*) [Semiring R] [AddCommMonoid M] [Module R M] \
+         : Prop where\n  isSMulRegular ⦃r : R⦄ : IsRegular r → IsSMulRegular M r"
+    );
+    // A field that names a parameter again without a type gives it those brackets; a name
+    // that is no parameter is a binder of the field's own.
+    assert!(note(&by_name["IsClosedImmersion.isClosedEmbedding"]).ends_with(
+        "are implicit arguments of `IsClosedImmersion.isClosedEmbedding`, except those that the \
+         field writes again without a type, `(f)`, which take the brackets written there."
+    ));
+    assert!(
+        note(&by_name["Subgroup.inv_mem'"])
+            .ends_with("are implicit arguments of `Subgroup.inv_mem'`.")
+    );
+    // `extends` after the type counts as well.
+    assert!(note(&by_name["IsClosedImmersion.mk"]).contains("A structure that"));
+    assert!(!note(&by_name["Subgroup.mk"]).contains("A structure that"));
+}
+
+/// What a project file shows for each named declaration when the references resolve
+/// against context files, as the command-line tool resolves them: the statement, its note,
+/// its heuristics and the file index of the declaration shown.
+type Resolved = (String, Option<String>, Vec<&'static str>, usize);
+
+fn resolved_with_context(source: &str, context: &[&str]) -> BTreeMap<String, Resolved> {
+    let parsed = parse(source.as_bytes());
+    let context_parsed: Vec<Parsed> = context.iter().map(|s| parse(s.as_bytes())).collect();
+    let sources = [SourceFile {
+        module: "Main",
+        source: source.as_bytes(),
+        parsed: &parsed,
+    }];
+    let context_sources: Vec<SourceFile> = context
+        .iter()
+        .zip(&context_parsed)
+        .map(|(source, parsed)| SourceFile {
+            module: "Dependency",
+            source: source.as_bytes(),
+            parsed,
+        })
+        .collect();
+    let known: [&str; 0] = [];
+    let references =
+        Project::with_context(&sources, &context_sources, &known, false).detailed_references();
+    let files = [File::new(source.as_bytes(), &parsed, Some(&references[0]))];
+    let context_files: Vec<File> = context
+        .iter()
+        .zip(&context_parsed)
+        .map(|(source, parsed)| File::new(source.as_bytes(), parsed, None))
+        .collect();
+    let [contexts] = <[_; 1]>::try_from(statement_contexts_with(&files, &context_files)).unwrap();
+    contexts
+        .into_iter()
+        .filter_map(|(index, context)| {
+            let name = files[0].declarations[index].name?;
+            let heuristics = context
+                .statement
+                .heuristics
+                .iter()
+                .map(|h| h.name())
+                .collect();
+            Some((
+                name.to_string(),
+                (context.text(), context.note, heuristics, context.shown.0),
+            ))
+        })
+        .collect()
+}
+
+/// A dependency's theorem, as `Init/Data/Fin/Lemmas.lean` declares it.
+const DEPENDENCY: &str = r#"namespace Fin
+theorem le_or_lt (a b : Fin n) : a ≤ b ∨ b < a := sorry
+end Fin
+"#;
+
+/// Aliases of a dependency's theorem and of an inherited field, as in
+/// `Mathlib/Data/Fin/Basic.lean` and `Mathlib/CategoryTheory/Monoidal/Cartesian/
+/// FunctorCategory.lean`, and aliases whose target is declared nowhere.
+const ALIAS_TARGETS: &str = r#"namespace CategoryTheory
+class MonoidalCategoryStruct (C : Type u) [Category C] where
+  tensorObj : C → C → C
+class MonoidalCategory (C : Type u) [Category C] extends MonoidalCategoryStruct C where
+  tensor_id : True
+end CategoryTheory
+namespace Fin
+protected alias le_or_gt := Fin.le_or_lt
+end Fin
+namespace CategoryTheory.Functor
+@[deprecated (since := "2026-03-07")] alias chosenProd := MonoidalCategory.tensorObj
+alias missing := NotDeclared.anywhere
+alias ⟨left, right⟩ := missing
+end CategoryTheory.Functor
+"#;
+
+#[test]
+fn aliases_resolve_into_context_files_and_parents_or_say_they_do_not() {
+    let by_name = resolved_with_context(ALIAS_TARGETS, &[DEPENDENCY]);
+    // The target is a declaration of the first context file, after the one project file.
+    assert_eq!(
+        by_name["Fin.le_or_gt"],
+        (
+            "namespace Fin\ntheorem le_or_lt (a b : Fin n) : a ≤ b ∨ b < a".to_string(),
+            Some(
+                "`Fin.le_or_gt` is another name for `Fin.le_or_lt`, the declaration shown.".into()
+            ),
+            vec![],
+            1,
+        )
+    );
+    // `MonoidalCategory.tensorObj` is the field that `MonoidalCategory` inherits.
+    let (statement, note, heuristics, file) = &by_name["CategoryTheory.Functor.chosenProd"];
+    assert_eq!(
+        statement,
+        "namespace CategoryTheory\nclass MonoidalCategoryStruct (C : Type u) [Category C] \
+         where\n  tensorObj : C → C → C"
+    );
+    assert!(note.as_deref().unwrap().starts_with(
+        "`CategoryTheory.Functor.chosenProd` is another name for \
+         `CategoryTheory.MonoidalCategoryStruct.tensorObj`, the declaration shown."
+    ));
+    assert_eq!((heuristics.len(), *file), (0, 0));
+    // An alias whose target is found nowhere keeps its command, and so does one that stands
+    // for it; both are approximations.
+    let (statement, note, heuristics, _) = &by_name["CategoryTheory.Functor.missing"];
+    assert_eq!(
+        (statement.as_str(), note, heuristics.as_slice()),
+        (
+            "namespace CategoryTheory.Functor\nalias missing := NotDeclared.anywhere",
+            &None,
+            ["unresolved-alias"].as_slice()
+        )
+    );
+    let (statement, note, heuristics, _) = &by_name["CategoryTheory.Functor.right"];
+    assert!(statement.ends_with("alias missing := NotDeclared.anywhere"));
+    assert!(note.as_deref().unwrap().contains("the reverse implication"));
+    assert_eq!(heuristics, &["unresolved-alias"]);
 }
 
 /// Notation tokens with letters, as `Mathlib/Topology/Algebra/Module/LinearMap/Defs.lean`,
