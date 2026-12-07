@@ -144,9 +144,9 @@ $B sample --tier pilot $IN $RUN
 $B dry-run $IN $RUN
 ```
 
-Expected: `sample` prints JSON with `"tier": "pilot"`, `"files": 26` and at least 700 graded declarations, and freezes the sample in `runs/pilot/sample.json`. `dry-run` prints the token counter's name and the prices' date and status, then:
+Expected: `sample` prints JSON with `"tier": "pilot"`, `"files": 26` and at least 700 graded declarations (821 at `aae61ae`), and freezes the sample in `runs/pilot/sample.json`. `dry-run` prints the token counter's name and the prices' date and status, then:
 
-- a generation table with one row per arm, in launch order: `exact__deepseek-flash-1017__high__g8`, `exact__terra__none__g8`, `exact__terra__low__g8`, `exact__terra__high__g8`; its columns give requests, prompt, visible and reasoning tokens, and the dollars of each;
+- a generation table with one row per arm, in launch order: `exact__deepseek-flash-1017__high__g8`, `exact__terra__none__g8`, `exact__terra__low__g8`, `exact__terra__high__g8`; its columns give requests, prompt, visible and reasoning tokens, and the dollars of each (at `aae61ae`, 130 requests describing 956 declarations per arm);
 - a grading table, one row per stage and a total;
 - the price entry charged to each account, with its billing type;
 - the spending caps: per arm and per grading stage, its estimate, the reasoning share, the output cap, the largest request's reservation and the cap, then a `run` row;
@@ -210,7 +210,7 @@ cp runs/pilot-estimate/assumptions-measured.json benchmarks/informalizer_v4/conf
 
 `estimate` reads the pilot's journals and writes `assumptions-measured.json`: `assumptions.json` with the measured visible and reasoning tokens per generated declaration for each model and effort, the request overhead (the provider's prompt tokens per request less the same prompts counted here, never below zero), the tokens per grading request, and the flag and escalation rates. It then estimates every tier from those figures. Arms the pilot did not finish are left out. Copying the file over `config/assumptions.json` makes the next dry runs use it; the change goes into the results sent back.
 
-Expected: a table of the measured figures beside the assumed ones, then generation and grading tables for each tier, measured on the inputs and projected to all of Mathlib; `runs/pilot-estimate/estimate-tiers.json` holds the same figures. Counting the certification tier's prompts takes a while, since it runs production offline on about 250,000 declarations for each input route and group size.
+Expected: a table of the measured figures beside the assumed ones, then generation and grading tables for each tier, measured on the inputs and projected to all of Mathlib; `runs/pilot-estimate/estimate-tiers.json` holds the same figures. Counting the certification tier's prompts takes a while, since it runs production offline on about 250,000 declarations for each input route and group size: at `aae61ae`, the four pilot arms, which share one route and group size, take about 15 minutes and 7 GB of memory.
 
 ## 5. Screening
 
