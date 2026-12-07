@@ -80,7 +80,7 @@ ls "$P/lean/source/src/Init.lean" "$P/batteries/source/Batteries.lean" "$P/mathl
 
 Expected: `git clone` notes that the checkout is a detached HEAD, and `ls` lists the three files. Failure: `Remote branch ... not found` means the toolchain tag is spelled differently; check `$MATHLIB/lean-toolchain`.
 
-### 2.2 Export the exact statements (about 30 minutes, 9 GB)
+### 2.2 Export the exact statements (about 20 minutes, 9 GB)
 
 ```sh
 cd "$MATHLIB"
@@ -104,7 +104,7 @@ PARSER_DB=$(ls "$W"/parser/*/lean_explore.db | tail -n 1)
 EXACT_DB=$(ls "$W"/exact/*/lean_explore.db | tail -n 1)
 ```
 
-Expected: each run ends with `Pipeline completed successfully!`. At `aae61ae` the parser run logs `Parsed 8265 source files into 263602 declarations` for Mathlib, and the exact run logs `Fallback to reconstructed statements: 0 rows from 0 modules` and `Parsed 8265 source files into 304125 declarations`. The warnings `No sources found for physlean` (and for `flt`, `formal-conjectures` and `cslib`) are expected: those packages are not part of the benchmark.
+Expected: each run ends with `Pipeline completed successfully!`. At `aae61ae` the parser run logs `Parsed 8265 source files into 264887 declarations` for Mathlib, and the exact run logs `Fallback to reconstructed statements: 0 rows from 0 modules` and `Parsed 8265 source files into 304125 declarations`. The warnings `No sources found for physlean` (and for `flt`, `formal-conjectures` and `cslib`) are expected: those packages are not part of the benchmark.
 
 Failure: `No sources found for mathlib` followed by `No declarations extracted from any package workspace` means the parse did not run in `$W`, or `$W/lean` is not laid out as in step 2.1. A `STALE BUILD` warning, or fallback rows above zero, means part of the build does not match the checkout. Those declarations keep parser-route statements on the exact route; the benchmark records each declaration's route, so the run can go on, but the warning goes into the results sent back.
 
@@ -123,7 +123,7 @@ FINDINGS=$W/compare/mismatches
 ls "$FINDINGS" | head
 ```
 
-Expected: the dump's first line on standard error reads `DumpStatements: 567167 constants, 80 with errors` at `aae61ae`; the compare stage writes `$W/compare/metrics.json` and one JSON Lines file per category in `$FINDINGS`, eight in all, `lean-additions.jsonl` among them. At `aae61ae` the metrics count 261,240 declarations: 247,826 exact, 4,638 mismatched and 8,776 Lean additions.
+Expected: the dump's first line on standard error reads `DumpStatements: 567167 constants, 80 with errors` at `aae61ae`; the compare stage writes `$W/compare/metrics.json` and one JSON Lines file per category in `$FINDINGS`, seven in all, `lean-additions.jsonl` among them. At `aae61ae` the metrics count 262,565 declarations: 249,111 exact, 4,384 mismatched and 9,070 Lean additions.
 
 Failure: an empty or missing `$FINDINGS`.
 
@@ -144,9 +144,9 @@ $B sample --tier pilot $IN $RUN
 $B dry-run $IN $RUN
 ```
 
-Expected: `sample` prints JSON with `"tier": "pilot"`, `"files": 26` and at least 700 graded declarations (821 at `aae61ae`), and freezes the sample in `runs/pilot/sample.json`. `dry-run` prints the token counter's name and the prices' date and status, then:
+Expected: `sample` prints JSON with `"tier": "pilot"`, `"files": 26` and at least 700 graded declarations (712 at `aae61ae`), and freezes the sample in `runs/pilot/sample.json`. `dry-run` prints the token counter's name and the prices' date and status, then:
 
-- a generation table with one row per arm, in launch order: `exact__deepseek-flash-1017__high__g8`, `exact__terra__none__g8`, `exact__terra__low__g8`, `exact__terra__high__g8`; its columns give requests, prompt, visible and reasoning tokens, and the dollars of each (at `aae61ae`, 130 requests describing 956 declarations per arm);
+- a generation table with one row per arm, in launch order: `exact__deepseek-flash-1017__high__g8`, `exact__terra__none__g8`, `exact__terra__low__g8`, `exact__terra__high__g8`; its columns give requests, prompt, visible and reasoning tokens, and the dollars of each (at `aae61ae`, 112 requests describing 822 declarations per arm);
 - a grading table, one row per stage and a total;
 - the price entry charged to each account, with its billing type;
 - the spending caps: per arm and per grading stage, its estimate, the reasoning share, the output cap, the largest request's reservation and the cap, then a `run` row;
@@ -210,7 +210,7 @@ cp runs/pilot-estimate/assumptions-measured.json benchmarks/informalizer_v4/conf
 
 `estimate` reads the pilot's journals and writes `assumptions-measured.json`: `assumptions.json` with the measured visible and reasoning tokens per generated declaration for each model and effort, the request overhead (the provider's prompt tokens per request less the same prompts counted here, never below zero), the tokens per grading request, and the flag and escalation rates. It then estimates every tier from those figures. Arms the pilot did not finish are left out. Copying the file over `config/assumptions.json` makes the next dry runs use it; the change goes into the results sent back.
 
-Expected: a table of the measured figures beside the assumed ones, then generation and grading tables for each tier, measured on the inputs and projected to all of Mathlib; `runs/pilot-estimate/estimate-tiers.json` holds the same figures. Counting the certification tier's prompts takes a while, since it runs production offline on about 250,000 declarations for each input route and group size: at `aae61ae`, the four pilot arms, which share one route and group size, take about 15 minutes and 7 GB of memory.
+Expected: a table of the measured figures beside the assumed ones, then generation and grading tables for each tier, measured on the inputs and projected to all of Mathlib; `runs/pilot-estimate/estimate-tiers.json` holds the same figures. Counting the certification tier's prompts takes a while, since it runs production offline on about 250,000 declarations for each input route and group size: at `aae61ae`, the four pilot arms, which share one route and group size, take about 12 minutes and 7.5 GB of memory.
 
 ## 5. Screening
 

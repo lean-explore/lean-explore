@@ -53,17 +53,17 @@ The packet holds the exact signature, the body when the body says what the decla
 
 ## Input correctness
 
-A ground-truth comparison of parser-route statement contexts with the statements Lean exports found the parser-route input wrong for 28,454 of 247,733 compared declarations (11.49%). It found Lean additions for 3,532 (1.43%) and no difference for 215,747 (87.09%). The comparison writes one JSON line per finding and category. `--input-status` reads those files, or a folder of them, into one label per declaration:
+A ground-truth comparison of parser-route statement contexts with the statements Lean exports found the parser-route input wrong for 4,384 of 262,565 compared declarations (1.67%) at `aae61ae`. It found Lean additions for 9,070 (3.45%) and no difference for 249,111 (94.88%). The comparison writes one JSON line per finding and category. `--input-status` reads those files, or a folder of them, into one label per declaration:
 
 - `wrong`: status `mismatch` in any category.
 - `additions`: status `lean-additions` and no mismatch.
 - `exact`: a declaration of a compared module (prefix `Mathlib` by default, set with `--input-prefix`) that no findings file names.
 
-Declarations outside the compared modules leave the frame. The comparison could not place 82 stored declarations (56 with an unknown shown declaration, 26 with no environment constant); they are labelled exact, which is a small known error. The labels describe the parser build the comparison ran on. The sample stores their digest, and they have to be regenerated when the parser build changes.
+Declarations outside the compared modules leave the frame. The comparison could not place 33 stored declarations (7 with an unknown shown declaration, 26 with no environment constant); they are labelled exact, which is a small known error. The labels describe the parser build the comparison ran on. The sample stores their digest, and they have to be regenerated when the parser build changes.
 
 With labels, a declaration's stratum is its class and its label, and each label is sampled separately. The benchmark therefore measures, per model and effort, how often a wrong input yields a wrong description (the wrong rate within `wrong`) against the rate on exact inputs. Within one label every declaration has the same inclusion probability, so each label's exact Clopper-Pearson interval holds on its own.
 
-A tier may fix the number of graded declarations per label with `input_allocation`. The screening tier takes 800 wrong, 200 additions and 1,000 exact. Its overall rate is then the labels' rates weighted by their frame shares, `sum(W_h * p_h)`, and its upper bound is `sum(W_h * UB_h)` with each `UB_h` at confidence `1 - 0.05/3` (Bonferroni), which is conservative. The error bound the status certifies against takes `UB_h` on each label's wrong, undescribed and unresolved items. An arm is ruled out when any `W_h * LB_h` exceeds the target, with `LB_h` on the label's wrong and undescribed items. With zero wrong in every label the weighted bound is 0.443%, against 0.150% for a proportional sample of 2,000. In exchange the tier holds 800 wrong-input declarations: zero wrong among them gives an upper bound of 0.374%, and 10 wrong gives a 95% interval of 0.60% to 2.29%. The certification tier stays proportional, so its bound needs no weights.
+A tier may fix the number of graded declarations per label with `input_allocation`. The screening tier takes 800 wrong, 200 additions and 1,000 exact. Its overall rate is then the labels' rates weighted by their frame shares, `sum(W_h * p_h)`, and its upper bound is `sum(W_h * UB_h)` with each `UB_h` at confidence `1 - 0.05/3` (Bonferroni), which is conservative. The error bound the status certifies against takes `UB_h` on each label's wrong, undescribed and unresolved items. An arm is ruled out when any `W_h * LB_h` exceeds the target, with `LB_h` on the label's wrong and undescribed items. With zero wrong in every label the weighted bound is 0.465%, against 0.150% for a proportional sample of 2,000. In exchange the tier holds 800 wrong-input declarations: zero wrong among them gives an upper bound of 0.374%, and 10 wrong gives a 95% interval of 0.60% to 2.29%. The certification tier stays proportional, so its bound needs no weights.
 
 On exact-input declarations both routes show the same assumptions, so a difference between a `parser` arm and its `exact` twin is expected only on wrong-input declarations. The analysis compares each pair of twins within each label with the exact McNemar test, and repeats the reasoning-by-input interaction within each label. At 80% power, detecting 5% against 1% within the wrong label needs 301 paired declarations (197 if every error of the better arm is also an error of the worse one), 3% against 1% needs 831 (394), and 2% against 0.5% needs 917 (526).
 
@@ -75,7 +75,7 @@ The frame is every declaration stored in both V4 databases and in the grading re
 
 | tier | design | graded | what it can show |
 |---|---|---|---|
-| pilot | 26 whole files, at least 700 declarations | about 950 | token and cost figures, grader flag and escalation rates, gross error rates; it cannot show a low error rate, since its declarations come from 26 files (see [Statistics](#statistics)) |
+| pilot | 26 whole files, at least 700 declarations | 712 at `aae61ae` | token and cost figures, grader flag and escalation rates, gross error rates; it cannot show a low error rate, since its declarations come from 26 files (see [Statistics](#statistics)) |
 | screening | 2,000 declarations, input allocation 800 / 200 / 1,000, plus up to 50 per rare class | 2,000 in the main sample, about 2,500 with the supplement | rates per input label, paired arm comparisons, the arms worth certifying |
 | certification | proportional, looks at 32,188 (accept 0 wrong) and 57,737 (accept 1) | up to 57,737 | the 0.01% target at 95% |
 
@@ -166,11 +166,11 @@ Projection for `exact__deepseek-flash-1017__high__g8` alone, from fixture prompt
 
 | tier | generated | generation $ | of which reasoning $ | grading $ |
 |---|---|---|---|---|
-| pilot | 950 | 0.66 | 0.56 | 9.74 |
-| screening | 19,430 | 13.58 | 11.42 | 25.64 |
-| certification | 246,689 | 172.41 | 145.05 | 592.15 |
+| pilot | 950 | 0.67 | 0.56 | 9.74 |
+| screening | 19,430 | 13.67 | 11.42 | 25.64 |
+| certification | 246,689 | 173.55 | 145.05 | 592.09 |
 
-That is $0.70 per 1,000 generated declarations, and about $211 for all 302,000. Generation at $0.27 per 1,000 with reasoning would need an output price near $0.15 per million at 1,400 reasoning tokens, or about 380 reasoning tokens per declaration at the list price. The pilot's recorded usage tells the two apart. The reviewer stage, at its assumed 2,500 reasoning tokens per review, is most of the grading cost.
+That is $0.70 per 1,000 generated declarations, and about $212 for all 302,000. Generation at $0.27 per 1,000 with reasoning would need an output price near $0.15 per million at 1,400 reasoning tokens, or about 370 reasoning tokens per declaration at the list price. The pilot's recorded usage tells the two apart. The reviewer stage, at its assumed 2,500 reasoning tokens per review, is most of the grading cost.
 
 ## Reproducibility
 
@@ -182,8 +182,8 @@ Each tier has a seed. Each stratum is drawn with `random.Random(f"{seed}:{stratu
 
 The pilot measures what the estimates assume: visible and reasoning tokens per declaration for each model and effort, the plan-based provider's request overhead, the graders' flag and escalation rates, and first error rates. `estimate --measured-from RUN_ROOT` reads them from the run's journals and grading outcomes, writes a copy of `config/assumptions.json` with each measured figure in place of the assumed one, and estimates every tier from that copy. Per declaration means per generated declaration, retries included. The request overhead is the provider's prompt tokens per request less the same prompts counted with the estimate's tokenizer, never below zero. Arms stopped before they finished are left out. The copy replaces `config/assumptions.json` before screening is planned. Rates measured on a pilot are rough; a flag rate set too low makes the reviewer's cap stop grading early, and a new dry run with the measured rate raises it.
 
-At about 950 declarations the pilot can tell 1.45% from 0.10% between two arms (power 0.94 with independent errors, 0.99 with nested ones). It cannot tell 0.10% from 0.01%, which needs 10,893 paired declarations (8,783 nested) and belongs to certification. The reasoning-by-input interaction is first read in the pilot, by file and per label, and decided in screening, where 800 wrong-input declarations give the power stated under [Input correctness](#input-correctness).
+At 712 declarations the pilot can tell 1.45% from 0.10% between two arms (power 0.83 with independent errors, 0.92 with nested ones). It cannot tell 0.10% from 0.01%, which needs 10,893 paired declarations (8,783 nested) and belongs to certification. The reasoning-by-input interaction is first read in the pilot, by file and per label, and decided in screening, where 800 wrong-input declarations give the power stated under [Input correctness](#input-correctness).
 
 ## Limitations
 
-The input labels come from one comparison on one parser build, and 82 declarations it could not place are labelled exact. Token counts before a run use an open tokenizer, not each provider's; recorded usage replaces them afterwards. Grader misses are bounded by the audit and the gold set, and checked by a human only at the sample size the reviewer chooses. Plan-based usage is priced at API rates. The projection assumes full request groups.
+The input labels come from one comparison on one parser build, and 33 declarations it could not place are labelled exact. Token counts before a run use an open tokenizer, not each provider's; recorded usage replaces them afterwards. Grader misses are bounded by the audit and the gold set, and checked by a human only at the sample size the reviewer chooses. Plan-based usage is priced at API rates. The projection assumes full request groups.

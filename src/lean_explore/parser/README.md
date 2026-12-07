@@ -91,7 +91,7 @@ statement, note = contexts[0][3]  # declaration 3 of the first file
 
 The files are parsed as `parse_files` with `references=True` parses them, since references give the target of an alias; a caller that has that result already passes it as `declarations=`. With `structured=True` each value is a dict with `statement`, `note` and the parts of the statement: `namespace`, `opens`, `variables` (each with `names`, `type` and `bracket`), `included`, `source`, `confidence` (`"exact"` when Lean's rule decides every variable on the text, `"approximated"` otherwise), `heuristics` (the names of the approximations it relies on: `class-variable`, `out-param`, `definition-body`, `local-notation`, `elaborator-construct`, `unresolved-alias`), and `shown`, the file and declaration index whose statement is shown, where a file index of `len(paths)` or more is one of `context_paths`. `lean-source --statements` writes one JSON object per named declaration: `file`, `module`, `index`, `name` with its `approximate` and `low_confidence` flags, then the fields of the structured dicts, with `shown_file` and `shown_index` in place of `shown`. It takes the names of dependencies from `--known-names FILE`, one per line.
 
-On Mathlib at aae61ae (8,265 files, 286,467 statement contexts, 24 threads) with the toolchain and dependencies as context, `lean-source --statements` takes 1.9 to 2.2 s including parsing and reference resolution, and 2.8 to 3.6 s with `--derive-names` (313,630 contexts). From Python, `statement_contexts` with `declarations=` takes 3.0 to 3.1 s.
+On Mathlib at aae61ae (8,265 files, 24 threads) with the toolchain and dependencies as context, `lean-source --statements` takes 1.3 to 1.4 s including parsing and reference resolution, and 2.2 to 2.4 s with `--derive-names`. From Python, `statement_contexts` with `declarations=` takes 2.4 to 3.5 s for 286,467 contexts, and 2.6 s for 313,630 with derived names.
 
 Rust:
 
@@ -214,14 +214,14 @@ Explicit translation targets can be exact. Projection arguments to `simps` still
 | Category | Indexable | 936c059 | Default | `--derive-names` | Exact |
 |---|---|---|---|---|---|
 | declaration | 230,161 | 100.00% | 100.00% | 100.00% | 100.00% |
-| to_additive | 15,664 | 93.43% | 94.15% | 98.88% | 8.65% |
-| anonymous instance | 14,670 | 0.00% | 0.01% | 82.84% | 50.21% |
+| to_additive | 15,664 | 93.41% | 94.13% | 98.86% | 8.65% |
+| anonymous instance | 14,672 | 0.00% | 0.01% | 82.83% | 50.22% |
 | named instance | 12,176 | 100.00% | 100.00% | 100.00% | 100.00% |
 | simps | 9,728 | 9.62% | 10.36% | 76.33% | 20.23% |
-| simps! | 7,462 | 21.23% | 22.59% | 57.01% | 5.41% |
+| simps! | 7,462 | 21.23% | 22.59% | 57.04% | 5.41% |
 | reassoc | 4,139 | 88.79% | 99.81% | 99.81% | 98.07% |
 | to_dual | 2,915 | 95.99% | 95.99% | 99.35% | 20.75% |
-| other generated | 2,435 | 8.83% | 88.38% | 93.02% | 85.01% |
+| other generated | 2,433 | 8.84% | 88.57% | 93.01% | 85.00% |
 | ext | 1,678 | 89.51% | 99.76% | 99.76% | 93.56% |
 | to_fun | 453 | 11.04% | 99.78% | 99.78% | 93.16% |
 | mk_iff | 310 | 96.13% | 98.71% | 98.71% | 9.03% |
@@ -235,11 +235,11 @@ Precision with `--derive-names`, measured against the constants of the environme
 
 | Names | Exact | Approximate | Approximate, low confidence |
 |---|---|---|---|
-| anonymous instance | 7,470 / 7,470 (100.00%) | 3,973 / 4,751 (83.62%) | 873 / 2,655 (32.88%) |
-| `simps` and `simps!` | 2,460 / 2,460 (100.00%) | 4,595 / 4,713 (97.50%) | 5,174 / 7,143 (72.43%) |
-| all names | 266,664 / 266,695 (99.99%) | 25,580 / 26,680 (95.88%) | 6,089 / 9,937 (61.28%) |
+| anonymous instance | 7,470 / 7,470 (100.00%) | 3,974 / 4,778 (83.17%) | 870 / 2,628 (33.11%) |
+| `simps` and `simps!` | 2,460 / 2,460 (100.00%) | 4,595 / 4,713 (97.50%) | 5,176 / 7,145 (72.44%) |
+| all names | 266,664 / 266,695 (99.99%) | 25,578 / 26,704 (95.78%) | 6,088 / 9,912 (61.42%) |
 
-The `simps` rows include the lemmas of written projections, which are never of low confidence. All names give 97.19% recall at 98.36% precision (298,333 / 303,312); without the names of low confidence, 95.25% recall at 99.61%; exact names alone, 86.87% recall at 99.99%. Main at 936c059 gave 88.75% recall at 99.86%, and this parser without `--derive-names` gives 89.88% at 99.89%. The authored-declaration gate of `compare.py` stays exact.
+The `simps` rows include the lemmas of written projections, which are never of low confidence. All names give 97.19% recall at 98.36% precision (298,330 / 303,311); without the names of low confidence, 95.25% recall at 99.61%; exact names alone, 86.87% recall at 99.99%. Main at 936c059 gave 88.75% recall at 99.86%, and this parser without `--derive-names` gives 89.88% at 99.89%. The authored-declaration gate of `compare.py` stays exact.
 
 ### Held-out packages
 
