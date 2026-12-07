@@ -205,12 +205,13 @@ where
     | .mdata _ b | .proj _ _ b => go b (count + 1)
     | _ => count + 1
 
-/-- The constant's name, binders and type, as `#check` prints them. -/
-def signature (name : Name) : MetaM Format := do
+/-- The constant's name, binders and type, as `#check` prints them, and the positions of the
+subterms that the printer reached, by their child indices from the constant. -/
+def signature (name : Name) : MetaM (Format × (Array Nat → Bool)) := do
   let info ← getConstInfo name
   let e := Expr.const name (info.levelParams.map mkLevelParam)
-  let (stx, _) ← delabCore e (delab := delabConstWithSignature (universes := false))
-  ppTerm ⟨stx⟩
+  let (stx, infos) ← delabCore e (delab := delabConstWithSignature (universes := false))
+  return (← ppTerm ⟨stx⟩, fun path => infos.contains (SubExpr.Pos.ofArray path))
 
 /-- The value of a definition with the signature's binders as free variables: the text that
 follows `:=` in a definition that has the printed signature. -/
@@ -237,7 +238,8 @@ like its conclusion. The parts compared are the binder types and the conclusion,
 every other, with hypotheses and conclusion compared as printed; the explicit arguments of every
 application in them, such as the two sides of an equation; and any two subterms whose printed
 parts are the same terms, which finds `MeasurableSet s ↔ ∀ i, MeasurableSet s` with a different
-structure on each side. Terms that differ only in how their universe levels are written
+structure on each side. The binder type of a `fun` counts as printed where a notation shows it, as
+`⨆ i ∈ s, f i` shows `i ∈ s`. Terms that differ only in how their universe levels are written
 (`max u v` and `max v u`), by a beta reduction, or in which of two variables with one name they
 use, which their binders tell apart, state the same thing and are not counted. Two proofs count
 only when they are printed, as `⋯`, and prove the same proposition: a proof's place in a term
@@ -662,15 +664,17 @@ structure Seen where
 
 /-- The key of what the printer shows of `e`: the heads of applications and their printed
 arguments, with a placeholder for each hidden argument and proof, computed for every subterm below
-`e`. Each subterm whose key is that of an earlier, different
-subterm is visited with it as an ambiguity of kind `subterms`, once it is confirmed that the two
-print the same. Pairs whose paths are in `reported` were visited already. -/
+`e`. The binder type of a `fun` counts as printed when `reached` holds at its position, as it does
+in `⨆ i ∈ s, f i`, which shows the binder type `i ∈ s` of the `fun` that `⨆` applies to. Each
+subterm whose key is that of an earlier, different subterm is visited with it as an ambiguity of
+kind `subterms`, once it is confirmed that the two print the same. Pairs whose paths are in
+`reported` were visited already. -/
 partial def subterms (e : Expr) (path : Path) (seen : IO.Ref (Std.HashMap Expr (Array Seen)))
-    (reported : Std.HashSet (Path × Path)) (visit : Ambiguity → MetaM Unit)
-    (budget : IO.Ref Nat) : MetaM Expr := do
+    (reported : Std.HashSet (Path × Path)) (reached : Path → Bool)
+    (visit : Ambiguity → MetaM Unit) (budget : IO.Ref Nat) : MetaM Expr := do
   if (← budget.get) == 0 then return e
   budget.modify (· - 1)
-  let recur (e : Expr) (path : Path) := subterms e path seen reported visit budget
+  let recur (e : Expr) (path : Path) := subterms e path seen reported reached visit budget
   let key ← match e with
     | .app .. => do
       let f := e.getAppFn
@@ -685,10 +689,11 @@ partial def subterms (e : Expr) (path : Path) (seen : IO.Ref (Std.HashMap Expr (
         keys := keys.push (← if printed then recur args[i]! (argPath path n i) else pure hole)
       pure (mkAppN head keys)
     | .const c _ => pure (.const c [])
-    | .lam n t b bi =>
+    | .lam n t b bi => do
+      let kt ← if reached (path.push 0) then recur t (path.push 0) else pure hole
       withLocalDecl n bi t fun x => do
         let kb ← recur (b.instantiate1 x) (path.push 1)
-        return .lam n hole (kb.abstract #[x]) bi
+        return .lam n kt (kb.abstract #[x]) bi
     | .forallE n t b bi => do
       let kt ← recur t (path.push 0)
       withLocalDecl n bi t fun x => do
@@ -725,8 +730,10 @@ partial def subterms (e : Expr) (path : Path) (seen : IO.Ref (Std.HashMap Expr (
 
 /-- Visit every pair of parts of a signature that differ but print the same, each in its local
 context: binder types and the conclusion against each other, the explicit arguments of each
-application in them, and any two subterms that the printer shows alike. -/
-def forAmbiguities (type : Expr) (visit : Ambiguity → MetaM Unit) : MetaM Unit :=
+application in them, and any two subterms that the printer shows alike. `reached` tells the
+positions that the printer reached in the signature. -/
+def forAmbiguities (type : Expr) (reached : Path → Bool) (visit : Ambiguity → MetaM Unit) :
+    MetaM Unit :=
   forallTelescope type fun xs body => do
     -- The signature names binders apart, as `x✝` and `x✝¹`, but parts printed on their own
     -- would show both as `x✝`; such binders get names that stay apart.
@@ -781,7 +788,7 @@ def forAmbiguities (type : Expr) (visit : Ambiguity → MetaM Unit) : MetaM Unit
       let budget ← IO.mkRef 4000
       let reported ← reported.get
       for (path, e, _) in parts do
-        discard <| subterms e path seen reported visit budget
+        discard <| subterms e path seen reported reached visit budget
 
 /-- What tells two parts apart, for counting: `universe`, `binder_type`, `proof`, `instance`,
 `implicit`, or `notation` when they are different functions printed with one notation. -/
@@ -1056,11 +1063,12 @@ structure Found where
   notes : Array Annotation
 
 /-- Find the parts of a constant's signature that print the same, and print it again with the
-least detail that separates them, or `none` when no parts print the same. -/
-def disambiguate (name : Name) : MetaM (Option Disambiguated) := do
+least detail that separates them, or `none` when no parts print the same. `reached` tells the
+positions that the printer reached in the signature. -/
+def disambiguate (name : Name) (reached : Path → Bool) : MetaM (Option Disambiguated) := do
   let info ← getConstInfo name
   let found ← IO.mkRef (#[] : Array Found)
-  forAmbiguities info.type fun a => do
+  forAmbiguities info.type reached fun a => do
     let (level, notes) ← chooseLevel a
     let causes := a.differences.foldl (fun acc d => acc ++ causesOf d) (← termCauses a)
     found.modify (·.push
@@ -1078,7 +1086,7 @@ def disambiguate (name : Name) : MetaM (Option Disambiguated) := do
   -- The annotations of all pairs together must still separate each pair.
   let allApart (notes : Array Annotation) (explicit : Bool) : MetaM Bool := do
     let apart ← IO.mkRef true
-    forAmbiguities info.type fun a => do
+    forAmbiguities info.type reached fun a => do
       unless ← separated a notes explicit do apart.set false
     apart.get
   let (outerNotes, outerLevel) := combine outer
@@ -1232,6 +1240,13 @@ def attempt (env : Environment) (stage : String) (x : MetaM Format) :
   catch e =>
     return .error { stage, message := toString e }
 
+/-- Run a step that returns more than a text, turning any failure into a recorded error. -/
+def attemptValue (env : Environment) (stage : String) (x : MetaM α) : IO (Except Step α) := do
+  try
+    return .ok (← runMetaValue env x)
+  catch e =>
+    return .error { stage, message := toString e }
+
 /-- The line of one constant, and whether any step failed. Its text is printed in `printEnv`,
 which may have scoped notation active. -/
 def exportConstant (env printEnv : Environment) (scopedNames : NameSet) (module name : Name)
@@ -1250,12 +1265,14 @@ def exportConstant (env printEnv : Environment) (scopedNames : NameSet) (module 
     if let some doc ← findDocString? env name then
       fields := fields ++ [("doc", toJson doc)]
   catch e => errors := errors.push { stage := "doc", message := toString e }
-  match ← attempt printEnv "signature" (signature name) with
-  | .ok plain =>
+  match ← attemptValue printEnv "signature" (signature name) with
+  | .ok (printed, reached) =>
+    let plain := printed.pretty width
     let mut text := plain
     if ranges.isSome && !isPrivateName name && !name.isInternal then
       try
-        if let some found ← runMetaValue printEnv (disambiguate name) ambiguityHeartbeats then
+        if let some found ← runMetaValue printEnv (disambiguate name reached)
+            ambiguityHeartbeats then
           text := found.text.pretty width
           fields := fields ++ [("signature_plain", toJson (capped plain signatureCharacters).1),
             ("ambiguity", toJson found.kinds), ("ambiguity_causes", toJson found.causes),

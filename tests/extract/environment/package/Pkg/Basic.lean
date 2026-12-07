@@ -113,6 +113,10 @@ def half (n : Nat) [Pos n] : Nat := n / 2
 
 theorem half_proofs (n : Nat) (h₁ h₂ : Pos n) : @half n h₁ = @half n h₂ := rfl
 
+set_option linter.unusedVariables false in
+theorem sigma_domain (h : ([] : List Nat).length = 0) :
+    ((i : Fin ([] : List Int).length) × Fin i.val) = ((i : Fin 0) × Fin i.val) := rfl
+
 private theorem hidden : True := trivial
 
 end Pkg

@@ -52,6 +52,7 @@ INDEXED = {
     "Pkg.Pos",
     "Pkg.half",
     "Pkg.half_proofs",
+    "Pkg.sigma_domain",
 }
 """The constants of the fixture package that are indexed."""
 
@@ -165,6 +166,17 @@ class TestReadStatementExport:
                 "(h : ⟪n⟫ = n) : ⟪n⟫ = n",
                 "Pkg.seen (fun (k : Nat) => "
                 "@HAdd.hAdd Nat Nat Nat (@instHAdd Nat instAddNat) k k) n = n",
+            ),
+            (
+                "Pkg.sigma_domain",
+                ("subterms",),
+                "type_ascription",
+                "(h : [].length = 0) :\n"
+                "  ((i : Fin [].length) × Fin (↑i : Nat)) = "
+                "((i : Fin 0) × Fin (↑i : Nat))",
+                "(h : ([] : List Nat).length = 0) :\n"
+                "  ((i : Fin ([] : List Int).length) × Fin (↑i : Nat)) = "
+                "((i : Fin 0) × Fin (↑i : Nat))",
             ),
         ],
     )
