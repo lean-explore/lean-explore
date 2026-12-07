@@ -350,7 +350,7 @@ The first line describes the export. Each further line is one constant: its kind
 
 Lean's printer leaves out implicit and instance arguments, universe levels and the binder types of `fun`, and notation can make two functions look the same. Two different terms can then print alike: `MonCat.mul_of` reads `a * b = a * b` with a different multiplication on each side, and a theorem can show a hypothesis that reads exactly like its conclusion. A model shown such a statement describes a triviality.
 
-The exporter looks for this on the elaborated term. It compares the hypotheses and the conclusion of each signature as printed, the binder types, the explicit arguments of each application, such as the two sides of an equation, and any two subterms whose visible parts agree. A proof is never a difference, since two proofs of one proposition are equal. When two different terms print alike, the signature is printed again with the least detail that tells them apart, trying in order:
+The exporter looks for this on the elaborated term. It compares the hypotheses and the conclusion of each signature as printed, the binder types, the explicit arguments of each application, such as the two sides of an equation, and any two subterms whose visible parts agree. A proof is never a difference, since two proofs of one proposition are equal. Neither is a difference in how universe levels are written, as in `max u v + 1` and `max (u + 1) (v + 1)`, a beta reduction, or which of two variables of one name a term uses, since the binder in scope says which. When two different terms print alike, the signature is printed again with the least detail that tells them apart, trying in order:
 
 | Level | Detail added | Printed first | Printed again |
 | --- | --- | --- | --- |

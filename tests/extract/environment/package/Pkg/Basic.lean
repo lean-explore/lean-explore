@@ -87,6 +87,13 @@ macro_rules
 
 theorem seen_id (n : Nat) (h : seen (fun k => k) n = n) : seen id n = n := h
 
+set_option linter.unusedVariables false in
+theorem levels_same.{u, v} (α : Sort u) (β : Sort v) :
+    @Eq PUnit.{max u v + 1} PUnit.unit.{max u v + 1} PUnit.unit.{max (u + 1) (v + 1)} := rfl
+
+theorem shadowed (n : Nat) (h : (0 : Fin (n + 1)) = 0) (_ : ∀ n : Nat, (0 : Fin (n + 1)) = 0) :
+    (0 : Fin (n + 1)) = 0 := h
+
 private theorem hidden : True := trivial
 
 end Pkg

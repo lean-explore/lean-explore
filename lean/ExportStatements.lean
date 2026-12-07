@@ -237,9 +237,11 @@ like its conclusion. The parts compared are the binder types and the conclusion,
 every other, with hypotheses and conclusion compared as printed; the explicit arguments of every
 application in them, such as the two sides of an equation; and any two subterms whose printed
 parts are the same terms, which finds `MeasurableSet s ↔ ∀ i, MeasurableSet s` with a different
-structure on each side. When two parts differ but print the same, the signature is printed again
-with the least detail that separates them, tried in this order, and showing one of several
-differences when that is enough:
+structure on each side. Terms that differ only in how their universe levels are written
+(`max u v` and `max v u`), by a beta reduction, or in which of two variables with one name they
+use, which their binders tell apart, state the same thing and are not counted. When two parts
+differ but print the same, the signature is printed again with the least detail that separates
+them, tried in this order, and showing one of several differences when that is enough:
 - `universe_or_binder`: only the universe levels or `fun` binder types that differ;
 - `type_ascription`: each part with its type, `(a * b : ↑(MonCat.of A)) = (a * b : A)`, when
   the types print differently;
@@ -362,15 +364,38 @@ def headPath (path : Path) (n : Nat) : Path := Id.run do
     p := p.push 0
   return p
 
-/-- The differences between two terms, found by walking both in step. A proof is never a
-difference, since any two proofs of one proposition are equal, and neither are two local
-variables reached without a hidden step, which the signature names apart. -/
+/-- Whether two terms are the same up to beta reduction, metadata and the way their universe
+levels are written: `max u v` and `max v u` are one level. Such terms state the same thing,
+although the printer can show them differently. -/
+partial def sameTerm (a b : Expr) : Bool :=
+  a == b ||
+    match a.consumeMData.headBeta, b.consumeMData.headBeta with
+    | .app f x, .app g y => sameTerm f g && sameTerm x y
+    | .const n us, .const m vs =>
+      n == m && us.length == vs.length && (us.zip vs).all fun (u, v) => u.isEquiv v
+    | .sort u, .sort v => u.isEquiv v
+    | .lam _ t body _, .lam _ t' body' _ | .forallE _ t body _, .forallE _ t' body' _ =>
+      sameTerm t t' && sameTerm body body'
+    | .letE _ t v body _, .letE _ t' v' body' _ =>
+      sameTerm t t' && sameTerm v v' && sameTerm body body'
+    | .proj s i x, .proj s' i' y => s == s' && i == i' && sameTerm x y
+    | x, y => x == y
+
+/-- The name a local variable is printed with. -/
+def userName (e : Expr) : MetaM Name := do
+  return (← e.fvarId!.getDecl).userName
+
+/-- The differences between two terms, found by walking both in step. Two terms that are the
+same up to `sameTerm` do not differ. A proof is never a difference, since any two proofs of one
+proposition are equal, and neither are two local variables reached without a hidden step, which
+the signature names apart, or two with the same name, which their binders tell apart. -/
 partial def differences (a b : Expr) (pa pb : Path) (hidden : Array Hidden) :
     MetaM (Array Difference) := do
-  if a == b then return #[]
+  if sameTerm a b then return #[]
+  if a.isFVar && b.isFVar then
+    if hidden.isEmpty || (← userName a) == (← userName b) then return #[]
   if ← proofTerm a then return #[]
   let here : MetaM (Array Difference) := do
-    if hidden.isEmpty && a.isFVar && b.isFVar then return #[]
     let typed ← if hidden.any (!·.binder) then pure false else typesDiffer a b
     let env ← getEnv
     let instanceApp (e : Expr) := e.isApp && e.getAppFn.isConst &&
@@ -394,15 +419,16 @@ partial def differences (a b : Expr) (pa pb : Path) (hidden : Array Hidden) :
     let mut found : Array Difference := #[]
     -- Other universe levels of the head usually follow from other arguments, which then
     -- tell the terms apart by themselves.
-    if fa != fb && (List.range n).all (fun i => xs[i]! == ys[i]!) then
+    let same := (List.range n).map fun i => sameTerm xs[i]! ys[i]!
+    if !sameTerm fa fb && same.all id then
       found := found.push
         { left := headPath pa n, right := headPath pb n, hidden, levels := true,
           typesDiffer := false }
     let hiddenArg := (List.range n).any fun i =>
-      !(xs[i]! == ys[i]!) && !((params[i]?.map (·.2.isExplicit)).getD true)
+      !same[i]! && !((params[i]?.map (·.2.isExplicit)).getD true)
     let typed ← if hiddenArg && !hidden.any (!·.binder) then typesDiffer a b else pure false
     for i in [0:n] do
-      if xs[i]! == ys[i]! then continue
+      if same[i]! then continue
       let (name, info) := params[i]?.getD (.anonymous, .default)
       let la := argPath pa n i
       let lb := argPath pb n i
@@ -537,7 +563,7 @@ def headWord (e : Expr) : String :=
 but print the same. They are printed only when their skeletons agree. -/
 def comparePair (kind : String) (a b : Expr) (pa pb : Path)
     (cache : IO.Ref (Std.HashMap Expr Expr)) (visit : Ambiguity → MetaM Unit) : MetaM Unit := do
-  if a == b then return
+  if sameTerm a b then return
   if (← skeleton a cache) != (← skeleton b cache) then return
   if (← printTerm a {}) != (← printTerm b {}) then return
   let diffs ← hiddenDifferences a b pa pb
@@ -690,7 +716,7 @@ def forAmbiguities (type : Expr) (visit : Ambiguity → MetaM Unit) : MetaM Unit
             comparePair "binder_types" ei ej pi pj cache record
             continue
           let kind := if j == last then "hypothesis_conclusion" else "hypotheses"
-          if ei == ej || headWord ei != headWord ej then continue
+          if sameTerm ei ej || headWord ei != headWord ej then continue
           if (← text i) != (← text j) then continue
           let diffs ← hiddenDifferences ei ej pi pj
           unless diffs.isEmpty do

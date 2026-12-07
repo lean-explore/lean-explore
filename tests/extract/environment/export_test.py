@@ -44,6 +44,8 @@ INDEXED = {
     "Pkg.«term⟪_⟫»",
     "Pkg.unexpandSeen",
     "Pkg.seen_id",
+    "Pkg.levels_same",
+    "Pkg.shadowed",
 }
 """The constants of the fixture package that are indexed."""
 
@@ -152,16 +154,33 @@ class TestReadStatementExport:
         assert found.signature is not None
         assert found.signature.endswith(shown)
 
-    def test_reflexivity_is_not_ambiguous(self):
-        """Two sides that are the same term are left as printed."""
+    @pytest.mark.parametrize(
+        ("name", "signature"),
+        [
+            ("Pkg.refl_ok", "Pkg.refl_ok (n : Nat) : n = n"),
+            (
+                "Pkg.levels_same",
+                "Pkg.levels_same (α : Sort u) (β : Sort v) : PUnit.unit = PUnit.unit",
+            ),
+            (
+                "Pkg.shadowed",
+                "Pkg.shadowed (n : Nat) (h : 0 = 0) : (∀ (n : Nat), 0 = 0) → 0 = 0",
+            ),
+        ],
+    )
+    def test_same_terms_are_not_ambiguous(self, name, signature):
+        """Parts that are the same term are left as printed.
+
+        So are parts whose universe levels are written differently, as
+        ``max u v + 1`` and ``max (u + 1) (v + 1)``, and parts that use
+        different variables of one name, as the numerals of ``Fin (n + 1)``
+        inside and outside ``∀ n``.
+        """
         export = read_statement_export(EXPORT, include_pkg)
         by_name = {c.name: c for c in export.constants}
 
-        refl = by_name["Pkg.refl_ok"]
-        assert (refl.signature, refl.disambiguation) == (
-            "Pkg.refl_ok (n : Nat) : n = n",
-            None,
-        )
+        found = by_name[name]
+        assert (found.signature, found.disambiguation) == (signature, None)
         assert export.duplicates_dropped == 0
 
     def test_other_packages_are_left_out(self, tmp_path):
