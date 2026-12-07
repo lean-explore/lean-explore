@@ -327,3 +327,60 @@ def pointedSub (X : Subtype IsPos) : Pointed X where
     ));
     assert_eq!(names, [exact("pointedSub_P_coe")]);
 }
+
+#[test]
+fn an_applied_local_may_be_coerced_to_a_structure_built_with_its_constructor() {
+    // Where `f n` is not of the projection's type, Lean coerces it, and the coercion's
+    // instance may unfold to `Subtype.mk`; `g` alone is taken as it is.
+    let names = simps_confidence(&format!(
+        "{PRELUDE}
+@[simps]
+def viaLocal (f : Nat → Nat) : Nat ≃ Subtype IsPos where
+  toFun := fun n => f n
+  invFun n := n.val
+  left_inv _ := Eq.refl _
+  right_inv _ := Eq.refl _
+
+@[simps]
+def viaBare (g : Nat → Subtype IsPos) : Nat ≃ Subtype IsPos where
+  toFun := g
+  invFun n := n.val
+  left_inv _ := Eq.refl _
+  right_inv _ := Eq.refl _
+"
+    ));
+    let named = |name: &str, approximate: bool, low: bool| (name.to_string(), approximate, low);
+    assert_eq!(
+        names,
+        [
+            named("viaLocal_apply", true, true),
+            named("viaLocal_symm_apply", false, false),
+            named("viaBare_apply", false, false),
+            named("viaBare_symm_apply", false, false),
+        ]
+    );
+}
+
+#[test]
+fn a_composition_is_headed_by_its_operator() {
+    // `simps!` unfolds `Function.comp`; whether the result is a constructor is not known.
+    let names = simps_confidence(&format!(
+        "{PRELUDE}
+def Function.comp (f : β → γ) (g : α → β) : α → γ := fun x => f (g x)
+
+infixr:90 \" ∘ \" => Function.comp
+
+@[simps!]
+def viaComp (f : Nat → Subtype IsPos) (g : Nat → Nat) : Nat ≃ Subtype IsPos where
+  toFun := f ∘ g
+  invFun n := n.val
+  left_inv _ := Eq.refl _
+  right_inv _ := Eq.refl _
+"
+    ));
+    let apply: Vec<_> = names
+        .iter()
+        .filter(|(name, _, _)| name.starts_with("viaComp_apply"))
+        .collect();
+    assert!(!apply.is_empty() && apply.iter().all(|(_, approximate, _)| *approximate));
+}

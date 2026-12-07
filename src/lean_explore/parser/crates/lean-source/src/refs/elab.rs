@@ -8,7 +8,7 @@
 //! resolution, unfolding or a coercion it does not know could decide is marked uncertain.
 
 use super::term::{Binder, LocalInfo, Reader, Syn, SynArg, Template};
-use super::tokens::{Token, flatten, plain_names, tokenize_terms};
+use super::tokens::{Token, flatten, mentioned_names, tokenize_terms};
 use super::walk::Lookup;
 use super::{Project, Site, slice};
 use crate::scan::DeclKind;
@@ -34,6 +34,43 @@ const BINARY_OPERATORS: [&str; 6] = [
     "HAppend.hAppend",
 ];
 
+/// The operators whose notation goes through `binop%`, `binop_lazy%`, `unop%`, `leftact%` or
+/// `rightact%`. Lean elaborates their numeral operands without an expected type, so the
+/// `OfNat` instance of each waits for a later synthesis step.
+const OPERATOR_TREES: [&str; 15] = [
+    "HAdd.hAdd",
+    "HSub.hSub",
+    "HMul.hMul",
+    "HDiv.hDiv",
+    "HMod.hMod",
+    "HAppend.hAppend",
+    "HAnd.hAnd",
+    "HOr.hOr",
+    "HXor.hXor",
+    "HOrElse.hOrElse",
+    "HAndThen.hAndThen",
+    "SProd.sprod",
+    "Neg.neg",
+    "HPow.hPow",
+    "HSMul.hSMul",
+];
+
+/// The relations whose notation goes through `binrel%` or `binrel_no_prop%`, which
+/// synthesizes the instances its operands wait for once their types are known.
+const RELATIONS: [&str; 11] = [
+    "LE.le",
+    "GE.ge",
+    "LT.lt",
+    "GT.gt",
+    "Eq",
+    "Ne",
+    "BEq.beq",
+    "bne",
+    "ValuativeRel.vle",
+    "ValuativeRel.vlt",
+    "ValuativeRel.veq",
+];
+
 /// Wrappers of a parameter's type that do not change what it is.
 const TYPE_WRAPPERS: [&str; 4] = ["outParam", "semiOutParam", "optParam", "autoParam"];
 
@@ -56,6 +93,8 @@ pub struct Sig<'a> {
     pub subobject: Option<bool>,
     /// The value of a short definition, which `whnf` would unfold to.
     pub value: Option<Syn<'a>>,
+    /// Whether reading the value guessed, so that it may unfold to something else.
+    pub value_uncertain: bool,
     /// Whether reading the binders and type of the declaration itself guessed or stopped
     /// short.
     pub uncertain: bool,
@@ -72,6 +111,8 @@ pub struct Facts<'a> {
     pub coe_sort: HashMap<&'a str, &'a str>,
     /// The structures with a `CoeSort` instance whose function is not read.
     pub coe_sort_unread: HashSet<&'a str>,
+    /// The structures with a `CoeOut` instance, through which a coercion to a type may go.
+    pub coe_out: HashSet<&'a str>,
     /// Per structure that `to_additive` or `to_dual` translates and that has no coercion
     /// facts of its own, its source.
     pub translated: HashMap<&'a str, &'a str>,
@@ -485,10 +526,15 @@ impl<'n, 'a> Naming<'n, 'a> {
         // A binder of the declaration hides the section variable of the same name.
         let head_name = head.name.as_deref().unwrap_or("");
         let own = own_binder_names(&head_tokens, header_start(&head_tokens, head_name));
+        // A name that the value or the fields bind, as `s` in `∀ s : Set α, p s`, is not
+        // the section variable of that name there; where it is used besides is not known.
+        let bound = bound_names(&body_tokens);
+        let first = |t: &Token<'_>| t.text.split('.').next().unwrap_or("").to_string();
+        let shadowed = |t: &Token<'_>| t.is_identifier && bound.contains(first(t).as_str());
         let mentioned: Vec<Token<'_>> = head_tokens
             .iter()
-            .chain(&body_tokens)
-            .filter(|t| !t.is_identifier || !own.contains(t.text.split('.').next().unwrap_or("")))
+            .chain(body_tokens.iter().filter(|t| !shadowed(t)))
+            .filter(|t| !t.is_identifier || !own.contains(first(t).as_str()))
             .cloned()
             .collect();
         let included = included_variables(scope, &mentioned);
@@ -615,10 +661,12 @@ impl<'n, 'a> Naming<'n, 'a> {
             {
                 reader.set_tokens(&body_tokens);
                 reader.pos = 1;
+                reader.uncertain = false;
                 Some(reader.span(body_tokens.len()))
             }
             _ => None,
         };
+        let value_uncertain = value.is_some() && reader.uncertain;
         let subobject = match (decl.kind, decl.parent) {
             (DeclKind::ParentProjection, Some(parent)) => {
                 let first = parsed.decls[parent as usize + 1..]
@@ -630,11 +678,24 @@ impl<'n, 'a> Naming<'n, 'a> {
             }
             _ => None,
         };
+        // A parameter written without a type is a type when another parameter has it as its
+        // type, as `α` in `{α} (a : α)`: Lean infers `Sort u` for it.
+        let as_types: HashSet<u32> = params
+            .iter()
+            .filter_map(|local| match reader.arena[*local as usize].ty.as_ref() {
+                Some(Syn::Local(other)) => Some(*other),
+                Some(Syn::App(head, _)) => match &**head {
+                    Syn::Local(other) => Some(*other),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
         let type_former = params
             .iter()
-            .map(|local| {
-                let ty = reader.arena[*local as usize].ty.as_ref();
-                ty.is_some_and(|ty| self.is_type_former(ty))
+            .map(|local| match reader.arena[*local as usize].ty.as_ref() {
+                Some(ty) => self.is_type_former(ty),
+                None => as_types.contains(local),
             })
             .collect();
         Some(Sig {
@@ -645,13 +706,15 @@ impl<'n, 'a> Naming<'n, 'a> {
             doubtful,
             subobject,
             value,
+            value_uncertain,
             uncertain,
         })
     }
 }
 
-/// Where a signature's binders start: after the declaration's name, or after the keyword
-/// and a `(priority := n)` of an anonymous instance.
+/// Where a signature's binders start: after the declaration's name and its universe
+/// parameters `.{u, v}`, or after the keyword and a `(priority := n)` of an anonymous
+/// instance.
 pub fn header_start(tokens: &[Token<'_>], name: &str) -> usize {
     let is_name = |token: &Token<'_>| {
         token.is_identifier && !name.is_empty() && {
@@ -660,7 +723,17 @@ pub fn header_start(tokens: &[Token<'_>], name: &str) -> usize {
         }
     };
     if let Some(index) = tokens.iter().position(is_name) {
-        return index + 1;
+        let after = index + 1;
+        if tokens
+            .get(after)
+            .is_some_and(|t| !t.is_identifier && t.text == ".{")
+            && let Some(close) = tokens[after..]
+                .iter()
+                .position(|t| !t.is_identifier && t.text == "}")
+        {
+            return after + close + 1;
+        }
+        return after;
     }
     let mut index = usize::from(tokens.first().is_some_and(|t| t.is_identifier));
     // `(priority := n)` and `(name := n)` are options, not binders.
@@ -683,6 +756,59 @@ pub fn header_start(tokens: &[Token<'_>], name: &str) -> usize {
         }
     }
     index
+}
+
+/// The names that binder notation binds in a term, as `∀ x y, p`, `fun ⟨a, b⟩ ↦ e` or
+/// `∃ (n : ℕ) (h : 0 < n), p` do, and set-builder notation `{x | p}`.
+fn bound_names<'t>(tokens: &'t [Token<'_>]) -> HashSet<&'t str> {
+    const HEADS: [&str; 18] = [
+        "∀", "forall", "Π", "∃", "∃!", "exists", "fun", "λ", "Σ", "Σ'", "∑", "∏", "⋃", "⋂", "⨆",
+        "⨅", "∑'", "∏'",
+    ];
+    let mut bound = HashSet::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        let set_builder = !token.is_identifier
+            && token.text == "{"
+            && tokens[index + 1..]
+                .iter()
+                .take(4)
+                .any(|t| !t.is_identifier && matches!(&*t.text, "|" | "//"));
+        if !HEADS.contains(&&*token.text) && !set_builder {
+            index += 1;
+            continue;
+        }
+        // Names up to the end of the binders, outside the types written after `:`.
+        let mut depth = 0usize;
+        let mut typed_at: Option<usize> = None;
+        index += 1;
+        while index < tokens.len() {
+            let token = &tokens[index];
+            match (token.is_identifier, &*token.text) {
+                (false, "(" | "[" | "{" | "⟨" | "⦃") => depth += 1,
+                (false, ")" | "]" | "}" | "⟩" | "⦄") => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    if typed_at.is_some_and(|at| at > depth) {
+                        typed_at = None;
+                    }
+                }
+                (false, "," | "=>" | "↦" | "|" | "//") if depth == 0 => break,
+                (false, ":") => typed_at = Some(typed_at.map_or(depth, |at| at.min(depth))),
+                // A binder predicate, as `∈ s` in `∀ x ∈ s, p`, names no binder.
+                (false, text) if depth == 0 && text != "_" => typed_at = Some(0),
+                (true, name) if typed_at.is_none() && !token.after_dot => {
+                    bound.insert(name);
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+    bound
 }
 
 /// The names that the bracketed binders of a signature bind, from `start` up to the type.
@@ -748,7 +874,7 @@ pub fn included_variables<'s>(
             continue;
         }
         let mut names = Vec::new();
-        plain_names(&variables[index].type_items, &mut names);
+        mentioned_names(&variables[index].type_items, &mut names);
         waiting.extend(names);
     }
     let mut found = Vec::new();
@@ -761,7 +887,7 @@ pub fn included_variables<'s>(
             .collect();
         let instance = variable.is_instance && names.is_empty() && {
             let mut mentioned = Vec::new();
-            plain_names(&variable.type_items, &mut mentioned);
+            mentioned_names(&variable.type_items, &mut mentioned);
             let mentioned: Vec<&str> = mentioned
                 .into_iter()
                 .filter(|n| by_name.contains_key(n))
@@ -799,7 +925,7 @@ fn may_include_more(scope: &super::scopes::Scope<'_>, included: &[(usize, Vec<&s
     let is_type = |index: usize| {
         let variable = &variables[index];
         let mut names = Vec::new();
-        plain_names(&variable.type_items, &mut names);
+        mentioned_names(&variable.type_items, &mut names);
         variable.opening == "(" || names.iter().any(|name| matches!(*name, "Type" | "Sort"))
     };
     variables.iter().enumerate().any(|(index, variable)| {
@@ -807,7 +933,7 @@ fn may_include_more(scope: &super::scopes::Scope<'_>, included: &[(usize, Vec<&s
             return false;
         }
         let mut names = Vec::new();
-        plain_names(&variable.type_items, &mut names);
+        mentioned_names(&variable.type_items, &mut names);
         let mentioned: Vec<&str> = names
             .into_iter()
             .filter(|name| by_name.contains_key(name))
@@ -830,9 +956,27 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
             uncertain: false,
             wild_guess: false,
             requirements: Vec::new(),
+            pending: Vec::new(),
             origin: 0,
+            scope: Vec::new(),
+            settling: 0,
+            exposing: 0,
             recording: true,
             depth: 0,
+        }
+    }
+
+    /// Records a numeral of type `ty` whose type Lean did not know when it elaborated it.
+    fn leave_pending(&mut self, ty: Option<Term<'a>>, operand: bool) {
+        if self.recording {
+            self.pending.push(Pending {
+                origin: self.origin,
+                scope: self.scope.clone(),
+                ty: ty.unwrap_or(Term::Unknown),
+                operand,
+                settled: self.settling > 0,
+                exposed: self.exposing > 0,
+            });
         }
     }
 
@@ -1032,7 +1176,14 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                 (pi, Some(Term::Sort(1)))
             }
             Syn::Sort(level) => (Term::Sort(*level), Some(Term::Sort(1))),
-            Syn::Num => self.numeral(expected),
+            Syn::Num => {
+                let known = expected.is_some_and(|e| is_known(&self.zonk(e)));
+                let (value, ty) = self.numeral(expected);
+                if !known {
+                    self.leave_pending(ty.clone(), false);
+                }
+                (value, ty)
+            }
             Syn::Lit => (Term::Lit, None),
             Syn::Coe(inner) => {
                 let (value, ty) = self.elab(inner, frame, None);
@@ -1131,7 +1282,18 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                 fresh
             }
         };
-        let (body, body_type) = self.elab(body, frame, None);
+        let own = frame.sig.is_none();
+        if own {
+            self.scope.push(bound);
+        }
+        // The body of a `Π` is a type, coerced to one as Lean does.
+        let (body, body_type) = match is_pi {
+            true => (self.elab_type(body, frame), None),
+            false => self.elab(body, frame, None),
+        };
+        if own {
+            self.scope.pop();
+        }
         let domain = Box::new(domain.unwrap_or(Term::Unknown));
         match is_pi {
             true => (Term::Pi(bound, domain, Box::new(body)), Some(Term::Sort(1))),
@@ -1142,9 +1304,18 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
         }
     }
 
-    /// A numeral of the expected type, or of `ℕ` when that is unknown.
+    /// A numeral of the expected type, or of `ℕ` when that could not be read. A type that
+    /// is still a metavariable stays one: `elabType` applies no default instance, so the
+    /// `OfNat` instance is left unsolved.
     fn numeral(&mut self, expected: Option<&Term<'a>>) -> (Term<'a>, Option<Term<'a>>) {
         let expected = expected.map(|e| self.zonk(e));
+        if let (Some(Term::Meta(meta)), Some(of_nat)) =
+            (&expected, self.naming.constant("OfNat.ofNat"))
+        {
+            let ty = Term::Meta(*meta);
+            let term = Term::App(of_nat, vec![ty.clone(), Term::Lit, Term::Unknown]);
+            return (term, Some(ty));
+        }
         // A type that could not be read is not the default `ℕ`.
         if matches!(expected, None | Some(Term::Unknown)) {
             self.uncertain = true;
@@ -1221,7 +1392,7 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
             }
             _ => {
                 let (value, ty) = self.elab(head, frame, None);
-                self.apply_more(value, ty, inputs(), frame, expected)
+                self.apply_more(value, ty, inputs(), frame, expected, false)
             }
         }
     }
@@ -1299,7 +1470,10 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
             return (Term::Unknown, None);
         }
         self.depth += 1;
+        let relation = u32::from(RELATIONS.contains(&name));
+        self.settling += relation;
         let result = self.apply_sig_within(name, sig, receiver, inputs, frame, expected, explicit);
+        self.settling -= relation;
         self.depth -= 1;
         result
     }
@@ -1355,7 +1529,13 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                 continue;
             }
             match positional.next() {
-                Some(input) if input.is_numeral() => numerals.push(k),
+                Some(input) if input.is_numeral() => {
+                    // Lean elaborates arguments in order, so the arguments after a numeral
+                    // do not fix its type in time for its `OfNat` instance.
+                    let ty = self.param_type(&sig, k, &mut own);
+                    let known = ty.is_some_and(|ty| is_known(&self.zonk(&ty)));
+                    numerals.push((k, known));
+                }
                 Some(input) => self.assign_input(k, base, &sig, &mut own, input, frame),
                 None => {
                     cut = k;
@@ -1371,10 +1551,14 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                 self.uncertain = true;
             }
         }
-        for k in numerals {
+        let operator = OPERATOR_TREES.contains(&name);
+        for (k, known) in numerals {
             let ty = self.param_type(&sig, k, &mut own);
             let (value, found) = self.numeral(ty.as_ref());
             self.unify(&Term::Meta(base + k as u32), &value);
+            if operator || !known {
+                self.leave_pending(found.clone(), operator);
+            }
             if let (Some(ty), Some(found)) = (ty, found) {
                 self.unify(&ty, &found);
             }
@@ -1409,7 +1593,7 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                     Input::Value(name, value, ty) => Input::Value(*name, value.clone(), ty.clone()),
                 })
                 .collect();
-            return self.apply_more(term, ty, rest, frame, expected);
+            return self.apply_more(term, ty, rest, frame, expected, operator);
         }
         if let (Some(expected), Some(ty)) = (expected, &ty) {
             self.unify(expected, ty);
@@ -1455,7 +1639,11 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
         let (value, ty) = match input {
             Input::Syntax(arg) => {
                 let expected = self.param_type(sig, k, own);
-                self.elab(&arg.value, frame, expected.as_ref())
+                let exposing = u32::from(depended_on(sig, k));
+                self.exposing += exposing;
+                let result = self.elab(&arg.value, frame, expected.as_ref());
+                self.exposing -= exposing;
+                result
             }
             Input::Value(_, value, ty) => (value.clone(), ty.clone()),
         };
@@ -1493,7 +1681,9 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
         }
     }
 
-    /// Applies a value to further arguments, through its function type.
+    /// Applies a value to further arguments, through its function type. With `operator`,
+    /// the value is an operator of a `binop%` tree, whose numeral operands Lean elaborates
+    /// without an expected type.
     fn apply_more(
         &mut self,
         head: Term<'a>,
@@ -1501,6 +1691,7 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
         inputs: Vec<Input<'_, 'a>>,
         frame: &mut Frame<'_, 'a>,
         expected: Option<&Term<'a>>,
+        operator: bool,
     ) -> (Term<'a>, Option<Term<'a>>) {
         let mut head = head;
         let mut ty = ty;
@@ -1508,21 +1699,28 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
         let mut index = 0;
         let mut coerced = false;
         // Numerals wait for the other arguments to fix their type, as Lean's do.
-        let mut numerals: Vec<(u32, Term<'a>)> = Vec::new();
+        let mut numerals: Vec<(u32, Term<'a>, bool)> = Vec::new();
         while index < inputs.len() {
             let input = &inputs[index];
             let current = ty.as_ref().map(|ty| self.zonk(ty));
             match current {
                 Some(Term::Pi(local, domain, body)) if input.is_numeral() => {
                     let meta = self.new_meta();
-                    numerals.push((meta, *domain));
+                    let known = is_known(&self.zonk(&domain));
+                    numerals.push((meta, *domain, known));
                     ty = Some(body.replace(local, &Term::Meta(meta)));
                     extra.push(Term::Meta(meta));
                     index += 1;
                 }
                 Some(Term::Pi(local, domain, body)) => {
                     let (value, found) = match input {
-                        Input::Syntax(arg) => self.elab(&arg.value, frame, Some(&domain)),
+                        Input::Syntax(arg) => {
+                            let exposing = u32::from(body.mentions(local));
+                            self.exposing += exposing;
+                            let result = self.elab(&arg.value, frame, Some(&domain));
+                            self.exposing -= exposing;
+                            result
+                        }
                         Input::Value(_, value, ty) => (value.clone(), ty.clone()),
                     };
                     if *domain == Term::Unknown
@@ -1561,9 +1759,12 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                 }
             }
         }
-        for (meta, domain) in numerals {
+        for (meta, domain, known) in numerals {
             let (value, found) = self.numeral(Some(&domain));
             self.unify(&Term::Meta(meta), &value);
+            if operator || !known {
+                self.leave_pending(found.clone(), operator);
+            }
             if let Some(found) = found {
                 self.unify(&domain, &found);
             }
@@ -1603,6 +1804,11 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
         written: bool,
     ) -> (Term<'a>, Option<Term<'a>>) {
         let expected = expected.map(|e| self.zonk(e));
+        // A definition without a written type has the type of its value.
+        let ty = match (&ty, &expected) {
+            (None, Some(Term::Sort(_) | Term::Pi(..))) => self.value_type(&value),
+            _ => ty,
+        };
         let (Some(expected), Some(found)) = (expected.clone(), ty.as_ref().map(|t| self.zonk(t)))
         else {
             // A value of unknown type where a type or a function is expected may need a
@@ -1642,6 +1848,13 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                     return self.apply_values(cast, vec![(value, Some(found))], Some(&expected));
                 }
                 self.guess_wildly();
+                // Where uncertainty is not recorded, as in the types of a signature, the
+                // value stands under an unknown coercion, so that naming it is uncertain
+                // only where the name shows it.
+                if !self.recording {
+                    let coerced = Term::AppLocal(Box::new(Term::Unknown), vec![value]);
+                    return (coerced, Some(expected));
+                }
                 (value, ty)
             }
             (_, Some(_)) if matches!(expected, Term::Pi(..)) && self.funlike(&found) => {
@@ -1693,6 +1906,29 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
             own.subst[*param as usize] = Some(arg);
         }
         Some(self.quiet(|elab| elab.elab(&value, &mut own, None).0))
+    }
+
+    /// The type of the value of a definition applied to all its parameters, for one whose
+    /// type is not written, as `def sphere (x : α) (ε : ℝ) := {y | dist y x = ε}`.
+    fn value_type(&mut self, term: &Term<'a>) -> Option<Term<'a>> {
+        let (name, args) = match self.shallow(term) {
+            Term::App(name, args) => (name, args),
+            Term::Const(name) => (name, Vec::new()),
+            _ => return None,
+        };
+        let sig = self.naming.sig(name)?;
+        if sig.result.is_some() || args.len() != sig.params.len() {
+            return None;
+        }
+        let value = sig.value.clone()?;
+        let mut own = Frame {
+            sig: Some(&sig),
+            subst: vec![None; sig.arena.len()],
+        };
+        for (param, arg) in sig.params.iter().zip(args) {
+            own.subst[*param as usize] = Some(arg);
+        }
+        self.quiet(|elab| elab.elab(&value, &mut own, None).1)
     }
 
     /// Applies a constant, by full name, to elaborated explicit arguments.
@@ -1818,8 +2054,17 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
         }
         let Some(element) = self.set_element(&ty) else {
             self.guess_wildly();
+            // Where uncertainty is not recorded, the value stands under an unknown coercion.
+            if !self.recording {
+                let coerced = Term::AppLocal(Box::new(Term::Unknown), vec![value]);
+                return (coerced, sort);
+            }
             return (value, sort);
         };
+        // With a `CoeOut` instance as well, Lean may coerce through its target instead.
+        if facts.coe_out.contains(head) {
+            self.uncertain = true;
+        }
         let element = element.filter(|e| !matches!(e, Term::Meta(_)));
         if element.is_none() {
             self.guess_wildly();
@@ -1930,7 +2175,10 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                     let visit = match &sig {
                         Some(sig) if k < sig.params.len() => {
                             let info = &sig.arena[sig.params[k] as usize];
-                            let is_type = sig.type_former[k] || self.is_type_term(arg);
+                            let is_type = sig.type_former[k]
+                                || self.is_type_term(arg)
+                                || (info.binder != Binder::Explicit
+                                    && self.instantiated_former(sig, k, args));
                             let former = is_type && !matches!(arg, Term::Sort(_));
                             let proof = info.binder == Binder::Explicit
                                 && info
@@ -1970,7 +2218,33 @@ impl<'e, 'n, 'a> Elab<'e, 'n, 'a> {
                 None => self.shape(body),
             },
             Term::Sort(level) => Shape::Sort(*level),
+            // What this reading could not settle may stand for any constant.
+            Term::Meta(_) | Term::Unknown => {
+                self.uncertain = true;
+                Shape::Hidden
+            }
             _ => Shape::Hidden,
+        }
+    }
+
+    /// Whether parameter `k` of a signature takes a type in this application because its
+    /// type is another parameter that the application gives a sort, as `{X : C}` with `Type`
+    /// for `C`. Where that parameter's argument is not known, Lean may visit the argument,
+    /// which is a guess.
+    fn instantiated_former(&mut self, sig: &Sig<'a>, k: usize, args: &[Term<'a>]) -> bool {
+        let Some(Syn::Local(depends)) = sig.arena[sig.params[k] as usize].ty.as_ref() else {
+            return false;
+        };
+        let Some(j) = sig.params.iter().position(|param| param == depends) else {
+            return false;
+        };
+        match args.get(j).map(|arg| self.zonk(arg)) {
+            Some(Term::Sort(_)) => true,
+            Some(Term::Meta(_) | Term::Unknown) => {
+                self.uncertain = true;
+                false
+            }
+            _ => false,
         }
     }
 }
@@ -1989,10 +2263,105 @@ pub struct Elab<'e, 'n, 'a> {
     pub wild_guess: bool,
     /// The instance types the statement asks for, each with the `origin` in effect.
     pub requirements: Vec<(usize, Term<'a>)>,
+    /// The `OfNat` instances of numerals that Lean may leave unsolved.
+    pub pending: Vec<Pending<'a>>,
     /// A tag for the part of the statement being elaborated.
     pub origin: usize,
+    /// The locals of the `Π` types of the statement around the term being elaborated.
+    scope: Vec<u32>,
+    /// How many relations being elaborated synthesize the instances their operands leave.
+    settling: u32,
+    /// How many arguments being elaborated have a type that a later parameter or the
+    /// result depends on.
+    exposing: u32,
     recording: bool,
     depth: u32,
+}
+
+/// The `OfNat` instance of a numeral whose type Lean did not know when it elaborated the
+/// numeral. Lean's `elabType` synthesizes no instance after the fact, so the instance stays
+/// a metavariable, and `mkForallFVars` abstracts it over every local in scope: the type
+/// then depends on all of them.
+#[derive(Clone, Debug)]
+pub struct Pending<'a> {
+    /// The `origin` in effect: the statement's binders before it are in scope.
+    pub origin: usize,
+    /// The locals of the `Π` types of the statement around it.
+    pub scope: Vec<u32>,
+    /// The type of the numeral.
+    pub ty: Term<'a>,
+    /// Whether the numeral is an operand of a `binop%` tree, which elaborates it without
+    /// an expected type in any case.
+    pub operand: bool,
+    /// Whether a relation around it synthesizes the instance once the type is known.
+    pub settled: bool,
+    /// Whether it lies in an argument that a later parameter type or the result type
+    /// depends on. Unifying that type may unfold the numeral, which synthesizes its
+    /// instance.
+    pub exposed: bool,
+}
+
+impl Pending<'_> {
+    /// Whether Lean leaves the instance unsolved: surely (`Some(true)`), possibly
+    /// (`Some(false)`), or not (`None`), given the type of the numeral after elaboration.
+    pub fn unsolved(&self, final_type: &Term<'_>) -> Option<bool> {
+        if !is_known(final_type) {
+            return Some(true);
+        }
+        match (self.settled, self.operand) {
+            (true, _) => None,
+            (false, true) => Some(!self.exposed),
+            // The expected type of the application may have fixed it first.
+            (false, false) => Some(false),
+        }
+    }
+}
+
+/// Whether a later parameter type or the result type of a signature mentions parameter
+/// `k`. A result type that is not written counts as mentioning it.
+fn depended_on(sig: &Sig<'_>, k: usize) -> bool {
+    let target = sig.params[k];
+    let later = sig.params[k + 1..].iter().any(|param| {
+        sig.arena[*param as usize]
+            .ty
+            .as_ref()
+            .is_some_and(|ty| syn_mentions(ty, target, &sig.arena))
+    });
+    later
+        || sig
+            .result
+            .as_ref()
+            .is_none_or(|result| syn_mentions(result, target, &sig.arena))
+}
+
+/// Whether a written term mentions a local, the types of the locals it binds included.
+fn syn_mentions(syn: &Syn<'_>, local: u32, arena: &[LocalInfo<'_>]) -> bool {
+    let go = |syn: &Syn<'_>| syn_mentions(syn, local, arena);
+    let bound = |index: &u32| {
+        arena
+            .get(*index as usize)
+            .and_then(|info| info.ty.as_ref())
+            .is_some_and(go)
+    };
+    match syn {
+        Syn::Local(index) => *index == local,
+        Syn::App(head, args) => go(head) || args.iter().any(|arg| go(&arg.value)),
+        Syn::Explicit(inner)
+        | Syn::Field(inner, _)
+        | Syn::Coe(inner)
+        | Syn::CoeSort(inner)
+        | Syn::CoeFun(inner) => go(inner),
+        Syn::Pi(index, body) | Syn::Lam(index, body) => bound(index) || go(body),
+        Syn::Arrow(domain, body) | Syn::Ascribe(domain, body) => go(domain) || go(body),
+        _ => false,
+    }
+}
+
+/// Whether a term has no unassigned metavariable left, as `zonk` returns it.
+fn is_known(term: &Term<'_>) -> bool {
+    let mut found = false;
+    visit_metas(term, &mut |_| found = true);
+    !found
 }
 
 /// Calls `f` with every metavariable of a term.

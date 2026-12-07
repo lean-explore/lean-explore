@@ -411,6 +411,20 @@ pub fn plain_names<'i>(items: &'i [Item<'_>], names: &mut Vec<&'i str>) {
     }
 }
 
+/// Collects the local names that items mention: unqualified identifiers and the first
+/// component of dotted ones, as `κ` in `κ.IsRegular`.
+pub fn mentioned_names<'i>(items: &'i [Item<'_>], names: &mut Vec<&'i str>) {
+    for item in items {
+        match item {
+            Item::Group(group) => mentioned_names(&group.items, names),
+            Item::Token(token) if token.is_identifier && !token.after_dot => {
+                names.extend(token.text.split('.').next());
+            }
+            Item::Token(_) => {}
+        }
+    }
+}
+
 /// The index of the first `:` among items, not inside brackets.
 pub fn colon_index(items: &[Item<'_>]) -> Option<usize> {
     items.iter().position(|item| item.is_symbol(&[":"]))

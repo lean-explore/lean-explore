@@ -64,9 +64,19 @@ What Lean adds that the source cannot show
     exact either, when it is an auto-bound implicit (no ``variable`` in scope
     declares it and the shown text uses it), or a binder of the type after
     the colon that T does not list (the name is bound there). A constructor's
-    parameter written explicitly and implicit in Lean is such an addition too.
-    The number of anonymous non-instance binders (arrows, ``_``) is compared
-    as a count.
+    parameter written explicitly and implicit in Lean is such an addition too,
+    and so is a projection's, or a class's instance parameter, which Lean
+    makes implicit in its projections. The number of anonymous non-instance
+    binders (arrows, ``_``) is compared as a count.
+
+Fields and constructors
+    A field shown under its structure's header has the header's binders,
+    then ``self`` (``[self : C …]`` for a class), then its own binders. A
+    field that names a header parameter again without a type, as ``(f)``,
+    gives that parameter its brackets. A constructor of a structure has the
+    header's binders, one binder per parent, then the fields. An alias may be
+    shown a declaration of a context file, whose binders are read from that
+    file.
 
 Generated constants
     A constant an attribute generates is shown its parent's statement with a
@@ -76,7 +86,9 @@ Generated constants
     is exact and the generated telescope has the shown declaration's shape
     (binder infos and names, position by position). Adding trailing binders,
     as ``simps`` and ``reassoc`` do, or dropping them, as ``ext_iff`` does,
-    is a Lean addition; any other shape is a mismatch.
+    is a Lean addition; any other shape is a mismatch. A constant shown a
+    declaration of a context file, which the environment dump may lack, is
+    compared on its own telescope.
 
 An anonymous instance named by a derived name states itself and is
 compared as a written declaration.
@@ -1414,6 +1426,146 @@ def _add_inductive_header(
     record["binders_text"] = parameters + " " + record["binders_text"]
 
 
+STRUCTURE_KINDS = frozenset({"structure", "class"})
+
+
+def _header_parameters(parent: dict[str, Any], source: bytes) -> str:
+    """The binders a structure's header writes between its name and its type.
+
+    The ``extends`` clause and the colon before the type are left out.
+    """
+    end = parent["type"][0] if parent["type"] else parent["signature"][3]
+    region = source[parent["selection"][3] : end].decode("utf-8", "replace")
+    found = find_top_level(blank_comments(region), _REGION_END)
+    if found is not None:
+        region = region[: found.start()]
+    return re.sub(r":\s*$", "", region)
+
+
+def _in_group(declaration: dict[str, Any], source: bytes) -> str | None:
+    """The bracket of a field written in a group, ``(a b : T)``, or None.
+
+    Such a field's own region is the rest of the group, not binders.
+    """
+    before = source[declaration["signature"][0] : declaration["selection"][0]]
+    opened: list[str] = []
+    for character in blank_comments(before.decode("utf-8", "replace")):
+        if character in "([{⦃":
+            opened.append(character)
+        elif character in ")]}⦄" and opened:
+            opened.pop()
+    return opened[-1] if opened else None
+
+
+def _field_binder(declaration: dict[str, Any], source: bytes) -> str | None:
+    """A field as the argument of its structure's constructor, ``(f : T)``."""
+    type_text = declaration.get("type_text")
+    if not type_text:
+        return None
+    name = (declaration["name"] or "").rsplit(".", 1)[-1]
+    bracket = _in_group(declaration, source)
+    if bracket is None:
+        end = declaration["type"][0] if declaration["type"] else declaration["selection"][3]
+        region = source[declaration["selection"][3] : end].decode("utf-8", "replace")
+        own = own_binders(region)
+        if own:
+            written = " ".join(render_binder(binder) for binder in own)
+            type_text = f"∀ {written}, {type_text}"
+        bracket = "("
+    closing = {"(": ")", "{": "}", "[": "]", "⦃": "⦄"}[bracket]
+    return f"{bracket}{name} : {type_text}{closing}"
+
+
+def _field_updates(parameters: str, own: str) -> tuple[str, str]:
+    """Apply a field's binder updates to its structure's header binders.
+
+    A field may name parameters of the header again without a type, as
+    ``(f)`` or ``[inst]``; the projection then takes them in those brackets.
+    Returns the header binders and the field's own binders, both updated.
+    """
+    header = own_binders(parameters)
+    declared = {name for binder in header if binder.type for name in binder.names}
+    updates, kept = [], []
+    for binder in own_binders(own):
+        names = binder.names or (
+            [binder.type] if binder.is_instance and binder.type in declared else []
+        )
+        if (binder.names and binder.type) or not names or not set(names) <= declared:
+            kept.append(binder)
+        else:
+            updates.append(SourceBinder(names, "", binder.bracket, binder.origin))
+    if not updates:
+        return parameters, own
+    updated = apply_binder_updates(header + updates)
+    return (
+        " " + " ".join(render_binder(binder) for binder in updated),
+        " ".join(render_binder(binder) for binder in kept),
+    )
+
+
+def _add_structure_header(
+    record: dict[str, Any],
+    declaration: dict[str, Any],
+    by_index: dict[int, dict[str, Any]],
+    source: bytes,
+) -> None:
+    """Read the binders of a field or constructor shown under its structure's header.
+
+    A projection takes the structure's parameters, then ``self``, then the
+    field's own binders; a class's ``self`` is instance-implicit. A
+    constructor takes the parameters, one binder for each parent the
+    structure extends, then the fields. The parameters are kept in
+    ``parameters_text`` as well, since Lean makes them implicit.
+    """
+    parent = by_index.get(declaration["parent"])
+    if parent is None or parent["kind"] not in STRUCTURE_KINDS:
+        return
+    if declaration["kind"] not in ("field", "constructor"):
+        return
+    if parent["signature"] is None or not parent["name"]:
+        return
+    signature = parent["signature"]
+    header = source[signature[0] : signature[3]].decode("utf-8", "replace")
+    if header not in (record.get("statement") or ""):
+        return
+    parameters = _header_parameters(parent, source)
+    record["parameters_text"] = parameters
+    if declaration["kind"] == "field":
+        explicit = [
+            name
+            for binder in parse_binder_list(
+                variable_line(record["statement"]) or "", "variable"
+            )
+            + own_binders(parameters)
+            if binder.bracket == "("
+            for name in binder.names
+        ]
+        applied = " ".join([parent["name"], *explicit])
+        own = "" if _in_group(declaration, source) else record["binders_text"]
+        parameters, own = _field_updates(parameters, own)
+        self_binder = (
+            f"[self : {applied}]" if parent["kind"] == "class" else f"(self : {applied})"
+        )
+        record["self_text"] = self_binder
+        record["binders_text"] = f"{parameters} {self_binder} {own}"
+        return
+    members = [
+        other
+        for other in by_index.values()
+        if other["parent"] == declaration["parent"]
+        and other["kind"] in ("parent_projection", "field")
+    ]
+    arguments = []
+    for member in sorted(members, key=lambda other: other["kind"] == "field"):
+        if member["kind"] == "parent_projection":
+            name = (member["name"] or "").rsplit(".", 1)[-1]
+            written = source[member["signature"][0] : member["signature"][3]]
+            arguments.append(f"({name} : {written.decode('utf-8', 'replace')})")
+        elif (binder := _field_binder(member, source)) is not None:
+            arguments.append(binder)
+    record["binders_text"] = " ".join([parameters, *arguments])
+
+
 class _ScopeWriter:
     """Write each distinct scope once and hand out its identifier."""
 
@@ -1437,8 +1589,9 @@ def _context_flags(
 ) -> list[dict[int, tuple[str, list[str], list[Any]]]] | None:
     """The confidence, heuristics and shown declaration of each statement context.
 
-    By file and index; the shown declaration is its file name and index. None
-    when the parser under test does not report them.
+    By file and index; the shown declaration is its file name and index, the
+    path of a context file for a declaration of a dependency. None when the
+    parser under test does not report them.
     """
     try:
         written = pipeline.parser.statement_contexts(
@@ -1455,7 +1608,7 @@ def _context_flags(
         return None
     names = [
         declarations[0]["file"] if declarations else None for declarations in parsed
-    ]
+    ] + [str(path) for path in context_paths]
     return [
         {
             index: (
@@ -1497,6 +1650,7 @@ def _write_file_records(
             record["statement"] = context.statement
             record["note"] = context.note
             _add_inductive_header(record, declaration, by_index, source)
+            _add_structure_header(record, declaration, by_index, source)
             shown = (
                 (declaration["file"], declaration["index"])
                 if context.note is None
@@ -1516,6 +1670,48 @@ def _write_file_records(
         counts["declarations"] += 1
         counts["with_context"] += context is not None
         counts["stored"] += stored
+
+
+def _write_context_records(
+    pipeline: Pipeline,
+    context_paths: list[Path],
+    flags: list[dict[int, tuple[str, list[str], list[Any]]]] | None,
+    contexts: list[dict[int, Any]],
+    state: dict[str, Any],
+) -> None:
+    """Write the records of the context files' declarations that aliases are shown.
+
+    An alias of a dependency's declaration is shown that declaration's
+    statement, and its binders are read from these records. They carry
+    ``context`` and are neither stored nor compared themselves.
+    """
+    paths = {str(path): path for path in context_paths}
+    wanted: dict[str, dict[int, str]] = collections.defaultdict(dict)
+    for file_flags, file_contexts in zip(flags or [], contexts, strict=False):
+        for index, (_, _, (label, shown)) in file_flags.items():
+            if label in paths:
+                wanted[label].setdefault(shown, file_contexts[index].statement)
+    for label, statements in sorted(wanted.items()):
+        source = paths[label].read_bytes()
+        declarations = pipeline.parser.parse(
+            source.decode("utf-8", "replace"), file=label, module=label, text=True
+        )
+        scopes = _file_scopes(pipeline, source)
+        by_index = {declaration["index"]: declaration for declaration in declarations}
+        for index, statement in sorted(statements.items()):
+            declaration = by_index[index]
+            record = _declaration_record(declaration, source, False)
+            record["context"] = True
+            record["statement"] = statement
+            _add_inductive_header(record, declaration, by_index, source)
+            _add_structure_header(record, declaration, by_index, source)
+            del record["statement"]
+            start = declaration["range"][0]
+            earlier = [offset for offset in scopes if offset <= start]
+            if earlier:
+                record["scope"] = state["scopes"].identify(scopes[max(earlier)])
+            state["out"].write(json.dumps(record, ensure_ascii=False) + "\n")
+            state["counts"]["context_declarations"] += 1
 
 
 def build_contexts(
@@ -1576,6 +1772,7 @@ def build_contexts(
         ):
             state["flags"] = flags[position] if flags is not None else {}
             _write_file_records(pipeline, path, declarations, file_contexts, own, state)
+        _write_context_records(pipeline, context_paths, flags, contexts, state)
     return {
         "package": package,
         "source_root": str(source_root),
@@ -1849,6 +2046,13 @@ def compare_written(run: Run, record: dict[str, Any], lean: dict[str, Any]) -> A
             for name in binder.names
         }
         constructor_parameters_implicit(comparison, binders, parameters)
+    elif shown["kind"] == "field" and "parameters_text" in shown:
+        projection_parameters_implicit(
+            comparison,
+            binders,
+            own_binders(shown["parameters_text"]),
+            "[self" in (shown.get("self_text") or ""),
+        )
     return comparison, binders
 
 
@@ -1873,6 +2077,47 @@ def constructor_parameters_implicit(
             kept.append((name, bracket, info))
     comparison.info = kept
     comparison.status = "exact"
+    comparison.finish()
+
+
+def projection_parameters_implicit(
+    comparison: Comparison,
+    binders: Shown,
+    parameters: list[SourceBinder],
+    is_class: bool,
+) -> None:
+    """Count what Lean makes implicit in a projection as a Lean addition.
+
+    A projection takes its structure's parameters, from the ``variable``
+    line or the header (``parameters``), as implicit arguments. A class's
+    instance parameters become implicit as well, with names Lean makes up,
+    so they are not instance arguments of the projection (``mkProjections``
+    in ``Lean/Meta/Structure.lean`` and ``Lean/Elab/Structure.lean``).
+    """
+    variable_names = {name for binder in binders.variables for name in binder.names}
+    variable_names |= {name for binder in parameters for name in binder.names}
+    kept = []
+    for name, bracket, info in comparison.info:
+        if name in variable_names and bracket == "(" and info == "implicit":
+            comparison.additions.append(("projection-parameter-implicit", name))
+        else:
+            kept.append((name, bracket, info))
+    comparison.info = kept
+    if is_class:
+        written = [binder for binder in binders.variables if binder.is_instance] + [
+            binder for binder in parameters if binder.is_instance
+        ]
+        types = collections.Counter(normalize_type(binder.type) for binder in written)
+        extra = []
+        for binder in comparison.extra_instances:
+            key = normalize_type(binder.type)
+            if types[key] > 0:
+                types[key] -= 1
+                comparison.additions.append(("class-parameter-implicit", binder.type))
+            else:
+                extra.append(binder)
+        comparison.extra_instances = extra
+    comparison.status = comparison.instances = "exact"
     comparison.finish()
 
 
@@ -1996,7 +2241,7 @@ def _shown_problem(context: Context) -> str | None:
         # A constructor is shown as `| name binders`, without the inductive's
         # header and its parameters.
         return "constructor-shown-without-inductive-header"
-    if shown["kind"] in ("field", "parent_projection"):
+    if shown["kind"] in ("field", "parent_projection") and "parameters_text" not in shown:
         return "alias-of-structure-member"
     return None
 
@@ -2452,6 +2697,8 @@ def _parser_index(
     named: dict[tuple[str, str], dict[str, Any]] = {}
     unnamed: dict[tuple[str, int, int], dict[str, Any]] = {}
     for record in contexts.values():
+        if record.get("context"):
+            continue
         if record["name"]:
             named.setdefault(parser_key(record), record)
         elif record.get("range"):
@@ -2538,7 +2785,7 @@ def _parser_without_constant(
         out_dir / "parser-without-constant.jsonl", "w", encoding="utf-8"
     ) as handle:
         for record in contexts.values():
-            if not record["name"]:
+            if not record["name"] or record.get("context"):
                 continue
             counts["named"] += 1
             counts["stored"] += record["stored"]
@@ -2706,9 +2953,17 @@ def through_parent(run: Run, record: dict[str, Any], lean: dict[str, Any]) -> bo
 def _compare_record(
     run: Run, record: dict[str, Any], lean: dict[str, Any]
 ) -> tuple[Comparison, Shown, str | None] | None:
-    """Compare one declaration, written or generated."""
+    """Compare one declaration, written or generated.
+
+    A generated constant shown a declaration of a context file, whose
+    telescope the environment dump may lack, is compared on its own
+    telescope, as an alias is.
+    """
     if through_parent(run, record, lean):
-        return compare_generated(run, record, lean)
+        result = compare_generated(run, record, lean)
+        shown = run.contexts.get(tuple(record.get("shown") or ())) or {}
+        if result is not None or not shown.get("context"):
+            return result
     result = compare_written(run, record, lean)
     return None if result is None else (*result, None)
 
@@ -2751,7 +3006,7 @@ def compare_all(
     )
     skipped: collections.Counter[str] = collections.Counter()
     for record in run.contexts.values():
-        if not record["name"]:
+        if not record["name"] or record.get("context"):
             continue
         if "statement" not in record:
             if record["stored"]:

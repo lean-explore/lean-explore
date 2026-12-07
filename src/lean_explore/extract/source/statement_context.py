@@ -11,8 +11,10 @@ namespace and the opened namespaces, a ``variable`` line with exactly the
 section variables the declaration uses, then the declaration up to its proof.
 A declaration that the source does not state itself (an alias, or a constant
 an attribute such as ``to_additive`` generates) gets the statement it comes
-from and a sentence saying how it differs. The rules are documented in the
-parser's ``statement`` module (``lean_source::statement``).
+from and a sentence saying how it differs. A field or a constructor is shown
+under the header of its type, with a sentence saying which arguments Lean
+gives it. The rules are documented in the parser's ``statement`` module
+(``lean_source::statement``).
 """
 
 from collections.abc import Sequence
@@ -61,8 +63,9 @@ def statement_contexts(
             with ``references=True``, in the order of ``paths``. The
             references give the target of each alias.
         context_paths: The source files of the toolchain and of the package's
-            dependencies. Their classes and notations count; their
-            declarations get no context.
+            dependencies. Their classes and notations count, and an alias
+            may be shown the statement of one of their declarations; their
+            declarations get no context of their own.
 
     Returns:
         For each file, the statement context of each named declaration by its

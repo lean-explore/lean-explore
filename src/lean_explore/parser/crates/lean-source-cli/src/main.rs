@@ -25,8 +25,9 @@ options:
   --commands     write one object per command (kind, range, namespace) instead
   --statements   write one object per named declaration instead: its statement with the
                  namespace, opens and section variables it uses, and for an alias or a
-                 generated constant the statement it comes from and a note; with
-                 --derive-names, the declarations named by it too
+                 generated constant the statement it comes from and a note; an alias may
+                 be shown a declaration of a --context file; with --derive-names, the
+                 declarations named by it too
   --known-names FILE
                  names declared outside the files and the context, one per line, that
                  --statements resolves alias targets against
@@ -354,7 +355,12 @@ fn write_statement_contexts(o: &Opts, jobs: &[Job], context_jobs: &[Job]) -> std
         .map(|(data, parsed)| StatementFile::new(data, parsed, None))
         .collect();
     let contexts = statement_contexts_with(&statement_files, &context_files);
-    let names: Vec<&str> = jobs.iter().map(|job| job.file.as_str()).collect();
+    // An alias may be shown the statement of a declaration of a context file.
+    let names: Vec<&str> = jobs
+        .iter()
+        .chain(context_jobs)
+        .map(|job| job.file.as_str())
+        .collect();
     let mut writer: Box<dyn Write> = match &o.out {
         Some(path) => Box::new(std::io::BufWriter::with_capacity(
             OUTPUT_BUFFER_BYTES,

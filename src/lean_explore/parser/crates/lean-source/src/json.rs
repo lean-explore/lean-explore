@@ -168,7 +168,7 @@ fn push_strs(out: &mut String, values: &[String]) {
 /// `names`, `type` and `bracket`, `included` and `source`),
 /// its `confidence` and `heuristics` (see [`crate::statement::Statement::confidence`]),
 /// and the file and index of the declaration whose statement it is. `files` names the files
-/// that [`StatementContext::shown`] indexes.
+/// that [`StatementContext::shown`] indexes: the project's files, then its context files.
 pub fn write_statements(
     out: &mut String,
     file: &str,

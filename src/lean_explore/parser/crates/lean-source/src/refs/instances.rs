@@ -22,10 +22,11 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// A name derived for an anonymous instance.
+/// A name derived for an anonymous instance, or the name of a derived instance or of its
+/// auxiliary function marked approximate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceName {
-    /// Index of the instance in `Parsed::decls`.
+    /// Index of the declaration in `Parsed::decls`.
     pub decl: u32,
     /// The fully qualified name.
     pub name: String,
@@ -55,13 +56,17 @@ struct Base {
     name: String,
     approximate: bool,
     low_confidence: bool,
+    /// The class of the instance's type, if read.
+    class: String,
+    /// Whether the instance's type, without the binders, gives the name no part.
+    bare: bool,
 }
 
 /// The stack of each thread that derives names.
 pub(super) const STACK_BYTES: usize = 64 << 20;
 
 /// The classes whose instances say how terms are coerced.
-const COERCION_CLASSES: [&[u8]; 4] = [b"SetLike", b"FunLike", b"EquivLike", b"CoeSort"];
+const COERCION_CLASSES: [&[u8]; 5] = [b"SetLike", b"FunLike", b"EquivLike", b"CoeSort", b"CoeOut"];
 
 /// Gives anonymous instances the names derived for them, marked as generated, and adds
 /// their translations. With `ranges_at_name`, a translation's range is the attribute's
@@ -227,6 +232,7 @@ pub(super) fn read_facts<'a>(naming: &Naming<'_, 'a>) -> Facts<'a> {
                     "SetLike" => 0,
                     "FunLike" | "EquivLike" | "DFunLike" => 1,
                     "CoeSort" => 2,
+                    "CoeOut" => 3,
                     _ => continue,
                 };
                 let function = match kind {
@@ -246,6 +252,9 @@ pub(super) fn read_facts<'a>(naming: &Naming<'_, 'a>) -> Facts<'a> {
             }
             1 => {
                 facts.funlike.entry(target).or_insert(sig);
+            }
+            3 => {
+                facts.coe_out.insert(target);
             }
             _ => match function {
                 Some(function) => {
@@ -294,7 +303,9 @@ fn coe_sort_function<'a>(naming: &Naming<'_, 'a>, file: u32, number: u32) -> Opt
 }
 
 impl<'a> Project<'a> {
-    /// Derives a name for every anonymous instance of every package file, per file.
+    /// Derives a name for every anonymous instance of every package file, per file. The
+    /// derived instances whose names, as scanning gives them, may lack parts come with their
+    /// own names, marked approximate (see [`downgraded_derivations`]).
     pub fn instance_names(&self) -> Vec<Vec<InstanceName>> {
         let naming = Naming::new(self);
         // Elaboration recurses through the terms it reads, so it runs with large stacks.
@@ -314,71 +325,91 @@ impl<'a> Project<'a> {
                             && decl.name.is_none()
                             && decl.parent.is_none()
                     });
-                    anonymous
+                    let bases: Vec<Base> = anonymous
                         .filter_map(|(number, _)| base_name(&naming, file as u32, number as u32))
-                        .collect()
+                        .collect();
+                    (bases, downgraded_derivations(&naming, file as u32))
                 })
                 .collect()
         };
-        let bases: Vec<Vec<Base>> = match pool {
+        let found: Vec<(Vec<Base>, Vec<InstanceName>)> = match pool {
             Ok(pool) => pool.install(run),
             Err(_) => run(),
         };
-        let mut names = self.unique_names(bases);
-        self.translate_instance_names(&mut names);
+        let (bases, downgraded): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+        let registered = self.registered_translations();
+        let mut names = self.unique_names(bases, &registered);
+        for (file, names) in names.iter_mut().enumerate() {
+            for found in names.iter_mut() {
+                found.translations = self.translations(&registered, file, found.decl, &found.name);
+            }
+        }
+        for (names, downgraded) in names.iter_mut().zip(downgraded) {
+            names.extend(downgraded);
+        }
         names
     }
 
-    /// Names the translations of anonymous instances as Mathlib's `targetName` does: the
-    /// namespace through the translations registered for it, the last component through
-    /// `guessName`.
-    fn translate_instance_names(&self, names: &mut [Vec<InstanceName>]) {
+    /// Per kind of translation, the namespaces that `to_additive` and `to_dual` attributes
+    /// map explicitly.
+    fn registered_translations(&self) -> [HashMap<&'a str, &'a str>; 2] {
         let mut registered: [HashMap<&str, &str>; 2] = [HashMap::new(), HashMap::new()];
         for index in &self.files {
             for (k, source, target) in &index.file.parsed.translations {
                 registered[*k as usize].entry(source).or_insert(target);
             }
         }
-        for (file, names) in names.iter_mut().enumerate() {
-            let index = &self.files[file];
-            let parsed = index.file.parsed;
-            for found in names.iter_mut() {
-                let decl = &parsed.decls[found.decl as usize];
-                for number in decl.attrs.0..decl.attrs.1 {
-                    let attr = &parsed.attrs[number as usize];
-                    let k = match slice(index.file.source, attr.name) {
-                        b"to_additive" => 0,
-                        b"to_dual" => 1,
-                        _ => continue,
-                    };
-                    if !translates_by_name(index.file.source, attr) {
-                        continue;
-                    }
-                    let (namespace, last) =
-                        found.name.rsplit_once('.').unwrap_or(("", &found.name));
-                    let parts: Vec<&str> = namespace
-                        .split('.')
-                        .filter(|part| !part.is_empty())
-                        .collect();
-                    let translated = (1..=parts.len()).rev().find_map(|len| {
-                        let target = registered[k].get(parts[..len].join(".").as_str())?;
-                        let mut out: Vec<String> = target.split('.').map(str::to_string).collect();
-                        out.extend(parts[len..].iter().map(|part| part.to_string()));
-                        Some(out)
-                    });
-                    let namespace = translated
-                        .unwrap_or_else(|| parts.iter().map(|part| part.to_string()).collect());
-                    let dict = crate::translate::Dict::shared(k);
-                    let name = crate::translate::target_name(last, &namespace, None, dict);
-                    // Lean rejects a translation that names the instance itself.
-                    if name != found.name {
-                        found
-                            .translations
-                            .push(InstanceTranslation { attr: number, name });
-                    }
-                }
+        registered
+    }
+
+    /// The translations of the anonymous instance `decl` of `file` named `name`, as Mathlib's
+    /// `targetName` names them: the namespace through the translations registered for it,
+    /// the last component through `guessName`.
+    fn translations(
+        &self,
+        registered: &[HashMap<&'a str, &'a str>; 2],
+        file: usize,
+        decl: u32,
+        name: &str,
+    ) -> Vec<InstanceTranslation> {
+        let index = &self.files[file];
+        let parsed = index.file.parsed;
+        let decl = &parsed.decls[decl as usize];
+        let mut found = Vec::new();
+        for number in decl.attrs.0..decl.attrs.1 {
+            let attr = &parsed.attrs[number as usize];
+            let k = match slice(index.file.source, attr.name) {
+                b"to_additive" => 0,
+                b"to_dual" => 1,
+                _ => continue,
+            };
+            if !translates_by_name(index.file.source, attr) {
+                continue;
+            }
+            let (namespace, last) = name.rsplit_once('.').unwrap_or(("", name));
+            let parts: Vec<&str> = namespace
+                .split('.')
+                .filter(|part| !part.is_empty())
+                .collect();
+            let translated = (1..=parts.len()).rev().find_map(|len| {
+                let target = registered[k].get(parts[..len].join(".").as_str())?;
+                let mut out: Vec<String> = target.split('.').map(str::to_string).collect();
+                out.extend(parts[len..].iter().map(|part| part.to_string()));
+                Some(out)
+            });
+            let namespace =
+                translated.unwrap_or_else(|| parts.iter().map(|part| part.to_string()).collect());
+            let dict = crate::translate::Dict::shared(k);
+            let translation = crate::translate::target_name(last, &namespace, None, dict);
+            // Lean rejects a translation that names the instance itself.
+            if translation != name {
+                found.push(InstanceTranslation {
+                    attr: number,
+                    name: translation,
+                });
             }
         }
+        found
     }
 
     /// Whether a constant is declared where `file` at `offset` can see it.
@@ -394,8 +425,13 @@ impl<'a> Project<'a> {
     }
 
     /// Adds `_1`, `_2`, ... to names that are taken where the instance is declared, going
-    /// through the files so that each comes after the files it imports.
-    fn unique_names(&self, bases: Vec<Vec<Base>>) -> Vec<Vec<InstanceName>> {
+    /// through the files so that each comes after the files it imports. The translations of
+    /// the instances named before take names too, as guesses.
+    fn unique_names(
+        &self,
+        bases: Vec<Vec<Base>>,
+        registered: &[HashMap<&'a str, &'a str>; 2],
+    ) -> Vec<Vec<InstanceName>> {
         let mut order: Vec<usize> = (0..bases.len()).collect();
         let imports = |file: &usize| {
             let visible = self.table.visible.get(*file);
@@ -406,8 +442,9 @@ impl<'a> Project<'a> {
         order.sort_by_key(|file| (imports(file), *file));
         // Per derived name, where it is derived and whether it is approximate.
         let mut derived: HashMap<String, Vec<(u32, u32, bool)>> = HashMap::new();
-        // Per namespace, the approximate names derived in it, which may stand for others.
-        let mut guessed: HashMap<&str, Vec<(String, u32, u32)>> = HashMap::new();
+        // Per namespace, the approximate names derived in it, which may stand for others, each
+        // with its class if it has low confidence and its type gave the name no part.
+        let mut guessed: HashMap<&str, Vec<(String, u32, u32, &str)>> = HashMap::new();
         let mut out: Vec<Vec<InstanceName>> = vec![Vec::new(); bases.len()];
         for file in order {
             let file_index = file as u32;
@@ -446,11 +483,14 @@ impl<'a> Project<'a> {
                     suffix += 1;
                     name = format!("{}_{suffix}", base.name);
                 }
-                // An approximate name derived earlier may truly be this one.
+                // An approximate name derived earlier may truly be this one: one that extends
+                // it, or a low-confidence one for the same class whose type gave it no part.
                 let namespace: &str = &base.namespace;
                 let shadowed = guessed.get(namespace).is_some_and(|names| {
-                    names.iter().any(|(other, file, offset)| {
-                        other.starts_with(&base.name) && earlier(*file, *offset)
+                    names.iter().any(|(other, file, offset, class)| {
+                        let alike = other.starts_with(&base.name)
+                            || (!class.is_empty() && *class == base.class);
+                        alike && earlier(*file, *offset)
                     })
                 });
                 approximate |= shadowed;
@@ -461,11 +501,23 @@ impl<'a> Project<'a> {
                     base.offset,
                     approximate,
                 ));
+                for translation in self.translations(registered, file, base.decl, &full) {
+                    derived.entry(translation.name).or_default().push((
+                        file_index,
+                        base.offset,
+                        true,
+                    ));
+                }
                 if base.approximate {
+                    let class = match base.bare && base.low_confidence {
+                        true => base.class.as_str(),
+                        false => "",
+                    };
                     guessed.entry(namespace).or_default().push((
                         base.name.clone(),
                         file_index,
                         base.offset,
+                        class,
                     ));
                 }
                 out[file].push(InstanceName {
@@ -478,6 +530,147 @@ impl<'a> Project<'a> {
             }
         }
         out
+    }
+}
+
+/// The derived instances of package file `file` that scanning names exactly, as `inst`,
+/// the class and the type, but whose class may add to that name, each with its name marked
+/// approximate, followed by the auxiliary function that a deriving handler names after it.
+/// Lean names a derived instance after its whole elaborated type, so the class's other
+/// explicit arguments and its implicit type arguments, which unification fills in, add
+/// their constants. A class whose signature is not read counts as one that may add.
+fn downgraded_derivations<'a>(naming: &Naming<'_, 'a>, file: u32) -> Vec<InstanceName> {
+    let project = naming.project;
+    let index = &project.files[file as usize];
+    let parsed: &'a Parsed = index.file.parsed;
+    let decls = &parsed.decls;
+    let mut found = Vec::new();
+    for (number, decl) in decls.iter().enumerate() {
+        let derived = decl.kind == DeclKind::Instance && decl.generated && decl.origin.is_none();
+        let Some(name) = decl.name.as_ref().filter(|_| derived && !decl.approximate) else {
+            continue;
+        };
+        let Ok(class) = std::str::from_utf8(slice(index.file.source, decl.keyword)) else {
+            continue;
+        };
+        let place = project.place(file, decl.range.start, Some(decl));
+        let opened = project.table.open_namespaces(&place.scope.opened);
+        let site = project.site(&place, &opened, &[], None);
+        let sig = naming
+            .resolve(&site, class)
+            .filter(|(_, fields)| fields.is_empty())
+            .and_then(|(full, _)| naming.sig(full));
+        let target = decl.parent.and_then(|parent| naming.sig_of(file, parent));
+        let namespace = name.rsplit_once('.').map_or("", |(namespace, _)| namespace);
+        if sig
+            .as_ref()
+            .is_some_and(|sig| !class_adds_to_name(sig, target.as_deref(), namespace))
+        {
+            continue;
+        }
+        let auxiliary = format!("{name}.");
+        let following = decls.get(number + 1).filter(|next| {
+            next.kind == DeclKind::Def
+                && next.generated
+                && next.range == decl.range
+                && next
+                    .name
+                    .as_ref()
+                    .is_some_and(|n| n.starts_with(&auxiliary))
+        });
+        let renamed = [(number, Some(decl)), (number + 1, following)];
+        for (number, decl) in renamed {
+            let Some(name) = decl.and_then(|decl| decl.name.clone()) else {
+                continue;
+            };
+            found.push(InstanceName {
+                decl: number as u32,
+                name,
+                approximate: true,
+                low_confidence: false,
+                translations: Vec::new(),
+            });
+        }
+    }
+    found
+}
+
+/// Whether the name of an instance of a class, derived for a declaration whose signature is
+/// `target`, can show more than the class and the declaration. It can when the class takes
+/// another explicit argument or may take section variables that its signature does not
+/// show. An implicit type argument adds to the name unless matching the type of the
+/// explicit parameter with the declaration's type gives it as a parameter of the
+/// declaration, a sort, or a prefix of `namespace`, which Lean counts as written already.
+fn class_adds_to_name(
+    sig: &super::elab::Sig<'_>,
+    target: Option<&super::elab::Sig<'_>>,
+    namespace: &str,
+) -> bool {
+    let mut explicit = Vec::new();
+    let mut types = Vec::new();
+    for (k, local) in sig.params.iter().enumerate() {
+        match sig.arena[*local as usize].binder {
+            Binder::Explicit => explicit.push(*local),
+            Binder::Implicit | Binder::Strict if sig.type_former[k] => types.push(*local),
+            _ => {}
+        }
+    }
+    if explicit.len() != 1 || sig.doubtful {
+        return true;
+    }
+    if types.is_empty() {
+        return false;
+    }
+    let pattern = sig.arena[explicit[0] as usize].ty.as_ref();
+    let ty = target.and_then(|target| target.result.as_ref());
+    let (Some(pattern), Some(ty)) = (pattern, ty) else {
+        return true;
+    };
+    let mut bound = HashMap::new();
+    if !match_type(pattern, ty, &types, &mut bound) {
+        return true;
+    }
+    let written = |name: &str| {
+        namespace == name
+            || namespace
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('.'))
+    };
+    types.iter().any(|local| match bound.get(local) {
+        Some(Syn::Local(_) | Syn::Sort(_)) => false,
+        Some(Syn::Const(name)) => !written(name),
+        _ => true,
+    })
+}
+
+/// Matches a parameter type as written with a declaration's type as written, binding the
+/// locals `holes` of the pattern to the terms they stand for. Constants must be equal and
+/// applications must give the same number of unnamed arguments.
+fn match_type<'s, 'a>(
+    pattern: &Syn<'a>,
+    ty: &'s Syn<'a>,
+    holes: &[u32],
+    bound: &mut HashMap<u32, &'s Syn<'a>>,
+) -> bool {
+    match (pattern, ty) {
+        (Syn::Local(local), _) if holes.contains(local) => match bound.get(local) {
+            Some(_) => false,
+            None => {
+                bound.insert(*local, ty);
+                true
+            }
+        },
+        (Syn::Const(a), Syn::Const(b)) => a == b,
+        (Syn::App(head, args), Syn::App(other, values)) => {
+            args.len() == values.len()
+                && match_type(head, other, holes, bound)
+                && args.iter().zip(values).all(|(arg, value)| {
+                    arg.name.is_none()
+                        && value.name.is_none()
+                        && match_type(&arg.value, &value.value, holes, bound)
+                })
+        }
+        _ => false,
     }
 }
 
@@ -548,6 +741,7 @@ fn base_name<'a>(naming: &Naming<'_, 'a>, file: u32, number: u32) -> Option<Base
         .iter()
         .map(|domain| domain.as_ref().map(|d| elab.zonk(d)))
         .collect();
+    let own = binders.len();
     // Lean opens the binders that start the type as it opens the instance's own.
     while let Term::Pi(local, domain, body) = result {
         approximate |= elab.locals[local as usize].binder == Binder::Instance;
@@ -555,7 +749,30 @@ fn base_name<'a>(naming: &Naming<'_, 'a>, file: u32, number: u32) -> Option<Base
         domains.push(Some(*domain));
         result = *body;
     }
-    let used = binder_usage(&mut elab, &binders, &domains, &result, &section);
+    let mut used = binder_usage(&mut elab, &binders, &domains, &result, &section);
+    // An instance left unsolved is abstracted over every binder in scope where it arose.
+    let depended = used.clone();
+    for mut pending in std::mem::take(&mut elab.pending) {
+        // A binder that later types mention is unified with the parameter types it is
+        // passed to, which may unfold a numeral in its own type.
+        pending.exposed |= pending.origin < own && depended[pending.origin];
+        let final_type = elab.zonk(&pending.ty);
+        let Some(surely) = pending.unsolved(&final_type) else {
+            continue;
+        };
+        for (j, local) in binders.iter().enumerate() {
+            let in_scope = match j < own {
+                true => j < pending.origin,
+                false => pending.scope.contains(local),
+            };
+            if in_scope && !used[j] {
+                match surely {
+                    true => used[j] = true,
+                    false => elab.uncertain = true,
+                }
+            }
+        }
+    }
 
     // `mkBaseName`: the namespace's prefixes count as seen, the body is named first, then
     // the binders it does not depend on, innermost first.
@@ -589,7 +806,8 @@ fn base_name<'a>(naming: &Naming<'_, 'a>, file: u32, number: u32) -> Option<Base
             _ => Shape::Hidden,
         })
         .collect();
-    let mut name = format!("inst{}", generator.core(&body, false));
+    let body_text = generator.core(&body, false);
+    let mut name = format!("inst{body_text}");
     let mut of: Vec<String> = Vec::new();
     for shape in shapes.iter().rev() {
         let text = generator.core(shape, true);
@@ -631,6 +849,8 @@ fn base_name<'a>(naming: &Naming<'_, 'a>, file: u32, number: u32) -> Option<Base
         // Measured on Mathlib, names are mostly wrong when the signature was not read to its
         // end, when both reading and elaborating it guessed, or after a wild guess.
         low_confidence: stopped || (read_with_guess && elab.uncertain) || elab.wild_guess,
+        class: result.head().unwrap_or("").to_string(),
+        bare: body_text.is_empty(),
     })
 }
 
@@ -690,7 +910,7 @@ fn bound_locals(term: &Term<'_>, out: &mut Vec<u32>) {
 }
 
 /// Which binders of an instance its type depends on: those a later binder or the type
-/// mentions, and the instance binders that meet an instance a later part asks for.
+/// mentions, and the binders of a class type that meet an instance a later part asks for.
 fn binder_usage<'a>(
     elab: &mut Elab<'_, '_, 'a>,
     binders: &[u32],
@@ -709,11 +929,11 @@ fn binder_usage<'a>(
     let is_instance = |local: u32, elab: &Elab<'_, '_, 'a>| {
         elab.locals[local as usize].binder == Binder::Instance
     };
+    // Any local of a class type is an instance to Lean, whatever its binder, as
+    // `{m : MeasurableSpace α}` is; only the class of the requirement is matched against it.
     let mut section_types: Vec<Term<'a>> = Vec::new();
     for local in section {
-        if is_instance(*local, elab)
-            && let Some(ty) = elab.local_type(*local)
-        {
+        if let Some(ty) = elab.local_type(*local) {
             section_types.push(elab.zonk(&ty));
         }
     }
@@ -734,13 +954,10 @@ fn binder_usage<'a>(
         };
         let mut exact = Vec::new();
         let mut derived = Vec::new();
-        for j in 0..origin.min(count) {
-            let Some(domain) = &domains[j] else {
+        for (j, domain) in domains.iter().enumerate().take(origin.min(count)) {
+            let Some(domain) = domain.as_ref().filter(|domain| covers(domain)) else {
                 continue;
             };
-            if !is_instance(binders[j], elab) || !covers(domain) {
-                continue;
-            }
             if class_of(domain) == Some(class) {
                 // `SMul R M` does not meet `SMul M M`.
                 if same_arguments(codomain(domain), codomain(&requirement)) {

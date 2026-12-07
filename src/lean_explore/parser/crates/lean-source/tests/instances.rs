@@ -402,3 +402,136 @@ instance (x : Unread) : Inhabited x.carrier := sorry
     assert_eq!(names.len(), 1);
     assert!(names[0].1 && names[0].2, "{names:?}");
 }
+
+const NUMERALS: &str = "
+class HAdd (α : Type u) (β : Type v) (γ : outParam (Type w)) where
+  hAdd : α → β → γ
+
+class OfNat (α : Type u) (n : Nat) where
+  ofNat : α
+
+class NeZero (n : Nat) : Prop where
+  out : True
+
+class AtLeastTwo (n : Nat) : Prop where
+  prop : True
+
+infixl:65 \" + \" => HAdd.hAdd
+
+macro_rules | `($x + $y) => `(binop% HAdd.hAdd $x $y)
+";
+
+#[test]
+fn a_numeral_operand_leaves_its_instance_unsolved() {
+    let names = instance_names(&[(
+        "Mathlib.Basic",
+        &format!(
+            "{CLASSES}{NUMERALS}
+instance (n : Nat) [NeZero n] : AtLeastTwo (n + 1) := sorry
+
+instance (n : Nat) [NeZero n] : AtLeastTwo n := sorry
+"
+        ),
+    )]);
+    let expected = ["instAtLeastTwoHAddNatOfNat", "instAtLeastTwoOfNeZero"];
+    assert_eq!(names, expected.map(exact));
+}
+
+#[test]
+fn a_binder_of_a_class_type_is_an_instance_whatever_its_brackets() {
+    let names = instance_names(&[(
+        "Mathlib.Basic",
+        &format!(
+            "{CLASSES}
+class IsAssociative (α : Type u) [Mul α] : Prop where
+  assoc : True
+
+instance {{α : Type}} {{m : Mul α}} : IsAssociative α := sorry
+"
+        ),
+    )]);
+    assert_eq!(names, [exact("instIsAssociative")]);
+}
+
+#[test]
+fn universe_parameters_come_before_the_binders() {
+    let names = instance_names(&[(
+        "Mathlib.Basic",
+        &format!(
+            "{CLASSES}
+def Wrap.{{v}} (α : Type v) : Type v := α
+
+instance : Inhabited (Wrap Nat) := sorry
+"
+        ),
+    )]);
+    assert_eq!(names, [exact("instInhabitedWrapNat")]);
+}
+
+/// The instances that `deriving` adds to a one-file project, after `--derive-names`, each
+/// with whether its name is approximate.
+fn derived_instances(source: &str) -> Vec<(String, bool)> {
+    let mut parsed = parse(source.as_bytes());
+    let derived = {
+        let files = [SourceFile {
+            module: "Mathlib.Basic",
+            source: source.as_bytes(),
+            parsed: &parsed,
+        }];
+        lean_source::refs::derive_names(&files, &[])
+    };
+    lean_source::refs::apply_derived_names(&mut parsed, &derived[0], false);
+    parsed
+        .decls
+        .iter()
+        .filter(|decl| decl.generated && decl.origin.is_none())
+        .filter(|decl| decl.kind == lean_source::DeclKind::Instance)
+        .filter_map(|decl| Some((decl.name.clone()?, decl.approximate)))
+        .collect()
+}
+
+#[test]
+fn a_derived_instance_is_approximate_where_its_class_may_add_to_the_name() {
+    // Lean names a derived instance after its whole type. `CoeFun` takes the function type
+    // as another explicit argument, as in `instCoeFunDirectSumForall`, and the implicit
+    // category of `IsStable` is named unless it is the namespace, as in
+    // `instIsStableNatOther`.
+    let names = derived_instances(&format!(
+        "{CLASSES}
+class CoeFun (α : Sort u) (γ : outParam (α → Sort v)) where
+  coe : (f : α) → γ f
+
+structure MorphismProperty (C : Type u) where
+  holds : C → Prop
+
+class IsStable {{C : Type u}} (P : MorphismProperty C) : Prop where
+  stable : True
+
+structure Scheme where
+  points : Nat
+
+def Wrapper : Type := Nat
+
+deriving instance CoeFun, Inhabited for Wrapper
+
+namespace Scheme
+
+def isOpen : MorphismProperty Scheme := ⟨fun _ => True⟩
+deriving IsStable
+
+end Scheme
+
+def other : MorphismProperty Nat := ⟨fun _ => True⟩
+deriving IsStable
+"
+    ));
+    assert_eq!(
+        names,
+        [
+            ("instCoeFunWrapper".to_string(), true),
+            exact("instInhabitedWrapper"),
+            exact("Scheme.instIsStableIsOpen"),
+            ("instIsStableOther".to_string(), true),
+        ]
+    );
+}
