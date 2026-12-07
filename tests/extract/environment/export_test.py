@@ -46,6 +46,8 @@ INDEXED = {
     "Pkg.seen_id",
     "Pkg.levels_same",
     "Pkg.shadowed",
+    "Pkg.proof_sides",
+    "Pkg.proof_inside",
 }
 """The constants of the fixture package that are indexed."""
 
@@ -137,6 +139,20 @@ class TestReadStatementExport:
                 "function_name",
                 "(h : ⟪n⟫ = n) : ⟪n⟫ = n",
                 "(h : Pkg.seen (fun k => k) n = n) : Pkg.seen id n = n",
+            ),
+            (
+                "Pkg.proof_sides",
+                ("sides",),
+                "proof_term",
+                "⋯ = ⋯",
+                "congrArg f (Eq.refl a) = Eq.refl (f a)",
+            ),
+            (
+                "Pkg.proof_inside",
+                ("subterms",),
+                "proof_term",
+                "f ⋯ + 1 = (f ⋯).succ",
+                "f (id h₁) + 1 = (f (id h₂)).succ",
             ),
         ],
     )

@@ -94,6 +94,12 @@ theorem levels_same.{u, v} (α : Sort u) (β : Sort v) :
 theorem shadowed (n : Nat) (h : (0 : Fin (n + 1)) = 0) (_ : ∀ n : Nat, (0 : Fin (n + 1)) = 0) :
     (0 : Fin (n + 1)) = 0 := h
 
+theorem proof_sides {α β : Type} (f : α → β) (a : α) :
+    congrArg f (Eq.refl a) = Eq.refl (f a) := rfl
+
+theorem proof_inside (p : Prop) (h₁ h₂ : p) (f : p → Nat) :
+    f (id h₁) + 1 = Nat.succ (f (id h₂)) := rfl
+
 private theorem hidden : True := trivial
 
 end Pkg

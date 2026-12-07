@@ -348,13 +348,14 @@ The first line describes the export. Each further line is one constant: its kind
 
 ### Statements that print alike
 
-Lean's printer leaves out implicit and instance arguments, universe levels and the binder types of `fun`, and notation can make two functions look the same. Two different terms can then print alike: `MonCat.mul_of` reads `a * b = a * b` with a different multiplication on each side, and a theorem can show a hypothesis that reads exactly like its conclusion. A model shown such a statement describes a triviality.
+Lean's printer leaves out implicit and instance arguments, universe levels, the binder types of `fun` and proofs, and notation can make two functions look the same. Two different terms can then print alike: `MonCat.mul_of` reads `a * b = a * b` with a different multiplication on each side, and a theorem can show a hypothesis that reads exactly like its conclusion. A model shown such a statement describes a triviality.
 
-The exporter looks for this on the elaborated term. It compares the hypotheses and the conclusion of each signature as printed, the binder types, the explicit arguments of each application, such as the two sides of an equation, and any two subterms whose visible parts agree. A proof is never a difference, since two proofs of one proposition are equal. Neither is a difference in how universe levels are written, as in `max u v + 1` and `max (u + 1) (v + 1)`, a beta reduction, or which of two variables of one name a term uses, since the binder in scope says which. When two different terms print alike, the signature is printed again with the least detail that tells them apart, trying in order:
+The exporter looks for this on the elaborated term. It compares the hypotheses and the conclusion of each signature as printed, the binder types, the explicit arguments of each application, such as the two sides of an equation, and any two subterms whose visible parts agree. Two terms that differ only in how their universe levels are written, as `max u v + 1` and `max (u + 1) (v + 1)`, or by a beta reduction state the same thing and do not count. Neither do two variables of one name, since the binder in scope says which is meant. Two proofs count only when they prove the same proposition; proofs of different propositions are told apart by where they stand. When two different terms print alike, the signature is printed again with the least detail that tells them apart, trying in order:
 
 | Level | Detail added | Printed first | Printed again |
 | --- | --- | --- | --- |
 | `universe_or_binder` | the universe levels or `fun` binder types that differ | `SSet ⥤ SSet` | `SSet.{u} ⥤ SSet.{max u v}` |
+| `proof_term` | the proofs that differ, when nothing else does | `⋯ = ⋯` | `congr_arg f (Eq.refl a) = Eq.refl (f a)` |
 | `type_ascription` | the type of each part | `‖2‖ = 2` | `‖(2 : ℂ)‖ = (2 : ℝ)` |
 | `named_argument` | the hidden argument that differs, by name | `max = max` | `max (self := x) = max (self := y)` |
 | `function_name` | each function by its full name instead of shared notation | `P.FG ↔ P.FG` | `Subgroup.FG P ↔ Submonoid.FG P.toSubmonoid` |
@@ -363,7 +364,7 @@ The exporter looks for this on the elaborated term. It compares the hypotheses a
 
 The line then also has `signature_plain`, the signature as first printed, `ambiguity`, which parts print alike, `ambiguity_causes`, what tells them apart, and `disambiguation`, the level used, or `unresolved` when no level separates the parts and the plain signature is kept. The instructions tell the model to keep these differences in its description.
 
-On Mathlib at commit aae61ae, 15,443 of the 304,125 indexed constants have parts that print alike. 15,419 are printed again, 13,813 with type ascriptions, 958 with universe levels or binder types, 365 with explicit applications, 234 with named arguments, 39 with full function names and 10 with every argument, and these signatures become 19% longer. Most differ in an implicit or instance argument, often the type of a numeral, as in `(1 : ℚ)` and `(1 : ℕ)`. The other 24 are left `unresolved`: they are numerals, coercions and terms that differ only in universe levels, and in those checked the rest of the statement fixes their type. A text check for an equation or equivalence with the same text on both sides, or a last hypothesis that reads like the conclusion, still finds 32 theorems: in 26 the two sides are the same term, and in 6 they differ only inside proofs (see [Limitations](#limitations)).
+On Mathlib at commit aae61ae, 15,443 of the 304,125 indexed constants have parts that print alike. 15,419 are printed again, 13,813 with type ascriptions, 958 with universe levels or binder types, 365 with explicit applications, 234 with named arguments, 39 with full function names and 10 with every argument, and these signatures become 19% longer. Most differ in an implicit or instance argument, often the type of a numeral, as in `(1 : ℚ)` and `(1 : ℕ)`. The other 24 are left `unresolved`: they are numerals, coercions and terms that differ only in universe levels, and in those checked the rest of the statement fixes their type. A text check for an equation or equivalence with the same text on both sides, or a last hypothesis that reads like the conclusion, still finds 32 theorems: in 26 the two sides are the same term, and in 6 they differ only inside proofs.
 
 ### Parsing with an export
 
@@ -404,7 +405,6 @@ tail -n +2 bar.jsonl >> refreshed.jsonl
 ### Limitations
 
 - Core is read by the parser alone, which does not apply the module system's rule that a declaration of a `module` file is private unless it is public, so core's private declarations are stored as rows. Where Mathlib's export has a constant of the same name, the exported row is kept and core's is left out. At Mathlib commit aae61ae these are `List.orderedInsert` and `Lean.Elab.Command.withWeakNamespace`, which core declares privately in `Lean.LibrarySuggestions.SineQuaNon` and `Lean.Elab.Command.WithWeakNamespace`.
-- Two terms that differ only in proofs count as the same, since any two proofs of one proposition are equal. An equation between two proofs, such as `congr_arg_refl`, is therefore left as it prints, `⋯ = ⋯`.
 
 ### Which route to use
 
