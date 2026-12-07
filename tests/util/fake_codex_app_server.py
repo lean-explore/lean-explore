@@ -19,6 +19,28 @@ def notify(method: str, thread: str, **params: object) -> None:
     send({"method": method, "params": {"threadId": thread, **params}})
 
 
+def fail_turn(behaviour: str, thread: str) -> bool:
+    """Report a turn that ends badly after the model spoke; say if it did."""
+    if behaviour == "narrates-then-fails":
+        words = {"type": "agentMessage", "phase": "commentary", "text": "I will look."}
+        notify("item/completed", thread, item=words)
+        said = {"type": "agentMessage", "text": "Half an answer."}
+        notify("item/completed", thread, item=said)
+        failure = {"message": "401 Unauthorized"}
+        notify("turn/completed", thread, turn={"status": "failed", "error": failure})
+        return True
+    if behaviour == "gives-up":
+        failure = {"message": "Reconnecting... 5/5\n401 Unauthorized"}
+        notify("turn/completed", thread, turn={"status": "failed", "error": failure})
+        return True
+    if behaviour == "interrupted":
+        said = {"type": "agentMessage", "text": "Half an answer."}
+        notify("item/completed", thread, item=said)
+        notify("turn/completed", thread, turn={"status": "interrupted"})
+        return True
+    return False
+
+
 def answer_turn(behaviour: str, thread: str, prompt: str) -> None:
     """Report the outcome of one turn."""
     if behaviour == "retried":
@@ -34,22 +56,7 @@ def answer_turn(behaviour: str, thread: str, prompt: str) -> None:
     if behaviour == "silent":
         notify("turn/completed", thread, turn={"status": "completed"})
         return
-    if behaviour == "narrates-then-fails":
-        words = {"type": "agentMessage", "phase": "commentary", "text": "I will look."}
-        notify("item/completed", thread, item=words)
-        said = {"type": "agentMessage", "text": "Half an answer."}
-        notify("item/completed", thread, item=said)
-        failure = {"message": "401 Unauthorized"}
-        notify("turn/completed", thread, turn={"status": "failed", "error": failure})
-        return
-    if behaviour == "gives-up":
-        failure = {"message": "Reconnecting... 5/5\n401 Unauthorized"}
-        notify("turn/completed", thread, turn={"status": "failed", "error": failure})
-        return
-    if behaviour == "interrupted":
-        said = {"type": "agentMessage", "text": "Half an answer."}
-        notify("item/completed", thread, item=said)
-        notify("turn/completed", thread, turn={"status": "interrupted"})
+    if fail_turn(behaviour, thread):
         return
     if behaviour == "slow":
         return
