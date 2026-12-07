@@ -58,18 +58,39 @@ def _environment(directory: Path) -> dict[str, str]:
         directory: A directory that lasts as long as the server.
 
     Returns:
-        The environment to start the server with. Without a stored sign-in,
-        as when an API key is used, the user's own home is kept.
+        The environment to start the server with. The user's own home is
+        kept when there is no stored sign-in, as when an API key is used,
+        and when the link cannot be made, as on Windows without the right
+        to create links.
     """
     environment = dict(os.environ)
     user_home = Path(environment.get("CODEX_HOME") or Path.home() / ".codex")
-    sign_in = user_home / "auth.json"
-    if sign_in.is_file():
-        home = directory / "codex-home"
-        home.mkdir()
+    # Absolute, because the link is read from another directory.
+    sign_in = (user_home / "auth.json").resolve()
+    if not sign_in.is_file():
+        return environment
+    home = directory / "codex-home"
+    home.mkdir()
+    try:
         (home / "auth.json").symlink_to(sign_in)
-        environment["CODEX_HOME"] = str(home)
+    except OSError as error:
+        logger.warning("Using the user's Codex home: cannot link sign-in: %s", error)
+        return environment
+    environment["CODEX_HOME"] = str(home)
     return environment
+
+
+def _reason(error: Any) -> str:
+    """Give an error's own words, with its line breaks.
+
+    The lines of a failure are read one by one to tell a passing failure
+    from a lasting one, so they must not be flattened into one line of JSON.
+    """
+    if isinstance(error, dict) and isinstance(error.get("message"), str):
+        details = error.get("additionalDetails")
+        extra = f"\n{details}" if isinstance(details, str) else ""
+        return error["message"] + extra
+    return json.dumps(error)
 
 
 class CodexServerError(RuntimeError):
@@ -83,6 +104,7 @@ class _Turn:
     done: asyncio.Event = field(default_factory=asyncio.Event)
     text: str | None = None
     failure: str = ""
+    identifier: str | None = None
 
 
 class CodexAppServerGenerator:
@@ -130,7 +152,7 @@ class CodexAppServerGenerator:
             running = self._reader is not None and not self._reader.done()
             if running and self._process is not None:
                 return
-            await self.close()
+            await self._stop()
             self._directory = tempfile.TemporaryDirectory()
             self._process = await asyncio.create_subprocess_exec(
                 *self.command(),
@@ -151,7 +173,7 @@ class CodexAppServerGenerator:
             except BaseException:
                 # A server that was never greeted answers nothing, so it
                 # must not be taken for a running one by the next request.
-                await self.close()
+                await self._stop()
                 raise
 
     async def _send(self, message: dict[str, Any]) -> None:
@@ -209,7 +231,7 @@ class CodexAppServerGenerator:
             if answer is None or answer.done():
                 return
             if "error" in message:
-                answer.set_exception(CodexServerError(json.dumps(message["error"])))
+                answer.set_exception(CodexServerError(_reason(message["error"])))
             else:
                 answer.set_result(message.get("result") or {})
             return
@@ -226,13 +248,17 @@ class CodexAppServerGenerator:
         """Record a notification about a request in progress."""
         item = params.get("item") or {}
         if method == "item/completed" and item.get("type") == "agentMessage":
-            turn.text = item.get("text")
+            # Commentary is the model talking before it answers.
+            if item.get("phase") != "commentary":
+                turn.text = item.get("text")
         elif method == "error" and not params.get("willRetry"):
-            turn.failure = json.dumps(params.get("error") or {})
+            turn.failure = _reason(params.get("error") or {})
         elif method == "turn/completed":
-            failure = (params.get("turn") or {}).get("error")
-            if failure:
-                turn.failure = json.dumps(failure)
+            outcome = params.get("turn") or {}
+            if outcome.get("error"):
+                turn.failure = _reason(outcome["error"])
+            elif outcome.get("status") in ("failed", "interrupted"):
+                turn.failure = turn.failure or f"the turn was {outcome['status']}"
             turn.done.set()
 
     async def _answer(self, prompt: str) -> _Turn:
@@ -252,7 +278,7 @@ class CodexAppServerGenerator:
         thread = started["thread"]["id"]
         turn = self._turns[thread] = _Turn()
         try:
-            await self._request(
+            begun = await self._request(
                 "turn/start",
                 {
                     "threadId": thread,
@@ -260,10 +286,28 @@ class CodexAppServerGenerator:
                     "input": [{"type": "text", "text": prompt}],
                 },
             )
+            turn.identifier = (begun.get("turn") or {}).get("id")
             await turn.done.wait()
         finally:
             self._turns.pop(thread, None)
+            await self._release(thread, turn)
         return turn
+
+    async def _release(self, thread: str, turn: _Turn) -> None:
+        """Tell the server that a thread is no longer wanted.
+
+        The server keeps a thread loaded while anyone is subscribed to it,
+        and keeps working on a turn that its caller has given up on.
+        """
+        messages = [("thread/unsubscribe", {"threadId": thread})]
+        if not turn.done.is_set() and turn.identifier:
+            interrupt = {"threadId": thread, "turnId": turn.identifier}
+            messages.insert(0, ("turn/interrupt", interrupt))
+        with contextlib.suppress(CodexServerError, OSError):
+            for method, params in messages:
+                # The answers are of no use, so nobody waits for them.
+                identifier = next(self._identifiers)
+                await self._send({"id": identifier, "method": method, "params": params})
 
     async def _run(self, prompt: str) -> _Turn:
         """Start the server if needed, then run one prompt."""
@@ -292,15 +336,24 @@ class CodexAppServerGenerator:
             check_permanent_failure("codex", str(error))
             logger.warning("Codex app server request failed: %s", error)
             return None
-        if isinstance(turn.text, str) and turn.text.strip():
-            return turn.text.strip()
+        # A turn that failed gives no answer, whatever the model said first.
         check_permanent_failure("codex", turn.failure)
         if turn.failure:
             logger.warning("Codex app server gave no answer: %s", turn.failure)
+            return None
+        if isinstance(turn.text, str) and turn.text.strip():
+            return turn.text.strip()
         return None
 
     async def close(self) -> None:
         """Stop the server and every program it started."""
+        # Not while the server is being started, or the start would finish
+        # after this returned and leave a server running.
+        async with self._starting:
+            await self._stop()
+
+    async def _stop(self) -> None:
+        """Stop the server; the caller holds the start lock."""
         process, self._process = self._process, None
         if process is not None:
             if os.name == "posix":

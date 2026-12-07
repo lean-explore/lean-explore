@@ -59,7 +59,7 @@ class PromptDeclaration:
     """Names of the quoted definitions that belong to this declaration."""
 
 
-PROMPT_VERSION = "2"
+PROMPT_VERSION = "3"
 """Bump when the instructions or the layout of a prompt change in a way that
 should regenerate existing descriptions."""
 

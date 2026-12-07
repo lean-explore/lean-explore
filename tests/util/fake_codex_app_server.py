@@ -4,8 +4,8 @@ Run as a script with a behaviour name; see ``BEHAVIOURS``.
 """
 
 import json
+import os
 import sys
-import time
 
 
 def send(message: dict) -> None:
@@ -34,11 +34,31 @@ def answer_turn(behaviour: str, thread: str, prompt: str) -> None:
     if behaviour == "silent":
         notify("turn/completed", thread, turn={"status": "completed"})
         return
+    if behaviour == "narrates-then-fails":
+        words = {"type": "agentMessage", "phase": "commentary", "text": "I will look."}
+        notify("item/completed", thread, item=words)
+        said = {"type": "agentMessage", "text": "Half an answer."}
+        notify("item/completed", thread, item=said)
+        failure = {"message": "401 Unauthorized"}
+        notify("turn/completed", thread, turn={"status": "failed", "error": failure})
+        return
+    if behaviour == "gives-up":
+        failure = {"message": "Reconnecting... 5/5\n401 Unauthorized"}
+        notify("turn/completed", thread, turn={"status": "failed", "error": failure})
+        return
+    if behaviour == "interrupted":
+        said = {"type": "agentMessage", "text": "Half an answer."}
+        notify("item/completed", thread, item=said)
+        notify("turn/completed", thread, turn={"status": "interrupted"})
+        return
     if behaviour == "slow":
-        time.sleep(30)
+        return
     item = {"type": "agentMessage", "text": f"  Answer to: {prompt}  "}
     notify("item/completed", thread, item={"type": "userMessage"})
     notify("item/completed", thread, item=item)
+    if behaviour == "narrates":
+        words = {"type": "agentMessage", "phase": "commentary", "text": "Done."}
+        notify("item/completed", thread, item=words)
     notify("turn/completed", thread, turn={"status": "completed"})
 
 
@@ -48,6 +68,9 @@ def main(behaviour: str) -> None:
     for line in sys.stdin:
         message = json.loads(line)
         method, identifier = message.get("method"), message.get("id")
+        if os.environ.get("FAKE_CODEX_LOG"):
+            with open(os.environ["FAKE_CODEX_LOG"], "a") as log:
+                log.write(f"{method}\n")
         if method == "initialize":
             if behaviour == "mute":
                 continue
@@ -70,7 +93,7 @@ def main(behaviour: str) -> None:
             notify("turn/completed", "another-thread", turn={})
             send({"id": identifier, "result": {"thread": {"id": f"thread-{threads}"}}})
         elif method == "turn/start":
-            send({"id": identifier, "result": {"turn": {}}})
+            send({"id": identifier, "result": {"turn": {"id": "turn-1"}}})
             if behaviour == "dies":
                 sys.exit(1)
             params = message["params"]

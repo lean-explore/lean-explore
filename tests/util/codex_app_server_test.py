@@ -2,7 +2,6 @@
 
 import asyncio
 import os
-import sys
 from pathlib import Path
 
 import pytest
@@ -15,32 +14,8 @@ from lean_explore.util.text_generation import (
     create_text_generator,
 )
 
-FAKE_SERVER = Path(__file__).with_name("fake_codex_app_server.py")
 
-
-@pytest.fixture
-def installed(monkeypatch):
-    """Pretend the ``codex`` command is installed."""
-    monkeypatch.setattr(text_generation.shutil, "which", lambda program: program)
-
-
-@pytest.fixture
-async def server(installed):
-    """Create generators that talk to the stand-in server, and stop them."""
-    started = []
-
-    def create(behaviour: str = "answers") -> CodexAppServerGenerator:
-        generator = CodexAppServerGenerator("gpt-test")
-        generator.command = lambda: [sys.executable, str(FAKE_SERVER), behaviour]
-        started.append(generator)
-        return generator
-
-    yield create
-    for generator in started:
-        await generator.close()
-
-
-def test_command_switches_off_what_a_text_request_does_not_need(installed):
+def test_command_switches_off_what_a_text_request_does_not_need(codex_installed):
     """The server is started without the tool features."""
     command = CodexAppServerGenerator("gpt-test").command()
 
@@ -81,7 +56,7 @@ def test_missing_program(monkeypatch):
         CodexAppServerGenerator("gpt-test")
 
 
-def test_provider_is_registered(installed):
+def test_provider_is_registered(codex_installed):
     """The provider is created by name, with reasoning off by default."""
     generator = create_text_generator("codex-server")
 
