@@ -38,7 +38,8 @@ class Declaration(BaseModel):
     statement_confidence: str | None = None
     """How the section variables of ``statement_context`` were chosen:
     ``exact`` when Lean's rule decides each on the text, ``approximated``
-    when a heuristic decides some."""
+    when a heuristic decides some. A statement from a build's export is
+    ``exact``, or ``ambiguous`` when two of its parts still print alike."""
 
     name_confidence: str | None = None
     """How far the name can be trusted when source extraction reports it:

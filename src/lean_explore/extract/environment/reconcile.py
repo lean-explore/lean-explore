@@ -25,7 +25,8 @@ the body of a definition, and the names a signature refers to. Per module:
   command naming one, the constant is shown as generated from it: its source
   text and link are those of the declaration, the declaration is its first
   reference, so its definition is quoted, and its note names it. Every row
-  of the export has ``exact`` as its statement and name confidence.
+  of the export has ``exact`` as its name confidence, and as its statement
+  confidence unless two parts of its signature still print alike.
 - Declarations of the parser that are not indexed constants are dropped: a
   name an attribute was guessed to generate that Lean does not have, and a
   declaration whose constant is left out of the index.
@@ -75,6 +76,14 @@ FALLBACK_ROUTE = "fallback"
 EXACT = "exact"
 """Statement and name confidence of a row from the export. Its name is the
 constant's, and its signature binds exactly the arguments Lean elaborated."""
+
+AMBIGUOUS = "ambiguous"
+"""Statement confidence of a row from the export whose signature still has two
+parts that print alike: no level of detail the exporter tries tells them apart
+(``disambiguation`` is ``unresolved``)."""
+
+UNRESOLVED = "unresolved"
+"""The exporter's ``disambiguation`` when no level separates some pair."""
 
 Row = tuple[Declaration, list[str]]
 """A stored declaration with the names its signature refers to."""
@@ -257,7 +266,9 @@ def _row(
         dependencies=None,
         statement_context=exact_statement(constant, body),
         statement_note=note,
-        statement_confidence=EXACT,
+        statement_confidence=(
+            AMBIGUOUS if constant.disambiguation == UNRESOLVED else EXACT
+        ),
         name_confidence=EXACT,
         statement_route=ENVIRONMENT_ROUTE,
     )
