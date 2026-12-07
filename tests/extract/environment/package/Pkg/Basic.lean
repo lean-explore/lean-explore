@@ -100,6 +100,10 @@ theorem proof_sides {α β : Type} (f : α → β) (a : α) :
 theorem proof_inside (p : Prop) (h₁ h₂ : p) (f : p → Nat) :
     f (id h₁) + 1 = Nat.succ (f (id h₂)) := rfl
 
+theorem seen_add (n : Nat)
+    (h : seen (fun k => @HAdd.hAdd Nat Nat Nat (@instHAdd Nat ⟨Nat.add⟩) k k) n = n) :
+    seen (fun k => k + k) n = n := h
+
 private theorem hidden : True := trivial
 
 end Pkg

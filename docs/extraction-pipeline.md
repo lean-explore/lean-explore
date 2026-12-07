@@ -360,9 +360,11 @@ The exporter looks for this on the elaborated term. It compares the hypotheses a
 | `named_argument` | the hidden argument that differs, by name | `max = max` | `max (self := x) = max (self := y)` |
 | `function_name` | each function by its full name instead of shared notation | `P.FG ↔ P.FG` | `Subgroup.FG P ↔ Submonoid.FG P.toSubmonoid` |
 | `explicit_application` | every argument of the applications concerned | `𝓝 a ≤ 𝓝 a` | `@nhds α t₁ a ≤ @nhds α t₂ a` |
+| `explicit_path` | every argument, without notation, in the terms from the difference up to the first that shows it, as when `↥S` hides which instance the membership in `S` uses | | |
+| `full_detail` | everything `pp.all` prints, proofs included, in those terms | | |
 | `explicit_signature` | every argument of the whole signature | | |
 
-The line then also has `signature_plain`, the signature as first printed, `ambiguity`, which parts print alike, `ambiguity_causes`, what tells them apart, and `disambiguation`, the level used, or `unresolved` when no level separates the parts and the plain signature is kept. The instructions tell the model to keep these differences in its description.
+The line then also has `signature_plain`, the signature as first printed, `ambiguity`, which parts print alike, `ambiguity_causes`, what tells them apart, and `disambiguation`, the level used, or `unresolved` when some pair of parts prints alike at every level; the signature then shows apart only the other pairs. The instructions tell the model to keep these differences in its description.
 
 On Mathlib at commit aae61ae, 15,443 of the 304,125 indexed constants have parts that print alike. 15,419 are printed again, 13,813 with type ascriptions, 958 with universe levels or binder types, 365 with explicit applications, 234 with named arguments, 39 with full function names and 10 with every argument, and these signatures become 19% longer. Most differ in an implicit or instance argument, often the type of a numeral, as in `(1 : ℚ)` and `(1 : ℕ)`. The other 24 are left `unresolved`: they are numerals, coercions and terms that differ only in universe levels, and in those checked the rest of the statement fixes their type. A text check for an equation or equivalence with the same text on both sides, or a last hypothesis that reads like the conclusion, still finds 32 theorems: in 26 the two sides are the same term, and in 6 they differ only inside proofs.
 

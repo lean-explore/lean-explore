@@ -52,8 +52,8 @@ has `signature_plain`, the signature printed as above; `ambiguity`, which parts 
 `ambiguity_causes`, what tells them apart (`universe`, `binder_type`, `proof`, `instance`,
 `implicit`, `notation`, `numeral` or `coercion`); and `disambiguation`, the detail added
 (`universe_or_binder`, `proof_term`, `type_ascription`, `named_argument`, `function_name`,
-`explicit_application`, `explicit_signature`, or `unresolved` when even that leaves them alike
-and the plain signature is kept).
+`explicit_application`, `explicit_path`, `full_detail`, `explicit_signature`, or `unresolved`
+when some pair prints alike at every level, and only the other pairs are shown apart).
 
 A failure on one constant is recorded in its `errors` and does not stop the export. Only the
 core `Lean` API is used, so the script runs in the workspace of any package; it has been run
@@ -252,10 +252,16 @@ separates them, tried in this order, and showing one of several differences when
   notation or coercion arrow they share, `Subgroup.FG P ↔ Submonoid.FG P.toSubmonoid`;
 - `explicit_application`: every argument of the applications that hide the difference, without
   field notation there;
+- `explicit_path`: every argument, and no notation, field notation, coercion arrow or structure
+  instance notation, in the terms from a difference up to the first that separates the parts,
+  as when `↥S` leaves out which instance the membership in `S` uses;
+- `full_detail`: everything `pp.all` shows, proofs included, in the differences and in the terms
+  above them;
 - `explicit_signature`: every argument in the whole signature, without field notation.
 A notation can also leave out an explicit argument, as `⟦a⟧` leaves out the setoid of
 `Quotient.mk s a`; `function_name` and `explicit_application` then also apply to the
-application around it.
+application around it. The printer writes the type of a group of binders such as `{a b : ↥S}`
+once, at the last binder, so detail added to the type of one binder of a group is added to all.
 -/
 
 /-- A subterm's position, as the child indices `SubExpr.Pos` pushes from the root: function
@@ -871,14 +877,88 @@ def annotate (level : Nat) (d : Difference) : Option (Array Annotation) := Id.ru
     return some notes
   | _ => return none
 
+/-- The annotations, with a copy of each at the corresponding position in the type of every
+binder that follows its binder with the same type. The printer groups such binders, as in
+`{b d : ↥S}`, and prints their type at the last of them. `e` is the term at `base`. -/
+partial def spreadToGroups (e : Expr) (base : Path) (notes : Array Annotation) :
+    Array Annotation :=
+  notes.foldl (init := notes) fun found a =>
+    if base.isPrefixOf a.path then
+      found ++ copies e (a.path.extract base.size a.path.size).toList base a
+    else found
+where
+  copies (e : Expr) (rest : List Nat) (here : Path) (a : Annotation) : Array Annotation :=
+    match rest, e with
+    | [], _ => #[]
+    | _, .mdata _ body => copies body rest here a
+    | 0 :: tail, .forallE _ t body info | 0 :: tail, .lam _ t body info =>
+      copies t tail (here.push 0) a ++
+        following (t.liftLooseBVars 0 1) info tail body (here.push 1) a
+    | 1 :: tail, .forallE _ _ body _ | 1 :: tail, .lam _ _ body _ =>
+      copies body tail (here.push 1) a
+    | 0 :: tail, .app f _ => copies f tail (here.push 0) a
+    | 1 :: tail, .app _ x => copies x tail (here.push 1) a
+    | 0 :: tail, .letE _ t _ _ _ => copies t tail (here.push 0) a
+    | 1 :: tail, .letE _ _ v _ _ => copies v tail (here.push 1) a
+    | 2 :: tail, .letE _ _ _ body _ => copies body tail (here.push 2) a
+    | 0 :: tail, .proj _ _ body => copies body tail (here.push 0) a
+    | _, _ => #[]
+  /-- Copies in the binders of `e` that have the binder type `type`, written under them. -/
+  following (type : Expr) (info : BinderInfo) (tail : List Nat) (e : Expr) (here : Path)
+      (a : Annotation) : Array Annotation :=
+    match e with
+    | .forallE _ t body i | .lam _ t body i =>
+      if t == type && i == info && !i.isInstImplicit then
+        let path := here.push 0 ++ tail.toArray
+        #[{ a with path }] ++ copies t tail (here.push 0) a ++
+          following (type.liftLooseBVars 0 1) info tail body (here.push 1) a
+      else #[]
+    | _ => #[]
+
 /-- Whether two parts print differently under some annotations. -/
 def separated (a : Ambiguity) (notes : Array Annotation) (explicit : Bool) : MetaM Bool := do
-  let l ← printTerm a.leftTerm (optionsBelow notes a.left) explicit
-  let r ← printTerm a.rightTerm (optionsBelow notes a.right) explicit
+  let l ← printTerm a.leftTerm (optionsBelow (spreadToGroups a.leftTerm a.left notes) a.left)
+    explicit
+  let r ← printTerm a.rightTerm (optionsBelow (spreadToGroups a.rightTerm a.right notes) a.right)
+    explicit
   return l != r
 
-/-- The lowest level that separates two parts, with its annotations: `7` is the whole
-signature with every argument, `8` none of them. -/
+/-- The positions from a part down to a subterm of it, the part's own first. -/
+def pathDown (root target : Path) : Array Path :=
+  (Array.range (target.size - root.size + 1)).map fun k => target.extract 0 (root.size + k)
+
+/-- Every argument, and no notation, field notation, coercion arrow or structure instance
+notation, at one position. -/
+def explicitAt (p : Path) : Array Annotation :=
+  #[⟨p, `pp.explicit, true⟩, ⟨p, `pp.notation, false⟩, ⟨p, `pp.fieldNotation, false⟩,
+    ⟨p, `pp.coercions, false⟩, ⟨p, `pp.structureInstances, false⟩, ⟨p, `pp.funBinderTypes, true⟩]
+
+/-- What `pp.all` shows, proofs included, at one position. -/
+def allAt (p : Path) : Array Annotation :=
+  #[⟨p, `pp.all, true⟩, ⟨p, `pp.proofs, true⟩]
+
+/-- The annotations of level `7` for one difference: `explicitAt` at the difference and at the
+terms above it, up to the first that separates the parts, or `none` if the part itself does
+not. -/
+def explicitPath (a : Ambiguity) (d : Difference) : MetaM (Option (Array Annotation)) := do
+  let left := pathDown a.left d.left
+  let right := pathDown a.right d.right
+  let mut notes := alwaysShown d
+  for k in [0:min left.size right.size] do
+    notes := notes ++ explicitAt left[left.size - 1 - k]! ++ explicitAt right[right.size - 1 - k]!
+    if ← separated a notes false then return some notes
+  return none
+
+/-- The annotations of level `8`: `allAt` at the differences, at every term below them and at
+every term above them up to the parts. -/
+def fullDetail (a : Ambiguity) : Array Annotation :=
+  a.differences.foldl (init := #[]) fun notes d =>
+    notes ++ alwaysShown d ++ throughout d `pp.all ++ throughout d `pp.proofs ++
+      ((pathDown a.left d.left ++ pathDown a.right d.right).flatMap allAt)
+
+/-- The lowest level that separates two parts, with its annotations: `7` shows every argument of
+the terms from a difference up to the parts, `8` everything about them, `9` is the whole
+signature with every argument, `10` none of them. -/
 def chooseLevel (a : Ambiguity) : MetaM (Nat × Array Annotation) := do
   for level in [1, 2, 3, 4, 5, 6] do
     -- One difference is often enough, as when a hidden argument differs and so do terms
@@ -897,7 +977,13 @@ def chooseLevel (a : Ambiguity) : MetaM (Nat × Array Annotation) := do
         if let (some notes, some (l, r)) := (annotate level d, d.enclosing) then
           let around := if level == 5 then namedFunctions l r else explicitApplications l r
           if ← separated a (notes ++ around) false then return (level, notes ++ around)
-  if ← separated a #[] true then return (7, #[]) else return (8, #[])
+  -- A notation further up can leave out the whole application, as `↥S` leaves out the
+  -- membership inside `Subtype fun x => x ∈ S`.
+  for d in a.differences do
+    if let some notes ← explicitPath a d then return (7, notes)
+  let notes := fullDetail a
+  if ← separated a notes false then return (8, notes)
+  if ← separated a #[] true then return (9, #[]) else return (10, #[])
 
 /-- The names of the levels, by number. -/
 def levelName : Nat → String
@@ -908,7 +994,9 @@ def levelName : Nat → String
   | 4 => "named_argument"
   | 5 => "function_name"
   | 6 => "explicit_application"
-  | 7 => "explicit_signature"
+  | 7 => "explicit_path"
+  | 8 => "full_detail"
+  | 9 => "explicit_signature"
   | _ => "unresolved"
 
 /-- The signature printed with options at chosen positions. `delabForallParamsWithSignature`
@@ -916,7 +1004,7 @@ drops options below the colon, so the type after it is printed again with them. 
 def signatureWith (name : Name) (notes : Array Annotation) (explicit : Bool) : MetaM Format := do
   let info ← getConstInfo name
   let e := Expr.const name (info.levelParams.map mkLevelParam)
-  let options := optionsBelow notes #[]
+  let options := optionsBelow (spreadToGroups info.type #[1] notes) #[]
   let withNotes : Delab := do
     let c ← getExpr
     let idStx ← descend c 0 <|
@@ -992,16 +1080,17 @@ def disambiguate (name : Name) : MetaM (Option Disambiguated) := do
   let (outerNotes, outerLevel) := combine outer
   let mut notes := outerNotes
   let mut level := outerLevel
-  if level ≤ 6 && !(← allApart notes false) then
+  if level ≤ 8 && !(← allApart notes false) then
     let (allNotes, allLevel) := combine found
-    if allLevel ≤ 6 && (← allApart allNotes false) then
+    if allLevel ≤ 8 && (← allApart allNotes false) then
       notes := allNotes
       level := allLevel
-    else level := 7
-  if level == 7 && !(← allApart #[] true) then level := 8
-  -- Printing every argument does not help when it leaves the parts alike.
-  let text ← if level == 8 then signatureWith name #[] false
-    else signatureWith name notes (level == 7)
+    else level := 9
+  if level == 9 && !(← allApart notes true) then level := 10
+  -- Printing every argument does not help when it leaves the parts alike; the pairs that some
+  -- level separates are still shown apart.
+  if level == 10 then notes := (combine found).1
+  let text ← signatureWith name notes (level == 9)
   let kinds := outer.map (·.kind)
   let causes := outer.foldl (fun acc f => acc ++ f.causes) #[]
   let sorted (xs : Array String) := xs.toList.eraseDups.toArray.qsort fun x y => decide (x < y)

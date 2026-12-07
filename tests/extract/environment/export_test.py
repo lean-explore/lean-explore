@@ -48,6 +48,7 @@ INDEXED = {
     "Pkg.shadowed",
     "Pkg.proof_sides",
     "Pkg.proof_inside",
+    "Pkg.seen_add",
 }
 """The constants of the fixture package that are indexed."""
 
@@ -153,6 +154,14 @@ class TestReadStatementExport:
                 "proof_term",
                 "f ⋯ + 1 = (f ⋯).succ",
                 "f (id h₁) + 1 = (f (id h₂)).succ",
+            ),
+            (
+                "Pkg.seen_add",
+                ("hypothesis_conclusion",),
+                "explicit_path",
+                "(h : ⟪n⟫ = n) : ⟪n⟫ = n",
+                "Pkg.seen (fun (k : Nat) => "
+                "@HAdd.hAdd Nat Nat Nat (@instHAdd Nat instAddNat) k k) n = n",
             ),
         ],
     )

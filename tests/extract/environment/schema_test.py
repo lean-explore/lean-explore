@@ -88,6 +88,8 @@ DISAMBIGUATIONS = {
     "named_argument",
     "function_name",
     "explicit_application",
+    "explicit_path",
+    "full_detail",
     "explicit_signature",
     "unresolved",
 }
