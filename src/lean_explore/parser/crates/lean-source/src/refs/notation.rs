@@ -1019,6 +1019,12 @@ impl<'t> NotationTable<'t> {
         self.closers.get(atom as usize).copied().unwrap_or(false)
     }
 
+    /// The notations whose first atom has the given number.
+    pub fn by_first_atom(&self, atom: u32) -> impl Iterator<Item = &Notation<'t>> {
+        let indexes = self.by_atom.get(atom as usize).into_iter().flatten();
+        indexes.map(|index| &self.notations[*index as usize])
+    }
+
     /// The notation that an atom written in a term stands for.
     ///
     /// `is_active` tells whether a notation can be used there, `before` what comes just

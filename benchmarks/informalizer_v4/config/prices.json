@@ -1,0 +1,14 @@
+{
+  "_comment": "Dollars per million tokens. Every paid command refuses to run until status is confirmed: check each price against the provider's page on the day of the run, update as_of and source, then set status to confirmed. Plan-based usage (codex-server) is converted at these API prices. billing is per_token unless set; only an entry marked subscription or free may list a zero price for a paid provider.",
+  "as_of": "2026-11-27",
+  "source": "OpenRouter list prices as recorded by the earlier informalizer benchmark on 2026-11-27; the 1017 DeepSeek snapshot is assumed to cost the same as deepseek-v4.1-flash",
+  "status": "unconfirmed",
+  "currency": "USD",
+  "per_million_tokens": {
+    "gpt-6.1-terra": {"input": 1.0, "cached_input": 0.05, "output": 5.0, "billing": "subscription", "source": "OpenRouter list price of the same model, recorded 2026-11-27; codex-server usage is billed by the plan and converted at these prices"},
+    "deepseek/deepseek-v4.1-flash-1017": {"input": 0.14, "cached_input": 0.0042, "output": 0.42, "source": "assumed equal to deepseek-v4.1-flash, recorded 2026-11-27"},
+    "anthropic/claude-haiku-5.5": {"input": 0.1, "output": 0.5, "source": "OpenRouter list price recorded 2026-11-27"},
+    "anthropic/claude-sonnet-5.5": {"input": 2.0, "output": 10.0, "source": "OpenRouter list price recorded 2026-11-27"},
+    "fake": {"input": 0.0, "output": 0.0, "billing": "free", "source": "offline test provider"}
+  }
+}

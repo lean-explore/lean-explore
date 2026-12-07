@@ -33,7 +33,9 @@ from lean_explore.extract.docgen.sqlite_reader import (
     validate_docgen_sqlite,
 )
 from lean_explore.extract.docgen.writer import insert_declarations_batch
-from lean_explore.extract.packages.config import ExtractionMethod
+from lean_explore.extract.environment.reconcile import ENVIRONMENT_ROUTE
+from lean_explore.extract.packages.config import ExtractionMethod, PackageConfig
+from lean_explore.extract.settings import ParseSettings
 from lean_explore.extract.source.reader import extract_source_package
 from lean_explore.extract.types import Declaration
 
@@ -85,7 +87,10 @@ def _detect_docgen_format(workspace_path: Path) -> str:
 
 
 def _extract_package(
-    lean_root: Path, package_name: str, known_names: Collection[str] = ()
+    lean_root: Path,
+    package_name: str,
+    known_names: Collection[str] = (),
+    settings: ParseSettings | None = None,
 ) -> list[Declaration]:
     """Extract the declarations of one package workspace.
 
@@ -94,6 +99,8 @@ def _extract_package(
         package_name: Registry name of the package (and its workspace).
         known_names: Names extracted from earlier packages, which a source
             package's signatures can refer to.
+        settings: How a source package's names are derived and kept, and the
+            statement export of each source package that has one.
 
     Returns:
         The package's declarations, or an empty list if the workspace has no
@@ -102,8 +109,34 @@ def _extract_package(
     from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 
     package_config = PACKAGE_REGISTRY[package_name]
+    statement_export = (settings or ParseSettings()).statement_exports.get(package_name)
     if package_config.extraction is ExtractionMethod.SOURCE:
-        return extract_source_package(lean_root, package_config, known_names)
+        return extract_source_package(
+            lean_root, package_config, known_names, settings, statement_export
+        )
+    if statement_export is not None:
+        logger.warning(
+            "[%s] Ignoring the statement export: the package is read from "
+            "doc-gen4 output",
+            package_name,
+        )
+    return _extract_docgen_package(lean_root, package_name, package_config)
+
+
+def _extract_docgen_package(
+    lean_root: Path, package_name: str, package_config: PackageConfig
+) -> list[Declaration]:
+    """Extract the declarations of a package from its doc-gen4 output.
+
+    Args:
+        lean_root: Root directory containing the package workspaces.
+        package_name: Registry name of the package (and its workspace).
+        package_config: Configuration of the package.
+
+    Returns:
+        The package's declarations, or an empty list if the workspace has no
+        doc-gen4 output.
+    """
     workspace_path = lean_root / package_name
     docgen_format = _detect_docgen_format(workspace_path)
 
@@ -145,11 +178,45 @@ def _extract_package(
     return declarations
 
 
-def _extract_all_packages(lean_root: Path) -> list[Declaration]:
+def _prefer_exported(
+    declarations: list[Declaration],
+) -> tuple[list[Declaration], int]:
+    """Drop the parser rows of names that a statement export has.
+
+    An export lists the constants of an environment that imports every
+    package extracted before it, and a name is one constant there. A row that
+    the parser read in another package under the same name, such as a
+    declaration that a ``module`` file of core keeps private, is therefore not
+    that constant, and the exported row takes the name.
+
+    Args:
+        declarations: The rows of every package, in extraction order.
+
+    Returns:
+        The rows kept, in order, and the number left out.
+    """
+    exported = {
+        row.name for row in declarations if row.statement_route == ENVIRONMENT_ROUTE
+    }
+    kept = [
+        row
+        for row in declarations
+        if row.name not in exported
+        or row.statement_route == ENVIRONMENT_ROUTE
+        or row.name_confidence is None
+    ]
+    return kept, len(declarations) - len(kept)
+
+
+def _extract_all_packages(
+    lean_root: Path, settings: ParseSettings | None = None
+) -> list[Declaration]:
     """Extract declarations from every package workspace in dependency order.
 
     Args:
         lean_root: Root directory containing the package workspaces.
+        settings: How source packages' names are derived and kept, and their
+            statement exports.
 
     Returns:
         All extracted declarations, with auto-generated projections removed.
@@ -162,7 +229,7 @@ def _extract_all_packages(lean_root: Path) -> list[Declaration]:
     all_declarations: list[Declaration] = []
     known_names: set[str] = set()
     for package_name in get_extraction_order():
-        declarations = _extract_package(lean_root, package_name, known_names)
+        declarations = _extract_package(lean_root, package_name, known_names, settings)
         known_names.update(declaration.name for declaration in declarations)
         all_declarations.extend(declarations)
 
@@ -170,6 +237,13 @@ def _extract_all_packages(lean_root: Path) -> list[Declaration]:
         raise FileNotFoundError("No declarations extracted from any package workspace")
 
     logger.info("Total declarations extracted: %d", len(all_declarations))
+    all_declarations, replaced = _prefer_exported(all_declarations)
+    if replaced:
+        logger.info(
+            "Left out %d parser rows whose names a statement export gives "
+            "another package",
+            replaced,
+        )
 
     # Filter out auto-generated 'to*' projections that share source with parent
     all_declarations, projection_count = filter_auto_generated_projections(
@@ -180,7 +254,11 @@ def _extract_all_packages(lean_root: Path) -> list[Declaration]:
     return all_declarations
 
 
-async def extract_declarations(engine: AsyncEngine, batch_size: int = 1000) -> None:
+async def extract_declarations(
+    engine: AsyncEngine,
+    batch_size: int = 1000,
+    settings: ParseSettings | None = None,
+) -> None:
     """Extract all declarations from doc-gen4 data and load into database.
 
     Automatically detects whether each package uses the newer SQLite format
@@ -191,11 +269,14 @@ async def extract_declarations(engine: AsyncEngine, batch_size: int = 1000) -> N
     Args:
         engine: SQLAlchemy async engine for database connection.
         batch_size: Number of declarations to insert per database transaction.
+        settings: How source packages' names are derived and kept, and the
+            files ``lean/ExportStatements.lean`` wrote from builds of source
+            packages; defaults to ``ParseSettings()``.
 
     Raises:
         FileNotFoundError: If no declarations were extracted from any package.
     """
-    all_declarations = _extract_all_packages(Path("lean"))
+    all_declarations = _extract_all_packages(Path("lean"), settings)
 
     async with AsyncSession(engine) as session:
         inserted_count = await insert_declarations_batch(

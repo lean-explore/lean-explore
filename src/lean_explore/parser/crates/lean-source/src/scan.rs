@@ -132,6 +132,50 @@ impl DeclKind {
     pub fn is_virtual(self) -> bool {
         matches!(self, DeclKind::Example | DeclKind::ProofWanted)
     }
+
+    /// Every kind.
+    pub const ALL: [DeclKind; 32] = {
+        use DeclKind::*;
+        [
+            Theorem,
+            Lemma,
+            Def,
+            Abbrev,
+            Opaque,
+            Axiom,
+            Example,
+            Instance,
+            Structure,
+            Class,
+            ClassInductive,
+            ClassAbbrev,
+            Inductive,
+            Coinductive,
+            IrreducibleDef,
+            Alias,
+            ProofWanted,
+            Initialize,
+            RegisterOption,
+            Syntax,
+            Notation,
+            Macro,
+            Elab,
+            Simproc,
+            Constructor,
+            Field,
+            WhereDecl,
+            ParentProjection,
+            LetRec,
+            ConfigElab,
+            UnifHint,
+            SyntaxCategory,
+        ]
+    };
+
+    /// The kind that [`DeclKind::as_str`] names `name`.
+    pub fn from_name(name: &str) -> Option<DeclKind> {
+        DeclKind::ALL.into_iter().find(|kind| kind.as_str() == name)
+    }
 }
 
 /// One attribute instance inside `@[...]`.
@@ -175,6 +219,8 @@ pub struct Decl {
     pub origin: Option<Span>,
     /// True if the name comes from a naming rule that may differ from Lean's result.
     pub approximate: bool,
+    /// True if an approximate name rests on a guess that is often wrong.
+    pub low_confidence: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,6 +310,20 @@ pub struct Parsed {
     pub simps_projections: Vec<SimpsProjectionConfig>,
     /// Explicit `simps` projections may be named by another file's configuration.
     pub needs_simps_context: bool,
+}
+
+impl Parsed {
+    /// Whether the file, whose source is `src`, reads differently against the rest of its
+    /// project, so that [`parse_in`] must read it again: it needs structures or `simps`
+    /// configurations declared elsewhere, it generates declarations, or it uses `to_additive`
+    /// or `to_dual`, whose names follow translations that other files register.
+    pub fn needs_project(&self, src: &[u8]) -> bool {
+        self.needs_structure_context
+            || self.needs_simps_context
+            || self.decls.iter().any(|decl| decl.origin.is_some())
+            || memchr::memmem::find(src, b"to_additive").is_some()
+            || memchr::memmem::find(src, b"to_dual").is_some()
+    }
 }
 
 /// Parses a Lean source file.
@@ -560,6 +620,9 @@ fn segment(src: &[u8], toks: &[Token]) -> Vec<Seg> {
     let mut prefix_cmd = false;
     let mut col0_block = false;
     let mut watch_block = false;
+    // Whether the command is a notation whose `=>` is still to come: its pattern can go on
+    // at the start of a line, as `notation:max` followed by `α "ᵒᵖ" => Opposite α` does.
+    let mut before_arrow = false;
     let mut i = 0usize;
 
     while i < n {
@@ -570,9 +633,17 @@ fn segment(src: &[u8], toks: &[Token]) -> Vec<Seg> {
                 col0_block = true;
             }
         }
+        let continues_pattern = before_arrow
+            && match t.kind {
+                Kind::Ident => matches!(classify(t.text(src)), Kw::None),
+                Kind::Str => true,
+                _ => false,
+            };
         // Commands begin a line; a token after others on its line starts one only after
         // `in`, which is handled below, or when it is a module doc.
-        let start = if t.lead || t.kind == Kind::ModDoc {
+        let start = if continues_pattern {
+            None
+        } else if t.lead || t.kind == Kind::ModDoc {
             let at_base = t.lead && t.col <= base_col;
             let prev_ends = i == 0 || ends_term_at(src, toks, i - 1);
             start_at(src, toks, i, depth, at_base, prev_ends, col0_block)
@@ -587,10 +658,12 @@ fn segment(src: &[u8], toks: &[Token]) -> Vec<Seg> {
             depth = 0;
             col0_block = false;
             prefix_cmd = takes_in(src, &toks[head]);
+            before_arrow = awaits_arrow(src, &toks[head]);
             i = head + 1;
             continue;
         }
         match t.kind {
+            Kind::FatArrow if depth == 0 => before_arrow = false,
             Kind::Open => depth += 1,
             Kind::Close => {
                 if depth > 0 {
@@ -606,6 +679,7 @@ fn segment(src: &[u8], toks: &[Token]) -> Vec<Seg> {
                         depth = 0;
                         col0_block = false;
                         prefix_cmd = takes_in(src, &toks[head]);
+                        before_arrow = awaits_arrow(src, &toks[head]);
                         i = head + 1;
                         continue;
                     }
@@ -630,6 +704,15 @@ fn is_block_content(src: &[u8], t: &Token) -> bool {
         Kind::Open => !t.attr,
         _ => true,
     }
+}
+
+/// Notation commands, whose pattern runs up to `=>`.
+fn awaits_arrow(src: &[u8], t: &Token) -> bool {
+    t.kind == Kind::Ident
+        && matches!(
+            t.text(src),
+            b"notation" | b"notation3" | b"infix" | b"infixl" | b"infixr" | b"prefix" | b"postfix"
+        )
 }
 
 /// Commands that can prefix another command with `in`.
@@ -935,6 +1018,69 @@ fn components(s: &str) -> Vec<&str> {
     out
 }
 
+/// A name component as Lean prints it: in `«»` unless it reads as an identifier.
+fn escape_component(s: &str) -> String {
+    use crate::chars::{ASCII, ID_FIRST, ID_REST, is_id_first_wide, is_id_rest_wide};
+    let first = |c: char| match c.is_ascii() {
+        true => ASCII[c as usize] & ID_FIRST != 0,
+        false => is_id_first_wide(c as u32),
+    };
+    let rest = |c: char| match c.is_ascii() {
+        true => ASCII[c as usize] & ID_REST != 0,
+        false => is_id_rest_wide(c as u32),
+    };
+    let mut chars = s.chars();
+    let identifier = chars.next().is_some_and(first) && chars.all(rest);
+    match identifier {
+        true => s.to_string(),
+        false => format!("«{s}»"),
+    }
+}
+
+/// `text` without `«»` and with its first letter in ASCII upper case, as Lean's
+/// `String.capitalize`.
+fn capitalize_ascii(text: &str) -> String {
+    let text = text.replace(['«', '»'], "");
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_ascii_uppercase().to_string() + chars.as_str()
+    })
+}
+
+/// The namespace `namespace` and its prefixes, shortest first.
+fn namespace_prefixes(namespace: &str) -> Vec<&str> {
+    namespace
+        .match_indices('.')
+        .map(|(at, _)| &namespace[..at])
+        .chain((!namespace.is_empty()).then_some(namespace))
+        .collect()
+}
+
+/// The value of a string literal's contents: `\\`, `\"`, `\'`, `\n`, `\t` and `\r` decoded,
+/// other escapes kept as written.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(e @ ('\\' | '"' | '\'')) => out.push(e),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// Last component of a dotted name, with `«»` removed.
 fn last_component(s: &str) -> String {
     let c = components(s);
@@ -966,6 +1112,35 @@ impl<'a> Reader<'a> {
             s.push('.');
             s.push_str(written);
             s
+        }
+    }
+
+    /// The declaration that `written` names in an `attribute` command, and whether the name is
+    /// certain. Lean takes the first of the current namespace and its prefixes, innermost
+    /// first, in which the name exists: one declared earlier in this file is taken as certain,
+    /// otherwise the current namespace, which measured on Mathlib is most often right.
+    fn attribute_target(&self, written: &str) -> (String, bool) {
+        if let Some(rest) = written.strip_prefix("_root_.") {
+            return (rest.to_string(), true);
+        }
+        let mut namespace = self.prefix.as_str();
+        loop {
+            let candidate = match namespace.is_empty() {
+                true => written.to_string(),
+                false => format!("{namespace}.{written}"),
+            };
+            let declared = self
+                .parsed
+                .decls
+                .iter()
+                .any(|d| d.name.as_deref() == Some(&candidate));
+            if declared {
+                return (candidate, true);
+            }
+            if namespace.is_empty() {
+                return (self.qualify(written), false);
+            }
+            namespace = namespace.rsplit_once('.').map_or("", |(outer, _)| outer);
         }
     }
 
@@ -1098,19 +1273,20 @@ impl<'a> Reader<'a> {
                 let a1 = self.parsed.attrs.len() as u32;
                 let mut j = close + 1;
                 while j < e && toks[j].kind == Kind::Ident && toks[j].text(self.src) != b"in" {
-                    let written = self.text(j);
-                    let full = if written.contains('.') {
-                        written.trim_start_matches("_root_.").to_string()
-                    } else {
-                        self.qualify(written)
-                    };
+                    let (full, declared) = self.attribute_target(self.text(j));
                     let last = last_component(&full);
                     let kind = if last.starts_with(|c: char| c.is_ascii_uppercase()) {
                         DeclKind::Structure
                     } else {
                         DeclKind::Theorem
                     };
+                    let first = self.parsed.decls.len();
                     self.attribute_decls(None, Some(&full), kind, (a0, a1));
+                    if !declared {
+                        for decl in &mut self.parsed.decls[first..] {
+                            decl.approximate = true;
+                        }
+                    }
                     j += 1;
                 }
             }
@@ -1156,6 +1332,7 @@ impl<'a> Reader<'a> {
                         parent: None,
                         origin: Some(Span::new(toks[h].start, toks[h].end)),
                         approximate: false,
+                        low_confidence: false,
                     });
                 }
             }
@@ -1166,8 +1343,47 @@ impl<'a> Reader<'a> {
                     self.register(k, a, b);
                 }
             }
+            // `library_note «my note»` defines `LibraryNote.my_note` whatever the namespace.
+            b"library_note" if h + 1 < e && toks[h + 1].kind == Kind::Ident => {
+                let note = self.text(h + 1).replace(['«', '»'], "").replace(' ', "_");
+                let name = format!("LibraryNote.{}", escape_component(&note));
+                self.command_decl(DeclKind::Def, name, h, e);
+            }
+            // `register_simp_attr foo` declares the attributes `foo` and `foo_proc`.
+            b"register_simp_attr" if h + 1 < e && toks[h + 1].kind == Kind::Ident => {
+                let attr = self.text(h + 1);
+                for suffix in ["", "_proc"] {
+                    let name = self.qualify(&format!("Parser.Attr.{attr}{suffix}"));
+                    self.command_decl(DeclKind::Syntax, name, h, e);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Pushes the declaration `name` that the command in `[h, e)` generates; the token after
+    /// the command's name is its selection.
+    fn command_decl(&mut self, kind: DeclKind, name: String, h: usize, e: usize) {
+        let toks = self.toks;
+        let range = Span::new(toks[h].start, toks[e - 1].end);
+        self.push(Decl {
+            kind,
+            name: Some(name),
+            generated: true,
+            range,
+            selection: Span::new(toks[h + 1].start, toks[h + 1].end),
+            keyword: Span::new(toks[h].start, toks[h].end),
+            signature: range,
+            type_: None,
+            body: None,
+            doc: None,
+            attrs: (0, 0),
+            modifiers: 0,
+            parent: None,
+            origin: None,
+            approximate: false,
+            low_confidence: false,
+        });
     }
 
     /// Reads the doc comment, attributes and modifiers in `[s, h)`.
@@ -1203,6 +1419,13 @@ impl<'a> Reader<'a> {
 
     /// Records the attribute instances between `@[` and `]`.
     fn attributes(&mut self, a: usize, b: usize) {
+        let mut attrs = std::mem::take(&mut self.parsed.attrs);
+        self.attribute_list(a, b, &mut attrs);
+        self.parsed.attrs = attrs;
+    }
+
+    /// The attribute instances in `[a, b)`, separated by commas, appended to `out`.
+    fn attribute_list(&self, a: usize, b: usize, out: &mut Vec<Attr>) {
         let toks = self.toks;
         let mut item = a;
         let mut depth = 0i32;
@@ -1231,7 +1454,7 @@ impl<'a> Reader<'a> {
                     } else {
                         Span::new(toks[item].start, toks[item].end)
                     };
-                    self.parsed.attrs.push(Attr {
+                    out.push(Attr {
                         span: Span::new(toks[item].start, toks[j - 1].end),
                         name,
                         toks: (item as u32, j as u32),
@@ -1308,6 +1531,7 @@ impl<'a> Reader<'a> {
             parent: None,
             origin: None,
             approximate: false,
+            low_confidence: false,
         })
     }
 
@@ -1408,9 +1632,8 @@ impl<'a> Reader<'a> {
                     }
                     return;
                 }
-                DeclKw::Recall | DeclKw::MacroRules | DeclKw::ElabRules | DeclKw::Deriving => {
-                    return;
-                }
+                DeclKw::Deriving => return self.deriving_command(p, e),
+                DeclKw::Recall | DeclKw::MacroRules | DeclKw::ElabRules => return,
             },
             _ => return,
         };
@@ -1637,6 +1860,7 @@ impl<'a> Reader<'a> {
             parent: None,
             origin: None,
             approximate: false,
+            low_confidence: false,
         });
 
         let Some(full) = name else {
@@ -1667,6 +1891,7 @@ impl<'a> Reader<'a> {
                 parent: Some(idx),
                 origin: None,
                 approximate: false,
+                low_confidence: false,
             });
         }
         self.attribute_decls(Some(idx), Some(&full), kind, attrs);
@@ -1711,17 +1936,19 @@ impl<'a> Reader<'a> {
                 self.where_decls(idx, &full, w, e);
             }
         }
+        if structure_like || inductive_like || matches!(kind, DeclKind::Def | DeclKind::Abbrev) {
+            let rooted = name_tok.is_some_and(|t| self.text(t).starts_with("_root_."));
+            self.derived_instances(idx, &full, rooted, h, e);
+        }
     }
 
     /// `X.ext` and `X.ext_iff` generated by `@[ext]` on a structure, and `foo_iff` generated by
     /// `@[ext]` on a theorem `foo`, unless `(iff := false)`.
-    fn ext_lemmas(&mut self, parent: Option<u32>, full: &str, kind: DeclKind, attrs: (u32, u32)) {
-        let at = (attrs.0..attrs.1).find(|&i| {
-            let a = self.parsed.attrs[i as usize];
-            &self.src[a.name.start as usize..a.name.end as usize] == b"ext"
-        });
-        let Some(at) = at else { return };
-        let attr = self.parsed.attrs[at as usize];
+    fn ext_lemmas(&mut self, parent: Option<u32>, full: &str, kind: DeclKind, list: &[Attr]) {
+        let at = list
+            .iter()
+            .find(|a| &self.src[a.name.start as usize..a.name.end as usize] == b"ext");
+        let Some(&attr) = at else { return };
         let mut no_iff = false;
         let mut range = attr.name;
         let mut j = attr.toks.0 as usize;
@@ -1764,11 +1991,12 @@ impl<'a> Reader<'a> {
                 type_: None,
                 body: None,
                 doc: None,
-                attrs: (attrs.1, attrs.1),
+                attrs: (0, 0),
                 modifiers: 0,
                 parent,
                 origin: Some(attr.name),
                 approximate: false,
+                low_confidence: false,
             });
         }
     }
@@ -1851,6 +2079,7 @@ impl<'a> Reader<'a> {
             parent,
             origin: Some(a.name),
             approximate,
+            low_confidence: false,
         });
     }
 
@@ -1905,7 +2134,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Declarations that attributes of `full` generate: `to_additive`, `to_dual`, `to_fun`,
-    /// `simps`, `mk_iff`, `higher_order`, `reassoc`, `elementwise` and `ext`.
+    /// `to_app`, `simps`, `mk_iff`, `higher_order`, `reassoc`, `elementwise` and `ext`.
     fn attribute_decls(
         &mut self,
         parent: Option<u32>,
@@ -1913,16 +2142,51 @@ impl<'a> Reader<'a> {
         kind: DeclKind,
         attrs: (u32, u32),
     ) {
+        let list = self.parsed.attrs[attrs.0 as usize..attrs.1 as usize].to_vec();
+        self.generated_by(parent, full, kind, &list);
+    }
+
+    /// The attribute instances written in `(attr := …)` of `a`.
+    fn inner_attrs(&self, a: &Attr) -> Vec<Attr> {
+        let toks = self.toks;
+        let mut out = Vec::new();
+        let (mut j, end) = (a.toks.0 as usize, a.toks.1 as usize);
+        while j + 3 < end {
+            if toks[j].kind == Kind::Open
+                && self.ident_is(j + 1, b"attr")
+                && toks[j + 2].kind == Kind::Assign
+            {
+                let close = matching_close(toks, j, end);
+                self.attribute_list(j + 3, close, &mut out);
+                j = close;
+            }
+            j += 1;
+        }
+        out
+    }
+
+    /// Declarations that the attributes in `list` generate for `full`. The attributes written
+    /// in `(attr := …)` of one that generates a declaration apply to both the source and the
+    /// declarations generated, as in Mathlib.
+    fn generated_by(
+        &mut self,
+        parent: Option<u32>,
+        full: Option<&str>,
+        kind: DeclKind,
+        list: &[Attr],
+    ) {
         if let Some(f) = full {
-            self.ext_lemmas(parent, f, kind, attrs);
+            self.ext_lemmas(parent, f, kind, list);
         }
         let kind = if kind == DeclKind::Lemma {
             DeclKind::Theorem
         } else {
             kind
         };
-        for i in attrs.0..attrs.1 {
-            let a = self.parsed.attrs[i as usize];
+        for &a in list {
+            // The declarations this attribute generates, which its inner attributes apply to,
+            // and whether their names are approximate.
+            let mut related: Vec<(String, DeclKind, bool)> = Vec::new();
             let (hint, idents) = self.attr_args(&a);
             let written = idents.first().map(|&j| {
                 (
@@ -1956,49 +2220,65 @@ impl<'a> Reader<'a> {
                     let d = self.dict(k);
                     let target = crate::translate::target_name(last, &ns, written.map(|w| w.0), d);
                     self.register(k, src.to_string(), target.clone());
-                    if hint == Some("existing") {
-                        continue;
+                    if hint != Some("existing") {
+                        let sel = written.map_or(a.name, |w| w.1);
+                        self.generated(parent, kind, &a, target.clone(), sel, written.is_none());
                     }
-                    let sel = written.map_or(a.name, |w| w.1);
-                    self.generated(parent, kind, &a, target.clone(), sel, written.is_none());
-                    // `(attr := ext)` gives the translation its own `ext` lemmas.
-                    if matches!(kind, DeclKind::Structure | DeclKind::Class) {
-                        let (t0, t1) = (a.toks.0 as usize, a.toks.1 as usize);
-                        for j in t0 + 1..t1 {
-                            if self.ident_is(j, b"ext") && self.toks[j - 1].kind == Kind::Assign {
-                                let ext = Span::new(self.toks[j].start, self.toks[j].end);
-                                let inner = Attr {
-                                    span: ext,
-                                    name: ext,
-                                    toks: (j as u32, j as u32 + 1),
-                                };
-                                for suffix in ["ext", "ext_iff"] {
-                                    let name = format!("{target}.{suffix}");
-                                    self.generated(
-                                        parent,
-                                        DeclKind::Theorem,
-                                        &inner,
-                                        name,
-                                        ext,
-                                        false,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    related.push((target, kind, written.is_none()));
                 }
                 "to_fun" => {
-                    let (Some(src), Some((t, sel))) = (full, written) else {
+                    let Some(src) = full else {
                         continue;
                     };
+                    let (target, sel) = match written {
+                        Some((t, sel)) => {
+                            let parts = components(src);
+                            let pre: Vec<String> = parts[..parts.len().saturating_sub(1)]
+                                .iter()
+                                .map(|c| c.to_string())
+                                .collect();
+                            let d = self.dict(0);
+                            (crate::translate::target_name("", &pre, Some(t), d), sel)
+                        }
+                        // `foo` gives `fun_foo`.
+                        None => match src.rsplit_once('.') {
+                            Some((namespace, last)) => (format!("{namespace}.fun_{last}"), a.name),
+                            None => (format!("fun_{src}"), a.name),
+                        },
+                    };
+                    self.generated(parent, kind, &a, target.clone(), sel, false);
+                    related.push((target, kind, false));
+                }
+                "to_app" => {
+                    if let Some(f) = full {
+                        let name = format!("{f}_app");
+                        self.generated(parent, DeclKind::Theorem, &a, name.clone(), a.name, false);
+                        related.push((name, DeclKind::Theorem, false));
+                    }
+                }
+                // `alias_in N k` on `A.B.c` drops the last `k` namespaces, by default as many as
+                // `N` has, and puts `N` in their place.
+                "alias_in" => {
+                    let (Some(src), Some((namespace, _))) = (full, written) else {
+                        continue;
+                    };
+                    let after = idents[0] + 1;
+                    let count = (after < a.toks.1 as usize && self.toks[after].kind == Kind::Num)
+                        .then(|| self.text(after).parse::<usize>().ok())
+                        .flatten();
+                    let inserted = components(namespace);
+                    let count = count.unwrap_or(inserted.len());
                     let parts = components(src);
-                    let pre: Vec<String> = parts[..parts.len().saturating_sub(1)]
-                        .iter()
-                        .map(|c| c.to_string())
-                        .collect();
-                    let d = self.dict(0);
-                    let target = crate::translate::target_name("", &pre, Some(t), d);
-                    self.generated(parent, kind, &a, target, sel, false);
+                    let Some((last, outer)) = parts.split_last() else {
+                        continue;
+                    };
+                    if outer.len() < count {
+                        continue;
+                    }
+                    let mut name: Vec<&str> = outer[..outer.len() - count].to_vec();
+                    name.extend(inserted);
+                    name.push(last);
+                    self.generated(parent, kind, &a, name.join("."), a.name, false);
                 }
                 "simps" | "simps!" => {
                     self.parsed.needs_simps_context |= !idents.is_empty();
@@ -2048,29 +2328,35 @@ impl<'a> Reader<'a> {
                     name.push_str(t);
                     self.generated(parent, DeclKind::Theorem, &a, name, sel, false);
                 }
-                "reassoc" => {
+                // `foo` gives `foo_assoc` and `foo_apply`.
+                n @ ("reassoc" | "elementwise") => {
                     if let Some(f) = full {
-                        let name = match written {
-                            Some((t, _)) => self.qualify(t),
-                            None => format!("{f}_assoc"),
-                        };
-                        let sel = written.map_or(a.name, |w| w.1);
-                        self.generated(parent, DeclKind::Theorem, &a, name, sel, written.is_none());
-                    }
-                }
-                "elementwise" => {
-                    if let Some(f) = full {
-                        self.generated(
-                            parent,
-                            DeclKind::Theorem,
-                            &a,
-                            format!("{f}_apply"),
-                            a.name,
-                            true,
-                        );
+                        let suffix = if n == "reassoc" { "assoc" } else { "apply" };
+                        let name = format!("{f}_{suffix}");
+                        self.generated(parent, DeclKind::Theorem, &a, name.clone(), a.name, false);
+                        related.push((name, DeclKind::Theorem, false));
                     }
                 }
                 _ => {}
+            }
+            if related.is_empty() {
+                continue;
+            }
+            let inner = self.inner_attrs(&a);
+            if inner.is_empty() {
+                continue;
+            }
+            if let Some(f) = full {
+                self.generated_by(parent, Some(f), kind, &inner);
+            }
+            for (name, related_kind, approximate) in related {
+                let first = self.parsed.decls.len();
+                self.generated_by(parent, Some(&name), related_kind, &inner);
+                if approximate {
+                    for decl in &mut self.parsed.decls[first..] {
+                        decl.approximate = true;
+                    }
+                }
             }
         }
     }
@@ -2101,6 +2387,7 @@ impl<'a> Reader<'a> {
             parent: Some(parent),
             origin: None,
             approximate: false,
+            low_confidence: false,
         });
     }
 
@@ -2312,29 +2599,260 @@ impl<'a> Reader<'a> {
             self.simple(kind, p, range, keyword, doc, attrs, mods, e);
             return;
         }
+        // `macro` expands to `syntax` and `macro_rules`; Lean records the range from the keyword
+        // on.
+        let range = if d == DeclKw::Macro {
+            Span::new(keyword.start, range.end)
+        } else {
+            range
+        };
         let mut j = p;
         while j + 3 < e {
             let t = toks[j];
             if t.kind == Kind::Str {
-                return;
+                break;
             }
             if t.kind == Kind::Open
                 && self.ident_is(j + 1, b"name")
                 && toks[j + 2].kind == Kind::Assign
                 && toks[j + 3].kind == Kind::Ident
             {
-                // `macro` expands to `syntax` and `macro_rules`; Lean records the range from the
-                // keyword on.
-                let range = if d == DeclKw::Macro {
-                    Span::new(keyword.start, range.end)
-                } else {
-                    range
-                };
                 self.simple(kind, j + 3, range, keyword, doc, attrs, mods, e);
                 return;
             }
             j += 1;
         }
+        let Some((short, approximate)) = self.syntax_name(self.span_text(keyword), p, e) else {
+            return;
+        };
+        let mut name = self.qualify(&short);
+        // Lean numbers a name that is taken, as `mkUnusedBaseName` does.
+        let mut number = 0;
+        while self
+            .parsed
+            .decls
+            .iter()
+            .any(|d| d.name.as_deref() == Some(&name))
+        {
+            number += 1;
+            name = self.qualify(&format!("{short}_{number}"));
+        }
+        self.push(Decl {
+            kind,
+            name: Some(name),
+            generated: true,
+            range,
+            selection: keyword,
+            keyword,
+            signature: Span::new(keyword.start, toks[e - 1].end),
+            type_: None,
+            body: None,
+            doc,
+            attrs,
+            modifiers: mods,
+            parent: None,
+            origin: None,
+            approximate,
+            low_confidence: false,
+        });
+    }
+
+    /// The name Lean derives for a syntax declaration without `(name := …)` from the pattern in
+    /// `[p, e)` after `keyword`, as `mkNameFromParserSyntax` does: the category, then each atom
+    /// trimmed, with spaces as `_` and its first letter capitalized, and `_` for each category
+    /// or parser the pattern refers to. A notation's identifiers stand for terms. The name is
+    /// approximate when the pattern holds a construct read here only in part.
+    fn syntax_name(&self, keyword: &str, p: usize, e: usize) -> Option<(String, bool)> {
+        let toks = self.toks;
+        let mut j = p;
+        // Precedence and options before the pattern.
+        loop {
+            if j < e && toks[j].kind == Kind::Colon {
+                j = self.skip_precedence(j + 1, e);
+            } else if j + 2 < e && toks[j].kind == Kind::Open && toks[j + 2].kind == Kind::Assign {
+                j = matching_close(toks, j, e) + 1;
+            } else {
+                break;
+            }
+        }
+        let mixfix = matches!(
+            keyword,
+            "infix" | "infixl" | "infixr" | "prefix" | "postfix"
+        );
+        let notation = mixfix || matches!(keyword, "notation" | "notation3");
+        let top = |kind: Kind| (j..e).find(|&q| toks[q].kind == kind && self.depth_zero(j, q));
+        // The end of the pattern and the category.
+        let (end, category) = if notation {
+            (top(Kind::FatArrow)?, "term".to_string())
+        } else {
+            let end = match keyword {
+                "syntax" => e,
+                _ => top(Kind::FatArrow)?,
+            };
+            if end < j + 2 || toks[end - 1].kind != Kind::Ident || toks[end - 2].kind != Kind::Colon
+            {
+                return None;
+            }
+            let category = self.text(end - 1);
+            let category = category.rsplit('.').next().unwrap_or(category);
+            (end - 2, category.to_string())
+        };
+        let atom = |q: usize| {
+            let text = self.text(q);
+            let inner = unescape(text.get(1..text.len().saturating_sub(1)).unwrap_or(""));
+            let inner: String = inner
+                .trim()
+                .chars()
+                .map(|c| if c.is_whitespace() { '_' } else { c })
+                .collect();
+            let mut chars = inner.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_ascii_uppercase().to_string() + chars.as_str()
+            })
+        };
+        let mut out = category;
+        let mut approximate = false;
+        if mixfix {
+            let op = (j..end).find(|&q| toks[q].kind == Kind::Str)?;
+            approximate = op != j || op + 1 != end;
+            let op = atom(op);
+            out += &match keyword {
+                "prefix" => format!("{op}_"),
+                "postfix" => format!("_{op}"),
+                _ => format!("_{op}_"),
+            };
+            return Some((escape_component(&out), approximate));
+        }
+        let macro_args = matches!(keyword, "macro" | "elab");
+        let mut q = j;
+        while q < end {
+            let t = toks[q];
+            match t.kind {
+                Kind::Str => out += &atom(q),
+                Kind::Ident => {
+                    let next_open = q + 1 < end
+                        && toks[q + 1].kind == Kind::Open
+                        && toks[q + 1].start == t.end
+                        && self.src[t.end as usize] == b'(';
+                    // `x:stx` in a macro, unless the colon starts a precedence, as in `term:max`.
+                    let binder = macro_args
+                        && q + 2 < end
+                        && toks[q + 1].kind == Kind::Colon
+                        && !(self.is_precedence(q + 2) && toks[q + 2].kind != Kind::Open);
+                    if binder {
+                        q += 2;
+                        continue;
+                    }
+                    if next_open {
+                        // A parser that takes arguments, as `sepBy(term, ",")`, names nothing
+                        // itself; `unicode(" ≥ ", " >= ")` names its first atom only.
+                        if self.text(q) == "unicode" {
+                            let close = matching_close(toks, q + 1, end);
+                            if let Some(s) = (q + 2..close).find(|&s| toks[s].kind == Kind::Str) {
+                                out += &atom(s);
+                            }
+                            q = close + 1;
+                            continue;
+                        }
+                        approximate |= notation;
+                    } else if self.text(q) != "allowTrailingSep" {
+                        out.push('_');
+                    }
+                    // A precedence, as in `term:max`, and in `notation3` a scoped term, as in
+                    // `r:67:(scoped f => sum f)`.
+                    q += 1;
+                    while q + 1 < end && toks[q].kind == Kind::Colon {
+                        if toks[q + 1].kind == Kind::Open && self.ident_is(q + 2, b"scoped") {
+                            q = matching_close(toks, q + 1, end) + 1;
+                        } else if self.is_precedence(q + 1) {
+                            q = self.skip_precedence(q + 1, end);
+                        } else {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // `notation3` items in parentheses: binders, or `(x ", " * => foldr …)`.
+                Kind::Open if keyword == "notation3" => {
+                    let close = matching_close(toks, q, end);
+                    let arrow = (q + 1..close).find(|&a| toks[a].kind == Kind::FatArrow);
+                    out.push('_');
+                    if let Some(arrow) = arrow {
+                        for s in q + 1..arrow {
+                            if toks[s].kind == Kind::Str {
+                                out += &atom(s);
+                            }
+                        }
+                    }
+                    q = close + 1;
+                    continue;
+                }
+                Kind::Open if notation => approximate = true,
+                // `p,*` and `p,+` separate repetitions with commas. `macro` and `elab`
+                // expand them to `sepBy(p, ",", ", ")` first, whose two atoms name as `,,`;
+                // a `syntax` command names them unexpanded, and they add nothing.
+                Kind::Comma
+                    if q + 1 < end
+                        && toks[q + 1].start == t.end
+                        && matches!(self.text(q + 1), "*" | "+") =>
+                {
+                    if macro_args {
+                        out += ",,";
+                    }
+                    q += 2;
+                    continue;
+                }
+                _ => {}
+            }
+            q += 1;
+        }
+        Some((escape_component(&out), approximate))
+    }
+
+    /// Whether the token at `q` is a precedence: a number, `max`, `arg`, `lead`, `min`,
+    /// `min1` or a parenthesized expression.
+    fn is_precedence(&self, q: usize) -> bool {
+        let t = self.toks[q];
+        t.kind == Kind::Num
+            || t.kind == Kind::Open && self.src[t.start as usize] == b'('
+            || t.kind == Kind::Ident
+                && matches!(
+                    self.text(q),
+                    "max" | "arg" | "lead" | "min" | "min1" | "prec"
+                )
+    }
+
+    /// The token after a precedence that starts at `q`, as `65`, `max` or `(max + 1)`.
+    fn skip_precedence(&self, q: usize, e: usize) -> usize {
+        if q >= e || !self.is_precedence(q) {
+            return q;
+        }
+        let mut q = match self.toks[q].kind {
+            Kind::Open => matching_close(self.toks, q, e) + 1,
+            _ => q + 1,
+        };
+        // `max+1`, `arg-1`.
+        while q + 1 < e
+            && self.toks[q].kind == Kind::Sym
+            && matches!(self.text(q), "+" | "-")
+            && self.toks[q + 1].kind == Kind::Num
+        {
+            q += 2;
+        }
+        q
+    }
+
+    /// Whether no bracket opened at or after `a` is still open at `q`.
+    fn depth_zero(&self, a: usize, q: usize) -> bool {
+        let mut depth = 0i32;
+        for t in &self.toks[a..q] {
+            match t.kind {
+                Kind::Open => depth += 1,
+                Kind::Close => depth -= 1,
+                _ => {}
+            }
+        }
+        depth == 0
     }
 
     /// `toParent` projections from `extends` entries in `[a, b)`. Entries that are not a plain
@@ -2414,6 +2932,7 @@ impl<'a> Reader<'a> {
                             parent: Some(parent),
                             origin: None,
                             approximate: false,
+                            low_confidence: false,
                         });
                     }
                 }
@@ -2684,6 +3203,7 @@ impl<'a> Reader<'a> {
                     parent: Some(parent),
                     origin: None,
                     approximate: false,
+                    low_confidence: false,
                 });
                 ctor = true;
                 a = j + 1;
@@ -2787,6 +3307,7 @@ impl<'a> Reader<'a> {
                     parent: Some(parent),
                     origin: None,
                     approximate,
+                    low_confidence: false,
                 });
                 if attrs.0 < attrs.1 {
                     self.attribute_decls(
@@ -2887,8 +3408,256 @@ impl<'a> Reader<'a> {
                 parent: Some(parent),
                 origin: None,
                 approximate: false,
+                low_confidence: false,
             });
         }
+    }
+
+    /// `deriving instance C₁, C₂ for T₁, T₂` in `[p, e)`: an instance of each class for each
+    /// type, named as for a `deriving` clause in the current namespace, with the type as its
+    /// range, the class as its keyword and, when the file declares the type before the
+    /// command, the type as its parent.
+    /// A class or a type with arguments, or one that may stand for a namespace prefix, gives
+    /// an approximate name. So does a type the file does not declare: when the class and the
+    /// type both come from other projects, Lean adds the project's suffix, as in
+    /// `instFromJsonPUnit_mathlib`.
+    fn deriving_command(&mut self, p: usize, e: usize) {
+        let toks = self.toks;
+        if !self.ident_is(p, b"instance") {
+            return;
+        }
+        let Some(for_) = (p + 1..e).find(|&q| self.ident_is(q, b"for") && self.depth_zero(p, q))
+        else {
+            return;
+        };
+        // The comma-separated items in `[a, b)` that start with a name, and whether arguments
+        // follow it.
+        let items = |a: usize, b: usize| {
+            let mut out = Vec::new();
+            let (mut start, mut depth) = (a, 0i32);
+            for q in a..=b {
+                if q == b || depth == 0 && toks[q].kind == Kind::Comma {
+                    if start < q && toks[start].kind == Kind::Ident {
+                        out.push((start, q > start + 1));
+                    }
+                    start = q + 1;
+                    continue;
+                }
+                match toks[q].kind {
+                    Kind::Open => depth += 1,
+                    Kind::Close => depth -= 1,
+                    _ => {}
+                }
+            }
+            out
+        };
+        let classes = items(p + 1, for_);
+        let types = items(for_ + 1, e);
+        let namespace = self.prefix.clone();
+        let prefixes = namespace_prefixes(&namespace);
+        // The part a name gives an instance name: empty if it may be a namespace prefix, which
+        // is certain only if it is one as written.
+        let part = |written: &str| {
+            let last = written.rsplit('.').next().unwrap_or(written);
+            let seen = prefixes.contains(&written);
+            let may_be_seen = prefixes.iter().any(|p| p.rsplit('.').next() == Some(last));
+            match may_be_seen {
+                true => (String::new(), !seen),
+                false => (capitalize_ascii(last), false),
+            }
+        };
+        for &(t, type_arguments) in &types {
+            let (type_part, type_unsure) = part(self.text(t));
+            let span = Span::new(toks[t].start, toks[t].end);
+            let (full, declared) = self.attribute_target(self.text(t));
+            let parent = declared
+                .then(|| {
+                    let decls = &self.parsed.decls;
+                    decls
+                        .iter()
+                        .position(|d| !d.generated && d.name.as_deref() == Some(full.as_str()))
+                })
+                .flatten()
+                .map(|index| index as u32);
+            for &(c, class_arguments) in &classes {
+                let (class_part, class_unsure) = part(self.text(c));
+                let short = format!("inst{class_part}{type_part}");
+                let name = self.qualify(&short);
+                let approximate =
+                    type_arguments || class_arguments || type_unsure || class_unsure || !declared;
+                self.push(Decl {
+                    kind: DeclKind::Instance,
+                    name: Some(name),
+                    generated: true,
+                    range: span,
+                    selection: span,
+                    keyword: Span::new(toks[c].start, toks[c].end),
+                    signature: span,
+                    type_: None,
+                    body: None,
+                    doc: None,
+                    attrs: (0, 0),
+                    modifiers: 0,
+                    parent,
+                    origin: None,
+                    approximate,
+                    low_confidence: false,
+                });
+            }
+        }
+    }
+
+    /// The instances that the `deriving` clause of the type `full` in `[a, b)` asks for,
+    /// named as Lean names an instance after its type `C T`: `inst`, then the class and the
+    /// type, each capitalized and left out if it is the namespace or one of its prefixes. The
+    /// namespace is the one the declaration opens, or the enclosing one if its name is
+    /// `rooted` in `_root_`. Lean records the class name as their range. A class with
+    /// arguments, which may add to the name, or one that may stand for a prefix gives an
+    /// approximate name.
+    fn derived_instances(&mut self, parent: u32, full: &str, rooted: bool, a: usize, b: usize) {
+        let toks = self.toks;
+        let mut depth = 0i32;
+        let mut clause = None;
+        for j in a..b {
+            match toks[j].kind {
+                Kind::Open => depth += 1,
+                Kind::Close => depth -= 1,
+                Kind::Ident if depth == 0 && toks[j].text(self.src) == b"deriving" => {
+                    clause = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(clause) = clause else {
+            return;
+        };
+        let (opened, last) = full.rsplit_once('.').unwrap_or(("", full));
+        let enclosing = self.prefix.clone();
+        let namespace = if rooted { enclosing.as_str() } else { opened };
+        let prefixes = namespace_prefixes(namespace);
+        let type_part = match prefixes.contains(&full) {
+            true => String::new(),
+            false => capitalize_ascii(last),
+        };
+        let definition = matches!(
+            self.parsed.decls[parent as usize].kind,
+            DeclKind::Def | DeclKind::Abbrev
+        );
+        let enumeration = self.is_enumeration(parent);
+        let mut j = clause + 1;
+        while j < b && toks[j].kind == Kind::Ident {
+            let class = self.text(j);
+            let span = Span::new(toks[j].start, toks[j].end);
+            j += 1;
+            let mut approximate = j < b && toks[j].kind != Kind::Comma && !toks[j].lead;
+            // The arguments of a class, as in `deriving Algebra K`.
+            while j < b && toks[j].kind != Kind::Comma && !toks[j].lead {
+                j += 1;
+            }
+            let class_last = class.rsplit('.').next().unwrap_or(class);
+            let seen = prefixes.contains(&class);
+            let may_be_seen = prefixes
+                .iter()
+                .any(|prefix| prefix.rsplit('.').next() == Some(class_last));
+            approximate |= may_be_seen && !seen;
+            let class_part = match may_be_seen {
+                true => String::new(),
+                false => capitalize_ascii(class_last),
+            };
+            let short = format!("inst{class_part}{type_part}");
+            let name = match namespace.is_empty() {
+                true => short,
+                false => format!("{namespace}.{short}"),
+            };
+            // The handlers for a structure or an inductive type define the instance's function
+            // as an auxiliary, except `DecidableEq` on an enumeration, which compares indices.
+            let auxiliary = match class_last {
+                _ if definition => None,
+                "BEq" => Some("beq"),
+                "Repr" => Some("repr"),
+                "Hashable" => Some("hash"),
+                "DecidableEq" if !enumeration => Some("decEq"),
+                _ => None,
+            };
+            let auxiliary = auxiliary.map(|function| format!("{name}.{function}"));
+            for (kind, name) in [(DeclKind::Instance, Some(name)), (DeclKind::Def, auxiliary)] {
+                let Some(name) = name else { continue };
+                self.push(Decl {
+                    kind,
+                    name: Some(name),
+                    generated: true,
+                    range: span,
+                    selection: span,
+                    keyword: span,
+                    signature: span,
+                    type_: None,
+                    body: None,
+                    doc: None,
+                    attrs: (0, 0),
+                    modifiers: 0,
+                    parent: Some(parent),
+                    origin: None,
+                    approximate,
+                    low_confidence: false,
+                });
+            }
+            match j < b && toks[j].kind == Kind::Comma {
+                true => j += 1,
+                false => break,
+            }
+        }
+    }
+
+    /// Whether the declaration `parent` is an enumeration as Lean defines it: an inductive type
+    /// outside `Prop` without parameters or indices whose constructors, which follow it, have
+    /// no fields.
+    fn is_enumeration(&self, parent: u32) -> bool {
+        let decls = &self.parsed.decls;
+        let p = &decls[parent as usize];
+        if p.kind != DeclKind::Inductive {
+            return false;
+        }
+        let header_end = p.type_.map_or(p.signature.end, |t| t.start);
+        let mut header = &self.src[p.selection.end as usize..header_end as usize];
+        // Universe parameters, as in `Foo.{u}`, are not parameters of the type.
+        if let Some(rest) = header.strip_prefix(b".{")
+            && let Some(close) = rest.iter().position(|&c| c == b'}')
+        {
+            header = &rest[close + 1..];
+        }
+        let parameters = header
+            .iter()
+            .any(|&c| !c.is_ascii_whitespace() && c != b':');
+        let sort = |t: &[u8]| {
+            let t = std::str::from_utf8(t).unwrap_or("");
+            (t.starts_with("Type") || t.starts_with("Sort"))
+                && !t.contains('→')
+                && !t.contains("->")
+        };
+        let type_ = p
+            .type_
+            .map(|t| self.src[t.start as usize..t.end as usize].trim_ascii());
+        if parameters || type_.is_some_and(|t| !sort(t)) {
+            return false;
+        }
+        let constructors: Vec<&Decl> = decls[parent as usize + 1..]
+            .iter()
+            .filter(|d| d.parent == Some(parent) && d.kind == DeclKind::Constructor)
+            .collect();
+        // A constructor without fields is its name alone, or its name typed as the type itself.
+        let own = &self.src[p.selection.start as usize..p.selection.end as usize];
+        let fieldless = |c: &&Decl| match c.type_ {
+            None => c.signature.end == c.selection.end,
+            Some(t) => {
+                let between = &self.src[c.selection.end as usize..t.start as usize];
+                between
+                    .iter()
+                    .all(|&b| b.is_ascii_whitespace() || b == b':')
+                    && self.src[t.start as usize..t.end as usize].trim_ascii() == own
+            }
+        };
+        !constructors.is_empty() && constructors.iter().all(fieldless)
     }
 
     /// `where` declarations after the `where` at `w`, up to `b`.
@@ -2964,6 +3733,7 @@ impl<'a> Reader<'a> {
                 parent: Some(parent),
                 origin: None,
                 approximate: false,
+                low_confidence: false,
             });
             if let Some(bd) = body {
                 self.let_recs(idx, &name, bd + 1, e);
@@ -3061,6 +3831,7 @@ impl<'a> Reader<'a> {
                     parent: Some(parent),
                     origin: None,
                     approximate: false,
+                    low_confidence: false,
                 });
                 // A `let rec` inside this one is named after it (`f.go.loop`).
                 if let Some(bd) = body {

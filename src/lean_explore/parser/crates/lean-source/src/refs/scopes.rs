@@ -52,6 +52,9 @@ pub struct Variable<'a> {
     pub type_items: Vec<Item<'a>>,
     /// Whether it is an instance binder.
     pub is_instance: bool,
+    /// The bracket that opens the binder, which tells explicit, implicit, strict implicit
+    /// and instance binders apart.
+    pub opening: &'static str,
 }
 
 /// What is in scope at one command of a file, apart from the namespace.
@@ -76,6 +79,8 @@ struct Frame<'a> {
     start: u32,
     opened: Vec<Arc<OpenDeclaration>>,
     variables: Vec<Arc<Variable<'a>>>,
+    /// Variables bound anew without a type, as `variable {C}` does, with their new bracket.
+    rebound: Vec<(String, &'static str)>,
     included: Vec<String>,
     omitted: Vec<String>,
     /// Indexes of the local notations declared in the frame.
@@ -86,6 +91,7 @@ impl Frame<'_> {
     fn is_empty(&self) -> bool {
         self.opened.is_empty()
             && self.variables.is_empty()
+            && self.rebound.is_empty()
             && self.included.is_empty()
             && self.omitted.is_empty()
     }
@@ -136,21 +142,51 @@ pub fn parse_variables<'a>(arguments: Vec<Item<'a>>) -> Vec<Variable<'a>> {
                     names,
                     type_items,
                     is_instance,
+                    opening: group.opening,
                 });
             }
             None if is_instance => variables.push(Variable {
                 names: Vec::new(),
                 type_items: group.items,
                 is_instance,
+                opening: group.opening,
             }),
             None => variables.push(Variable {
                 names: nested_plain_names(&group.items),
                 type_items: Vec::new(),
                 is_instance,
+                opening: group.opening,
             }),
         }
     }
     variables
+}
+
+/// Gives the variable `name` a new bracket, splitting it from the names bound with it.
+fn rebind<'a>(variables: &mut Vec<Arc<Variable<'a>>>, name: &str, opening: &'static str) {
+    let Some(index) = variables
+        .iter()
+        .rposition(|v| v.names.iter().any(|n| n == name))
+    else {
+        return;
+    };
+    let variable = variables[index].clone();
+    if variable.opening == opening {
+        return;
+    }
+    let pieces = variable.names.iter().map(|other| {
+        Arc::new(Variable {
+            names: vec![other.clone()],
+            type_items: variable.type_items.clone(),
+            is_instance: variable.is_instance,
+            opening: if other == name {
+                opening
+            } else {
+                variable.opening
+            },
+        })
+    });
+    variables.splice(index..index + 1, pieces);
 }
 
 /// Lists the full names a namespace written inside `current` can mean.
@@ -331,9 +367,14 @@ impl<'a> Replay<'a, '_> {
             return index;
         }
         let frames = || self.frames.iter().chain([&self.pending]);
+        let mut variables: Vec<Arc<Variable<'a>>> =
+            frames().flat_map(|f| f.variables.iter().cloned()).collect();
+        for (name, opening) in frames().flat_map(|f| f.rebound.iter()) {
+            rebind(&mut variables, name, opening);
+        }
         let scope = Scope {
             opened: frames().flat_map(|f| f.opened.iter().cloned()).collect(),
-            variables: frames().flat_map(|f| f.variables.iter().cloned()).collect(),
+            variables,
             included: frames().flat_map(|f| f.included.iter().cloned()).collect(),
             omitted: frames().flat_map(|f| f.omitted.iter().cloned()).collect(),
             mutual_start: self.frames.iter().find(|f| f.is_mutual).map(|f| f.start),
@@ -454,12 +495,22 @@ impl<'a> Replay<'a, '_> {
             frames().any(|frame| frame.variables.iter().any(|v| v.names.contains(name)))
         };
         // A binder without a type only changes how a known variable binds.
-        let kept: Vec<_> = parsed
-            .into_iter()
-            .filter(|v| !v.type_items.is_empty() || !v.names.iter().all(&is_known))
-            .map(Arc::new)
-            .collect();
-        self.target(is_prefix).variables.extend(kept);
+        let mut kept = Vec::new();
+        let mut rebound = Vec::new();
+        for variable in parsed {
+            match variable.type_items.is_empty() && variable.names.iter().all(&is_known) {
+                true => rebound.extend(
+                    variable
+                        .names
+                        .into_iter()
+                        .map(|name| (name, variable.opening)),
+                ),
+                false => kept.push(Arc::new(variable)),
+            }
+        }
+        let target = self.target(is_prefix);
+        target.variables.extend(kept);
+        target.rebound.extend(rebound);
     }
 
     /// Opens one frame per component of a namespace or section name.

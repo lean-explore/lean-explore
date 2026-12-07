@@ -59,3 +59,17 @@ fn conflicting_simps_configs_remain_approximate() {
         [("copy_coe".into(), true)]
     );
 }
+
+#[test]
+fn files_that_read_differently_in_their_project_are_read_again() {
+    let plain: &[u8] = b"def copy : Nat := 1\n";
+    assert!(!parse(plain).needs_project(plain));
+    // A generated declaration, a translation and a `simps` projection named elsewhere each
+    // depend on other files.
+    let generated: &[u8] = b"@[ext] structure Point where\n  x : Nat\n";
+    let translated: &[u8] = b"attribute [to_additive] mul_one\n";
+    let projected: &[u8] = b"@[simps coe] def copy : Box := Box.mk 1\n";
+    for source in [generated, translated, projected] {
+        assert!(parse(source).needs_project(source));
+    }
+}

@@ -32,8 +32,14 @@ jobs:
       - name: Type check
         run: make typecheck
 
+      - name: Type check benchmarks
+        run: mypy benchmarks --ignore-missing-imports
+
       - name: Check file and function sizes
         run: python scripts/check_sizes.py --strict
+
+      - name: Check benchmark file and function sizes
+        run: python scripts/check_sizes.py --strict benchmarks
 
   test:
     runs-on: ubuntu-latest
@@ -55,3 +61,6 @@ jobs:
 
       - name: Run tests
         run: make test
+
+      - name: Run benchmark tests
+        run: python -m pytest benchmarks/informalizer_v4/tests -q

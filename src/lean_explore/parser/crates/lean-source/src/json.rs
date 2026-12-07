@@ -3,6 +3,7 @@
 use crate::keywords::Modifier;
 use crate::pos::{LineIndex, Pos};
 use crate::scan::{Parsed, Span};
+use crate::statement::{Declaration, StatementContext};
 
 /// Options for [`write_decls`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -89,8 +90,8 @@ pub fn write_decls(
         }
         let _ = write!(
             out,
-            ",\"generated\":{},\"approximate\":{}",
-            d.generated, d.approximate
+            ",\"generated\":{},\"approximate\":{},\"low_confidence\":{}",
+            d.generated, d.approximate, d.low_confidence
         );
         out.push_str(",\"origin\":");
         match d.origin {
@@ -147,6 +148,94 @@ pub fn write_decls(
             }
         }
         out.push_str("}\n");
+    }
+}
+
+fn push_strs(out: &mut String, values: &[String]) {
+    out.push('[');
+    for (k, value) in values.iter().enumerate() {
+        if k > 0 {
+            out.push(',');
+        }
+        push_str(out, value);
+    }
+    out.push(']');
+}
+
+/// Writes one JSON object per statement context of a file to `out`: the declaration's index
+/// and name with its `approximate` and `low_confidence` flags, the `statement` as shown and
+/// its `note`, the parts of the statement (`namespace`, `opens`, `variables` with their
+/// `names`, `type` and `bracket`, `included` and `source`),
+/// its `confidence` and `heuristics` (see [`crate::statement::Statement::confidence`]),
+/// and the file and index of the declaration whose statement it is. `files` names the files
+/// that [`StatementContext::shown`] indexes: the project's files, then its context files.
+pub fn write_statements(
+    out: &mut String,
+    file: &str,
+    module: &str,
+    declarations: &[Declaration<'_>],
+    contexts: &[(usize, StatementContext)],
+    files: &[&str],
+) {
+    use std::fmt::Write;
+    for (index, context) in contexts {
+        let shown = &context.statement;
+        out.push_str("{\"file\":");
+        push_str(out, file);
+        out.push_str(",\"module\":");
+        push_str(out, module);
+        let _ = write!(out, ",\"index\":{index},\"name\":");
+        let declaration = declarations.get(*index);
+        match declaration.and_then(|d| d.name) {
+            Some(name) => push_str(out, name),
+            None => out.push_str("null"),
+        }
+        let (approximate, low_confidence) =
+            declaration.map_or((false, false), |d| (d.approximate, d.low_confidence));
+        let _ = write!(
+            out,
+            ",\"approximate\":{approximate},\"low_confidence\":{low_confidence}"
+        );
+        out.push_str(",\"statement\":");
+        push_str(out, &context.text());
+        out.push_str(",\"note\":");
+        match &context.note {
+            Some(note) => push_str(out, note),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"namespace\":");
+        push_str(out, &shown.namespace);
+        out.push_str(",\"opens\":");
+        push_strs(out, &shown.opens);
+        out.push_str(",\"variables\":[");
+        for (k, binder) in shown.variables.iter().enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"names\":");
+            push_strs(out, &binder.names);
+            out.push_str(",\"type\":");
+            push_str(out, &binder.type_);
+            out.push_str(",\"bracket\":");
+            push_str(out, binder.bracket.encode_utf8(&mut [0; 4]));
+            out.push('}');
+        }
+        out.push_str("],\"included\":");
+        push_strs(out, &shown.included);
+        out.push_str(",\"source\":");
+        push_str(out, &shown.source);
+        out.push_str(",\"confidence\":");
+        push_str(out, shown.confidence());
+        out.push_str(",\"heuristics\":[");
+        for (k, heuristic) in shown.heuristics.iter().enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            push_str(out, heuristic.name());
+        }
+        out.push_str("],\"shown_file\":");
+        push_str(out, files.get(context.shown.0).copied().unwrap_or(""));
+        let _ = writeln!(out, ",\"shown_index\":{}}}", context.shown.1);
     }
 }
 

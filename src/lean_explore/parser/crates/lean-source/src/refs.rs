@@ -16,20 +16,26 @@
 //! declarations, structure fields and `.mk` constructors: they shadow other candidates, so
 //! leaving them out here would resolve the identifier to the wrong declaration.
 
+mod elab;
+mod instances;
 pub mod names;
 pub mod notation;
 pub mod scopes;
+mod simps;
+mod term;
 pub mod tokens;
 pub mod walk;
 
 use crate::keywords::Modifier;
 use crate::scan::{CommandKind, Decl, DeclKind, Parsed, Span, StructureInfo};
+pub use instances::{InstanceName, InstanceTranslation, apply_instance_names};
 use names::{BoundOpen, NameTable, Position, Use, enclosing_namespaces};
 use notation::{
     Atoms, Before, Fired, Notation, NotationTable, Part, Reach, Written, read_notations,
 };
 use rayon::prelude::*;
 use scopes::{FileScopes, OpenDeclaration, Scope};
+pub use simps::{SimpsName, apply_simps_names};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -906,6 +912,32 @@ pub fn resolve_references<'a, S: AsRef<str> + Sync>(
     include_approximate: bool,
 ) -> Vec<Vec<Vec<&'a str>>> {
     Project::new(files, known_names, include_approximate).references()
+}
+
+/// The names derived for one file: its anonymous instances and the default lemmas of its
+/// `simps` attributes.
+pub type DerivedNames = (Vec<InstanceName>, Vec<SimpsName>);
+
+/// Derives, for every file of a project, the names of its anonymous instances (with their
+/// `to_additive` and `to_dual` translations) and of the lemmas of its `simps` attributes
+/// that list no projections, from the files and the context files. Apply them to each
+/// file's declarations with [`apply_derived_names`].
+pub fn derive_names(files: &[SourceFile<'_>], context: &[SourceFile<'_>]) -> Vec<DerivedNames> {
+    let known: [&str; 0] = [];
+    let project = Project::with_context(files, context, &known, false);
+    project
+        .instance_names()
+        .into_iter()
+        .zip(project.simps_names())
+        .collect()
+}
+
+/// Names the anonymous instances of a file and adds the declarations that the derived names
+/// stand for: the translations of anonymous instances and the default `simps` lemmas.
+/// `ranges_at_name` places the range of a translation as [`crate::Context`] does.
+pub fn apply_derived_names(parsed: &mut Parsed, names: &DerivedNames, ranges_at_name: bool) {
+    apply_instance_names(parsed, &names.0, ranges_at_name);
+    apply_simps_names(parsed, &names.1);
 }
 
 #[cfg(test)]

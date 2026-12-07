@@ -5,7 +5,8 @@ language model, and updates the informalization field.
 
 What the model is shown for a declaration is its statement context when
 source extraction recorded one (the statement with the section variables and
-included hypotheses it uses), and otherwise its source up to the proof with
+included hypotheses it uses, or the signature Lean printed when a statement
+export was given), and otherwise its source up to the proof with
 its stored docstring; with either come the definitions of the terms the
 statement uses. A fingerprint of all of it is stored with each description.
 
@@ -48,8 +49,11 @@ from lean_explore.extract.informalize.prompt import (
 )
 from lean_explore.extract.informalize.statement import statement_text
 from lean_explore.extract.informalize.terms import TermIndex, parse_dependencies
-from lean_explore.extract.source.comments import blank_comments, comment_spans
-from lean_explore.extract.source.scope import mask_strings
+from lean_explore.extract.source.comments import (
+    blank_comments,
+    comment_spans,
+    mask_strings,
+)
 from lean_explore.models import (
     Declaration,
     InformalizationInput,

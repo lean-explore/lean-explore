@@ -222,7 +222,14 @@ fn read_identifier<'a>(
 }
 
 /// Reads the identifiers and symbols of the lexer tokens `toks` of `src`, appending to `out`.
-fn read_tokens<'a>(src: &'a [u8], toks: &[lexer::Token], atoms: &Atoms, out: &mut Vec<Token<'a>>) {
+/// With `keep_literals`, a literal is a symbol token with its text, such as `2` or `"a"`.
+fn read_tokens<'a>(
+    src: &'a [u8],
+    toks: &[lexer::Token],
+    atoms: &Atoms,
+    keep_literals: bool,
+    out: &mut Vec<Token<'a>>,
+) {
     let mut consumed = 0usize;
     // The atom that started with an identifier and is still being read.
     let mut longer: Option<(usize, usize)> = None;
@@ -251,6 +258,9 @@ fn read_tokens<'a>(src: &'a [u8], toks: &[lexer::Token], atoms: &Atoms, out: &mu
                 let mut name = symbol(normalise(text(src, start + 1, end)));
                 name.is_identifier = true;
                 out.push(name);
+            }
+            Kind::Str | Kind::Char | Kind::Num | Kind::NameLit if keep_literals => {
+                out.push(symbol(text(src, start, end)));
             }
             Kind::Str => {
                 let prefixed = out
@@ -297,8 +307,54 @@ pub fn tokenize_in<'a>(
     buffer.clear();
     lexer::lex(src, buffer);
     let mut out = Vec::with_capacity(buffer.len());
-    read_tokens(src, buffer, atoms, &mut out);
+    read_tokens(src, buffer, atoms, false, &mut out);
     out
+}
+
+/// Like [`tokenize_in`], keeping number, string, character and name literals as symbol
+/// tokens, for reading the structure of a term.
+pub fn tokenize_terms<'a>(
+    src: &'a [u8],
+    buffer: &mut Vec<lexer::Token>,
+    atoms: &Atoms,
+) -> Vec<Token<'a>> {
+    buffer.clear();
+    lexer::lex(src, buffer);
+    let mut out = Vec::with_capacity(buffer.len());
+    read_tokens(src, buffer, atoms, true, &mut out);
+    out
+}
+
+/// The tokens of nested items again, with brackets as symbols. A literal that the items
+/// dropped comes back as the number `0`, which is what literals in types mostly are.
+pub fn flatten<'a>(items: &[Item<'a>], out: &mut Vec<Token<'a>>) {
+    for item in items {
+        match item {
+            Item::Token(token) => {
+                if token.after_literal {
+                    out.push(symbol(Cow::Borrowed("0")));
+                }
+                let mut token = token.clone();
+                token.after_literal = false;
+                out.push(token);
+            }
+            Item::Group(group) => {
+                out.push(symbol(Cow::Borrowed(group.opening)));
+                flatten(&group.items, out);
+                if group.ends_with_literal {
+                    out.push(symbol(Cow::Borrowed("0")));
+                }
+                let closing = match group.opening {
+                    "(" => ")",
+                    "{" | ".{" => "}",
+                    "[" => "]",
+                    "⦃" => "⦄",
+                    _ => "⟩",
+                };
+                out.push(symbol(Cow::Borrowed(closing)));
+            }
+        }
+    }
 }
 
 /// Arranges tokens into a tree by their brackets.
@@ -351,6 +407,20 @@ pub fn plain_names<'i>(items: &'i [Item<'_>], names: &mut Vec<&'i str>) {
         match item {
             Item::Group(group) => plain_names(&group.items, names),
             Item::Token(_) => names.extend(item.plain()),
+        }
+    }
+}
+
+/// Collects the local names that items mention: unqualified identifiers and the first
+/// component of dotted ones, as `κ` in `κ.IsRegular`.
+pub fn mentioned_names<'i>(items: &'i [Item<'_>], names: &mut Vec<&'i str>) {
+    for item in items {
+        match item {
+            Item::Group(group) => mentioned_names(&group.items, names),
+            Item::Token(token) if token.is_identifier && !token.after_dot => {
+                names.extend(token.text.split('.').next());
+            }
+            Item::Token(_) => {}
         }
     }
 }

@@ -3,7 +3,9 @@
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use lean_source::json::{JsonOptions, write_commands, write_decls};
+use lean_source::json::{JsonOptions, write_commands, write_decls, write_statements};
+use lean_source::refs::{Project, SourceFile, apply_derived_names, derive_names};
+use lean_source::statement::{File as StatementFile, statement_contexts_with};
 use rayon::prelude::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -21,10 +23,21 @@ options:
   --jobs N       number of worker threads (default: all cores)
   --text         include signature and doc comment text
   --commands     write one object per command (kind, range, namespace) instead
+  --statements   write one object per named declaration instead: its statement with the
+                 namespace, opens and section variables it uses, and for an alias or a
+                 generated constant the statement it comes from and a note; an alias may
+                 be shown a declaration of a --context file; with --derive-names, the
+                 declarations named by it too
+  --known-names FILE
+                 names declared outside the files and the context, one per line, that
+                 --statements resolves alias targets against
   --no-project   read each file on its own: generated names and inherited fields are not
                  resolved against the other files
   --translation-ranges-at-name
                  record to_additive/to_dual ranges at the written name (newer Mathlib)
+  --derive-names derive the names of anonymous instances and of the lemmas of `simps`
+                 without projections from elaborated types; slower, as every name in the
+                 project and its context is resolved
   --mmap         map files into memory instead of reading them
   --stats        parse only; print file, byte, declaration counts and timings to stderr
   -o FILE        write to FILE instead of standard output
@@ -39,7 +52,10 @@ struct Opts {
     jobs: Option<usize>,
     text: bool,
     commands: bool,
+    statements: bool,
+    known_names: Option<PathBuf>,
     name_ranges: bool,
+    derive_names: bool,
     no_project: bool,
     mmap: bool,
     stats: bool,
@@ -54,7 +70,10 @@ fn args() -> Result<Opts, String> {
         jobs: None,
         text: false,
         commands: false,
+        statements: false,
+        known_names: None,
         name_ranges: false,
+        derive_names: false,
         no_project: false,
         mmap: false,
         stats: false,
@@ -77,7 +96,12 @@ fn args() -> Result<Opts, String> {
             }
             "--text" => o.text = true,
             "--commands" => o.commands = true,
+            "--statements" => o.statements = true,
+            "--known-names" => {
+                o.known_names = Some(it.next().ok_or("--known-names needs a value")?.into())
+            }
             "--translation-ranges-at-name" => o.name_ranges = true,
+            "--derive-names" => o.derive_names = true,
             "--no-project" => o.no_project = true,
             "--mmap" => o.mmap = true,
             "--stats" => o.stats = true,
@@ -92,6 +116,17 @@ fn args() -> Result<Opts, String> {
     }
     if o.no_project && !o.context.is_empty() {
         return Err("--context cannot be combined with --no-project".into());
+    }
+    if o.statements && (o.commands || o.no_project || o.stats) {
+        return Err(
+            "--statements cannot be combined with --commands, --no-project or --stats".into(),
+        );
+    }
+    if o.known_names.is_some() && !o.statements {
+        return Err("--known-names needs --statements".into());
+    }
+    if o.no_project && o.derive_names {
+        return Err("--derive-names cannot be combined with --no-project".into());
     }
     Ok(o)
 }
@@ -189,10 +224,191 @@ fn read(path: &Path, mmap: bool) -> std::io::Result<Data> {
     }
 }
 
-/// True if a file uses `to_additive` or `to_dual`, whose names depend on the project.
-fn needs_context(data: &[u8]) -> bool {
-    memchr::memmem::find(data, b"to_additive").is_some()
-        || memchr::memmem::find(data, b"to_dual").is_some()
+/// Reads and parses files in parallel, keeping their bytes.
+fn read_parsed(jobs: &[Job], mmap: bool) -> std::io::Result<Vec<(Data, lean_source::Parsed)>> {
+    jobs.par_iter()
+        .map(|j| {
+            let data = read(&j.path, mmap)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", j.path.display())))?;
+            let parsed = lean_source::parse(&data);
+            Ok((data, parsed))
+        })
+        .collect()
+}
+
+/// The files of a project as reference resolution reads them.
+fn source_files<'a>(
+    parsed: &'a [(Data, lean_source::Parsed)],
+    jobs: &'a [Job],
+) -> Vec<SourceFile<'a>> {
+    parsed
+        .iter()
+        .zip(jobs)
+        .map(|((data, parsed), job)| SourceFile {
+            module: &job.module,
+            source: data,
+            parsed,
+        })
+        .collect()
+}
+
+/// Context files as reference resolution reads them. Each takes part in the modules that
+/// import it under its whole path, which ends with the name that imports use.
+fn context_sources<'a>(
+    context: &'a [(Data, lean_source::Parsed)],
+    modules: &'a [String],
+) -> Vec<SourceFile<'a>> {
+    context
+        .iter()
+        .zip(modules)
+        .map(|((data, parsed), module)| SourceFile {
+            module,
+            source: data,
+            parsed,
+        })
+        .collect()
+}
+
+/// Reads the files as one project with the context files: after a first pass, the files that
+/// read differently against what the project declares are read again
+/// (`Parsed::needs_project`).
+fn read_project(
+    o: &Opts,
+    jobs: &[Job],
+    context: &[(Data, lean_source::Parsed)],
+) -> std::io::Result<Vec<(Data, lean_source::Parsed)>> {
+    let first = read_parsed(jobs, o.mmap)?;
+    let needs_project = jobs.len() > 1
+        || o.derive_names
+        || !context.is_empty()
+        || first
+            .iter()
+            .any(|(_, parsed)| parsed.needs_structure_context || parsed.needs_simps_context);
+    if !needs_project {
+        return Ok(first);
+    }
+    let ctx = lean_source::Context::build(
+        context.iter().chain(&first).map(|(_, parsed)| parsed),
+        o.name_ranges,
+    );
+    Ok(first
+        .into_par_iter()
+        .map(|(data, parsed)| {
+            if parsed.needs_project(&data) {
+                let again = lean_source::parse_in(&data, &ctx);
+                (data, again)
+            } else {
+                (data, parsed)
+            }
+        })
+        .collect())
+}
+
+/// Adds the names that `--derive-names` derives to the declarations of every file.
+fn add_derived_names(
+    files: &mut [(Data, lean_source::Parsed)],
+    jobs: &[Job],
+    context: &[(Data, lean_source::Parsed)],
+    context_modules: &[String],
+    ranges_at_name: bool,
+) {
+    let derived = derive_names(
+        &source_files(files, jobs),
+        &context_sources(context, context_modules),
+    );
+    for ((_, parsed), names) in files.iter_mut().zip(&derived) {
+        apply_derived_names(parsed, names, ranges_at_name);
+    }
+}
+
+/// Parses the files as one project with the context files, resolves the references of every
+/// declaration, and writes the statement context of each named declaration in file order.
+/// With `--derive-names` the derived names are added before references are resolved.
+fn write_statement_contexts(o: &Opts, jobs: &[Job], context_jobs: &[Job]) -> std::io::Result<()> {
+    let known_names: Vec<String> = match &o.known_names {
+        Some(path) => std::fs::read_to_string(path)?
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(String::from)
+            .collect(),
+        None => Vec::new(),
+    };
+    let context = read_parsed(context_jobs, o.mmap)?;
+    let context_modules: Vec<String> = context_jobs.iter().map(|j| full_module(&j.path)).collect();
+    let mut files = read_project(o, jobs, &context)?;
+    if o.derive_names {
+        add_derived_names(&mut files, jobs, &context, &context_modules, o.name_ranges);
+    }
+    let (sources, context_sources) = (
+        source_files(&files, jobs),
+        context_sources(&context, &context_modules),
+    );
+    let references = Project::with_context(&sources, &context_sources, &known_names, false)
+        .detailed_references();
+    let statement_files: Vec<StatementFile> = files
+        .iter()
+        .zip(&references)
+        .map(|((data, parsed), references)| StatementFile::new(data, parsed, Some(references)))
+        .collect();
+    let context_files: Vec<StatementFile> = context
+        .iter()
+        .map(|(data, parsed)| StatementFile::new(data, parsed, None))
+        .collect();
+    let contexts = statement_contexts_with(&statement_files, &context_files);
+    // An alias may be shown the statement of a declaration of a context file.
+    let names: Vec<&str> = jobs
+        .iter()
+        .chain(context_jobs)
+        .map(|job| job.file.as_str())
+        .collect();
+    let mut writer: Box<dyn Write> = match &o.out {
+        Some(path) => Box::new(std::io::BufWriter::with_capacity(
+            OUTPUT_BUFFER_BYTES,
+            std::fs::File::create(path)?,
+        )),
+        None => Box::new(std::io::BufWriter::with_capacity(
+            OUTPUT_BUFFER_BYTES,
+            std::io::stdout().lock(),
+        )),
+    };
+    let batches = jobs
+        .chunks(1024)
+        .zip(statement_files.chunks(1024))
+        .zip(contexts.chunks(1024));
+    for ((batch_jobs, batch_files), batch_contexts) in batches {
+        let outputs: Vec<String> = batch_jobs
+            .par_iter()
+            .zip(batch_files)
+            .zip(batch_contexts)
+            .map(|((job, file), file_contexts)| {
+                let mut out = String::new();
+                write_statements(
+                    &mut out,
+                    &job.file,
+                    &job.module,
+                    &file.declarations,
+                    file_contexts,
+                    &names,
+                );
+                out
+            })
+            .collect();
+        for output in outputs {
+            writer.write_all(output.as_bytes())?;
+        }
+    }
+    writer.flush()
+}
+
+/// A context file's module name: its whole path with dots, which ends with the name that
+/// imports use.
+fn full_module(path: &Path) -> String {
+    let path = path.with_extension("");
+    let parts = path.components().filter_map(|c| match c {
+        std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+        _ => None,
+    });
+    parts.collect::<Vec<_>>().join(".")
 }
 
 fn main() {
@@ -230,13 +446,24 @@ fn main() {
             std::process::exit(1);
         });
     }
+    if o.statements {
+        write_statement_contexts(&o, &jobs, &context_jobs).unwrap_or_else(|e| {
+            eprintln!("lean-source: {e}");
+            std::process::exit(1);
+        });
+        return;
+    }
     let t_walk = t0.elapsed();
     let opts = JsonOptions { text: o.text };
     let t1 = Instant::now();
-    let context_first: Vec<Option<(usize, lean_source::Parsed)>> = context_jobs
+    let context_first: Vec<Option<(usize, lean_source::Parsed, Option<Data>)>> = context_jobs
         .par_iter()
         .map(|j| match read(&j.path, o.mmap) {
-            Ok(data) => Some((data.len(), lean_source::parse(&data))),
+            Ok(data) => Some((
+                data.len(),
+                lean_source::parse(&data),
+                o.derive_names.then_some(data),
+            )),
             Err(e) => {
                 eprintln!("lean-source: {}: {e}", j.path.display());
                 None
@@ -268,6 +495,7 @@ fn main() {
     // With several files, the names that to_additive and to_dual generate depend on the rest of
     // the project; files that use them are read again with that context.
     let needs_project = jobs.len() > 1
+        || o.derive_names
         || !context_jobs.is_empty()
         || first
             .iter()
@@ -283,7 +511,10 @@ fn main() {
             o.name_ranges,
         )
     });
-    drop(context_first);
+    let context_kept = match o.derive_names {
+        true => context_first,
+        false => Vec::new(),
+    };
     let stdout = std::io::stdout();
     let mut writer: Option<Box<dyn Write>> = if o.stats {
         None
@@ -301,6 +532,36 @@ fn main() {
     };
     let mut bytes = 0;
     let mut decls = 0;
+    if o.derive_names {
+        let mut parsed: Vec<(Data, lean_source::Parsed)> = first
+            .par_iter_mut()
+            .map(|first| {
+                let (data, parsed) = first.take().expect("all source files were read");
+                let parsed = match &ctx {
+                    Some(ctx) if parsed.needs_project(&data) => lean_source::parse_in(&data, ctx),
+                    _ => parsed,
+                };
+                (data, parsed)
+            })
+            .collect();
+        let context: Vec<(Data, lean_source::Parsed)> = context_kept
+            .into_iter()
+            .flatten()
+            .map(|(_, parsed, data)| (data.expect("kept with --derive-names"), parsed))
+            .collect();
+        let modules: Vec<String> = context_jobs.iter().map(|j| full_module(&j.path)).collect();
+        add_derived_names(&mut parsed, &jobs, &context, &modules, o.name_ranges);
+        for (j, (data, parsed)) in jobs.iter().zip(&parsed) {
+            bytes += data.len();
+            decls += parsed.decls.len();
+            if let Some(writer) = &mut writer {
+                let mut out = String::new();
+                write_decls(&mut out, &j.file, &j.module, data, parsed, opts);
+                writer.write_all(out.as_bytes()).expect("write failed");
+            }
+        }
+        first.clear();
+    }
     // Preserve file order while limiting serialized output to one batch. Large projects no
     // longer need a second, corpus-sized allocation for JSON before the first write.
     for (batch_jobs, batch_first) in jobs.chunks(1024).zip(first.chunks_mut(1024)) {
@@ -310,13 +571,7 @@ fn main() {
             .map(|(j, first)| {
                 let (data, parsed) = first.take().expect("all source files were read");
                 let parsed = match &ctx {
-                    Some(ctx)
-                        if parsed.needs_structure_context
-                            || parsed.needs_simps_context
-                            || needs_context(&data) =>
-                    {
-                        lean_source::parse_in(&data, ctx)
-                    }
+                    Some(ctx) if parsed.needs_project(&data) => lean_source::parse_in(&data, ctx),
                     _ => parsed,
                 };
                 let mut out = String::new();

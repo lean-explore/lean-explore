@@ -1,0 +1,39 @@
+{
+  "_comment": "Grader stages. The first pass sees every description and is tuned for recall; the reviewer sees every flagged description and a random audit of unflagged ones, without the first pass's verdict. Neither model family generates descriptions in any arm. The reviewer model cannot switch reasoning off; both stages send no temperature, as reasoning models require. output_cap is sent as max_tokens and bounds reasoning and verdict together; provider_pin is the OpenRouter provider slug every request must be served by. Token figures for estimates are in assumptions.json.",
+  "first_pass": {
+    "provider": "openrouter",
+    "model": "anthropic/claude-haiku-5.5",
+    "reasoning_effort": "low",
+    "temperature": null,
+    "max_concurrent": 20,
+    "price": "anthropic/claude-haiku-5.5",
+    "provider_pin": "anthropic",
+    "output_cap": 8192,
+    "attempts_per_call": 3,
+    "max_attempts_per_prompt": 4
+  },
+  "reviewer": {
+    "provider": "openrouter",
+    "model": "anthropic/claude-sonnet-5.5",
+    "reasoning_effort": "medium",
+    "temperature": null,
+    "max_concurrent": 10,
+    "price": "anthropic/claude-sonnet-5.5",
+    "provider_pin": "anthropic",
+    "output_cap": 16384,
+    "attempts_per_call": 3,
+    "max_attempts_per_prompt": 4
+  },
+  "first_pass_votes": 1,
+  "escalation_votes": 3,
+  "audit_fraction": 0.05,
+  "audit_seed": 7,
+  "packet": {
+    "max_terms": 12,
+    "max_term_characters": 700,
+    "max_signature_characters": 4000,
+    "max_value_characters": 1500,
+    "max_fields": 24,
+    "include_docstring": false
+  }
+}

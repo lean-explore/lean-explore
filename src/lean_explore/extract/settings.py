@@ -1,6 +1,8 @@
 """Settings of the extraction pipeline's steps."""
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,53 @@ class PipelineSteps:
             "index": self.index,
         }
         return [name for name, enabled in flags.items() if enabled]
+
+
+NAME_CONFIDENCES = ("exact", "approximate", "low")
+"""How far a name the source parser reports can be trusted, most trusted first:
+``exact`` when the source settles it, ``approximate`` when a naming rule
+guessed it, and ``low`` when that guess is often wrong."""
+
+
+@dataclass(frozen=True)
+class ParseSettings:
+    """Settings for the step that reads declarations into the database.
+
+    Attributes:
+        derive_names: For packages read from source, name anonymous instances
+            and add the default lemmas of ``simps`` attributes and the
+            translations of anonymous instances, as ``lean-source
+            --derive-names`` does.
+        min_name_confidence: The least trusted names that are stored, one of
+            ``NAME_CONFIDENCES``. The default keeps the names the source
+            settles.
+        statement_exports: For each package that has one, the file that
+            ``lean/ExportStatements.lean`` wrote from a build of it. The
+            exact statements in it replace the reconstructed ones wherever it
+            covers the package's sources.
+    """
+
+    derive_names: bool = True
+    min_name_confidence: str = "exact"
+    statement_exports: Mapping[str, Path] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Reject an unknown confidence level."""
+        if self.min_name_confidence not in NAME_CONFIDENCES:
+            raise ValueError(
+                f"min_name_confidence must be one of {', '.join(NAME_CONFIDENCES)}, "
+                f"not {self.min_name_confidence!r}"
+            )
+
+    @property
+    def include_approximate(self) -> bool:
+        """Whether names that a naming rule guessed are stored."""
+        return self.min_name_confidence != "exact"
+
+    @property
+    def include_low_confidence(self) -> bool:
+        """Whether guesses that are often wrong are stored."""
+        return self.min_name_confidence == "low"
 
 
 @dataclass(frozen=True)
