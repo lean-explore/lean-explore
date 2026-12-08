@@ -157,6 +157,9 @@ def _wait(state: RetryCallState) -> float:
     return (_LONG_WAIT if is_overload(error) else _SHORT_WAIT)(state)
 
 
+_REQUEST_TIMEOUT_SECONDS = 300.0
+"""Longest wait for one answer; a service that stalls is asked again."""
+
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 """Address of the API when ``OPENROUTER_BASE_URL`` is not set."""
 
@@ -178,6 +181,7 @@ class OpenRouterClient:
         self.client = AsyncOpenAI(
             base_url=os.getenv("OPENROUTER_BASE_URL") or DEFAULT_BASE_URL,
             api_key=api_key,
+            timeout=_REQUEST_TIMEOUT_SECONDS,
         )
 
     @retry(

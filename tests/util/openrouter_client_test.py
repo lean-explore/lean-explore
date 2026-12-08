@@ -47,6 +47,7 @@ class TestOpenRouterClientInit:
                 mock_openai.assert_called_once_with(
                     base_url="https://api.example.com/v1",
                     api_key="test-key",
+                    timeout=300.0,
                 )
 
     def test_init_with_api_key(self):
@@ -60,6 +61,7 @@ class TestOpenRouterClientInit:
                 mock_openai.assert_called_once_with(
                     base_url="https://openrouter.ai/api/v1",
                     api_key="test-key",
+                    timeout=300.0,
                 )
                 assert client.client is not None
 
