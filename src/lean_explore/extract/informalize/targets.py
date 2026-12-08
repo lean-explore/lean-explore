@@ -8,6 +8,7 @@ fingerprint of all of it identifies the description made from it.
 """
 
 import re
+from collections.abc import Sequence
 
 from sqlalchemy import Connection, inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -89,14 +90,50 @@ def _statement(source_text: str, docstring: str | None) -> str:
     return statement
 
 
+def _shown(row: DeclarationRow, contexts: Contexts) -> PromptDeclaration:
+    """Return the statement and note the model is shown for a declaration."""
+    _, name, _, source_text, docstring, _ = row
+    context, note = contexts.get(name, (None, None))
+    return PromptDeclaration(name, context or _statement(source_text, docstring), note)
+
+
 def build_target(row: DeclarationRow, contexts: Contexts, terms: TermIndex) -> Target:
     """Build what the model is shown for one declaration."""
-    identifier, name, module, source_text, docstring, dependencies = row
-    context, note = contexts.get(name, (None, None))
-    statement = context or _statement(source_text, docstring)
+    identifier, name, module, _, _, dependencies = row
+    shown = _shown(row, contexts)
     quoted = tuple(terms.terms_for([parse_dependencies(dependencies)]))
-    fingerprint = input_fingerprint(PromptDeclaration(name, statement, note), quoted)
-    return Target(identifier, name, module, statement, note, quoted, fingerprint)
+    fingerprint = input_fingerprint(shown, quoted)
+    return Target(
+        identifier, name, module, shown.statement, shown.note, quoted, fingerprint
+    )
+
+
+def fingerprint_with_terms(
+    row: DeclarationRow,
+    contexts: Contexts,
+    terms: TermIndex,
+    term_names: Sequence[str],
+) -> str | None:
+    """Fingerprint a declaration with the definitions an earlier prompt quoted.
+
+    A new prompt may quote other definitions than an earlier one did, as
+    that depends on how often each name is used in the whole database. This
+    asks instead whether what the model was shown then is still the case.
+
+    Args:
+        row: The declaration.
+        contexts: Statement context and note of each declaration, by name.
+        terms: Index of every declaration's definition.
+        term_names: Names of the definitions the earlier prompt quoted.
+
+    Returns:
+        The fingerprint of the declaration's present statement with the
+        present definitions of those names, or None if one of them is gone.
+    """
+    quoted = terms.define(term_names)
+    if quoted is None:
+        return None
+    return input_fingerprint(_shown(row, contexts), quoted)
 
 
 async def load_term_index(session: AsyncSession, contexts: Contexts) -> TermIndex:

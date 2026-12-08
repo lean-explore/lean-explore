@@ -12,6 +12,7 @@ prepared than can be sent, and a failure in one worker stops the others.
 
 import asyncio
 import contextlib
+import json
 import logging
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
@@ -65,6 +66,11 @@ class Target:
     """Digest of what the model is shown; see ``prompt.input_fingerprint``."""
 
     @property
+    def term_names(self) -> tuple[str, ...]:
+        """Names of the quoted definitions, in the order shown."""
+        return tuple(term.name for term in self.terms)
+
+    @property
     def cache_key(self) -> tuple[str, str]:
         """Key of this declaration in an ``InformalizationCache``."""
         return (self.name, self.fingerprint)
@@ -84,6 +90,8 @@ class InformalizationResult:
     declaration_name: str
     informalization: str | None
     fingerprint: str = ""
+    terms: tuple[str, ...] = ()
+    """Names of the definitions quoted for the declaration, in the order shown."""
 
 
 @dataclass
@@ -124,10 +132,17 @@ async def store_informalizations(
     await session.execute(
         fingerprints.on_conflict_do_update(
             index_elements=["name"],
-            set_={"fingerprint": fingerprints.excluded.fingerprint},
+            set_={
+                "fingerprint": fingerprints.excluded.fingerprint,
+                "terms": fingerprints.excluded.terms,
+            },
         ),
         [
-            {"name": result.declaration_name, "fingerprint": result.fingerprint}
+            {
+                "name": result.declaration_name,
+                "fingerprint": result.fingerprint,
+                "terms": json.dumps(list(result.terms)),
+            }
             for result in results
         ],
     )
@@ -278,7 +293,11 @@ class InformalizationRun:
         """Pair each declaration of a group with its description, if any."""
         return [
             InformalizationResult(
-                target.id, target.name, described.get(target.name), target.fingerprint
+                target.id,
+                target.name,
+                described.get(target.name),
+                target.fingerprint,
+                target.term_names,
             )
             for target in group
         ]

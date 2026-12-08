@@ -223,11 +223,16 @@ python -m lean_explore.extract --run-doc-gen4 --update \
 - New declarations are inserted. Declarations that are gone are deleted, but
   only from packages that were parsed: a package whose sources are missing
   keeps its rows.
-- A description stays when the fingerprint of what the model would be shown
-  now is the one stored with it. Otherwise the description and its embedding
-  are cleared, and the following stages make them again. That includes every
-  description after `PROMPT_VERSION` is raised, and any description that was
-  stored without a fingerprint.
+- A description stays while what it was made from still holds: the
+  statement, its note, and the definitions that were quoted for it. The
+  names of those definitions are stored with the fingerprint
+  (`informalization_inputs.terms`), because which definitions a new prompt
+  would quote shifts as the database grows. Otherwise the description and
+  its embedding are cleared, and the following stages make them again. That
+  includes every description after `PROMPT_VERSION` is raised, and any
+  description that was stored without a fingerprint. A fingerprint stored
+  before the names were recorded is compared with a prompt made now, and
+  gets the names recorded when it agrees.
 - The commit each package was read at is stored in the `package_versions`
   table. When every package is still at its stored commit, nothing is parsed.
   A package moving means all of them are parsed again, since one package's

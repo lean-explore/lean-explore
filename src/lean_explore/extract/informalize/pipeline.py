@@ -54,6 +54,7 @@ from lean_explore.extract.packages.registry import (
 from lean_explore.models import (
     Declaration,
     InformalizationInput,
+    add_column_if_missing,
     create_table_if_missing,
 )
 from lean_explore.util.text_generation import TextGenerator, create_text_generator
@@ -75,9 +76,10 @@ follows the output format, at a fraction of the cost.
 
 
 async def _ensure_fingerprint_table(session: AsyncSession) -> None:
-    """Create the fingerprint table in a database made before it existed."""
+    """Create the fingerprint table, or its newer column, in an older database."""
     connection = await session.connection()
     await connection.run_sync(create_table_if_missing, InformalizationInput)
+    await connection.run_sync(add_column_if_missing, InformalizationInput, "terms")
     await session.commit()
 
 
@@ -210,7 +212,9 @@ async def _apply_cache_to_targets(
         await store_informalizations(
             session,
             [
-                InformalizationResult(t.id, t.name, informal, t.fingerprint)
+                InformalizationResult(
+                    t.id, t.name, informal, t.fingerprint, t.term_names
+                )
                 for t, informal in batch
             ],
         )

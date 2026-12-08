@@ -186,3 +186,30 @@ async def test_create_schema_twice_and_on_an_older_database(tmp_path):
         )
     await engine.dispose()
     assert {"declarations", "statement_contexts", "informalization_inputs"} <= tables
+
+
+def test_column_added_to_a_table_made_before_it(tmp_path):
+    """An older fingerprint table gains the column, and keeps its rows."""
+    from sqlalchemy import create_engine, text
+
+    from lean_explore.models import InformalizationInput, add_column_if_missing
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'old.db'}")
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "CREATE TABLE informalization_inputs "
+                "(name TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)"
+            )
+        )
+        connection.execute(
+            text("INSERT INTO informalization_inputs VALUES ('A', 'abc')")
+        )
+        add_column_if_missing(connection, InformalizationInput, "terms")
+        add_column_if_missing(connection, InformalizationInput, "terms")
+        rows = connection.execute(
+            text("SELECT name, fingerprint, terms FROM informalization_inputs")
+        ).all()
+    engine.dispose()
+
+    assert rows == [("A", "abc", None)]

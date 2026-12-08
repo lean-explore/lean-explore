@@ -9,14 +9,16 @@ parsed again and the stored rows are made to match, by declaration name.
 - A new declaration is inserted and one that is gone is deleted, but only
   from packages that were parsed: a package whose sources are missing keeps
   its rows.
-- A description stays when the fingerprint of what the model would be shown
-  now is the one stored with it. Otherwise the description and its embedding
-  are cleared, so the following steps make them again.
+- A description stays while the statement it was made from and the
+  definitions that were quoted for it are unchanged. Otherwise the
+  description and its embedding are cleared, so the following steps make
+  them again.
 
 The commit of each package is recorded, and an update whose packages are all
 at their recorded commits does nothing.
 """
 
+import json
 import logging
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -34,8 +36,14 @@ from lean_explore.extract.docgen.writer import declaration_values
 from lean_explore.extract.informalize.prompt import PROMPT_VERSION
 from lean_explore.extract.informalize.targets import (
     DECLARATION_COLUMNS,
-    load_targets,
+    Contexts,
+    DeclarationRow,
+    build_target,
+    fingerprint_with_terms,
+    load_statement_contexts,
+    load_term_index,
 )
+from lean_explore.extract.informalize.terms import TermIndex
 from lean_explore.extract.packages.config import ExtractionMethod
 from lean_explore.extract.packages.registry import (
     PACKAGE_REGISTRY,
@@ -250,39 +258,92 @@ async def _write_contexts(
     )
 
 
-async def _clear_stale_descriptions(session: AsyncSession) -> int:
-    """Clear each description whose inputs are not the ones it was made from.
+def _check(
+    row: DeclarationRow,
+    recorded: tuple[str, str | None] | None,
+    contexts: Contexts,
+    terms: TermIndex,
+) -> tuple[bool, tuple[str, ...] | None]:
+    """Decide whether a description was made from inputs that still hold.
 
-    A description without a stored fingerprint was made before fingerprints
-    were recorded; what it was made from is unknown, so it is cleared too.
+    Args:
+        row: The described declaration.
+        recorded: The fingerprint stored with the description and the JSON
+            list of the definitions it quoted, if they were stored.
+        contexts: Statement context and note of each declaration, by name.
+        terms: Index of every declaration's definition.
 
     Returns:
-        Number of descriptions cleared.
+        Whether the description is stale, and the names to record as quoted
+        when it is kept without having them recorded.
+
+        Without a fingerprint the description is stale, as what it was made
+        from is unknown. With the quoted names, it is stale when the
+        statement or one of those definitions changed. Without them, it is
+        stale when a prompt made now would differ in any way; otherwise the
+        names that prompt quotes are the ones it was made with.
     """
-    result = await session.execute(
-        select(*DECLARATION_COLUMNS).where(DBDeclaration.informalization.isnot(None))
-    )
-    targets = await load_targets(session, [tuple(row) for row in result])  # type: ignore[misc]
-    result = await session.execute(
-        select(InformalizationInput.name, InformalizationInput.fingerprint)
-    )
-    fingerprints = {name: fingerprint for name, fingerprint in result}
-    stale = [
-        target
-        for target in targets
-        if fingerprints.get(target.name) != target.fingerprint
-    ]
+    if recorded is None:
+        return True, None
+    fingerprint, quoted = recorded
+    if quoted is None:
+        target = build_target(row, contexts, terms)
+        if target.fingerprint != fingerprint:
+            return True, None
+        return False, target.term_names
+    current = fingerprint_with_terms(row, contexts, terms, json.loads(quoted))
+    return current != fingerprint, None
+
+
+async def _clear_descriptions(session: AsyncSession, stale: list[Any]) -> None:
+    """Clear the descriptions, embeddings and fingerprints of the given rows."""
     await _execute_many(
         session,
         update(_DECLARATIONS)
         .where(_DECLARATIONS.c.id == bindparam("row_id"))
         .values(informalization=None, informalization_embedding=None),
-        [{"row_id": target.id} for target in stale],
+        [{"row_id": row[0]} for row in stale],
     )
     await _execute_many(
         session,
         delete(_FINGERPRINTS).where(_FINGERPRINTS.c.name == bindparam("gone")),
-        [{"gone": target.name} for target in stale],
+        [{"gone": row[1]} for row in stale],
+    )
+
+
+async def _clear_stale_descriptions(session: AsyncSession) -> int:
+    """Clear each description whose inputs are not the ones it was made from.
+
+    Returns:
+        Number of descriptions cleared.
+    """
+    contexts = await load_statement_contexts(session)
+    terms = await load_term_index(session, contexts)
+    result = await session.execute(
+        select(
+            InformalizationInput.name,
+            InformalizationInput.fingerprint,
+            InformalizationInput.terms,
+        )
+    )
+    recorded = {name: (fingerprint, quoted) for name, fingerprint, quoted in result}
+    described = await session.stream(
+        select(*DECLARATION_COLUMNS).where(DBDeclaration.informalization.isnot(None))
+    )
+    stale, adopted = [], []
+    async for row in described:
+        is_stale, names = _check(tuple(row), recorded.get(row[1]), contexts, terms)  # type: ignore[arg-type]
+        if is_stale:
+            stale.append(row)
+        elif names is not None:
+            adopted.append({"described": row[1], "quoted": json.dumps(list(names))})
+    await _clear_descriptions(session, stale)
+    await _execute_many(
+        session,
+        update(_FINGERPRINTS)
+        .where(_FINGERPRINTS.c.name == bindparam("described"))
+        .values(terms=bindparam("quoted")),
+        adopted,
     )
     return len(stale)
 

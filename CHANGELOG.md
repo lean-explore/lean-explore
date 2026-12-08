@@ -27,7 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one request.
 - `--update` brings the latest extraction up to date in place from the fetched
   sources: declarations keep their ids, descriptions whose inputs changed are
-  cleared, and nothing is parsed when no package has a new commit.
+  cleared, and nothing is parsed when no package has a new commit. The names
+  of the definitions quoted for a description are stored with its
+  fingerprint for this.
 - `--informalize-packages` describes only the named packages, in that order.
 - An extraction directory is locked while a run uses it, so an update cannot
   run beside another run.
