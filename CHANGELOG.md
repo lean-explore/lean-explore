@@ -21,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with an OpenAI-compatible API.
 - A service that answers that it is overloaded is asked again up to eight
   times, with longer and staggered waits.
-- Tau Ceti is extracted, and Physlib is fetched from its new repository.
+- Tau Ceti and the Lean community's Riemann hypothesis formalization are
+  extracted, and Physlib is fetched from its new repository.
 - `--informalize-group-size`: several declarations of a module are asked for in
   one request.
 

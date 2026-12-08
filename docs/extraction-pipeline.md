@@ -286,6 +286,8 @@ The registry lives in `src/lean_explore/extract/packages/registry.py`:
 - `formal-conjectures`
 - `cslib`
 - `tauceti`
+- `riemann-hypothesis`: `Lib`, `New`, `Statements` and `Main`, from the `src`
+  directory of the community's Riemann hypothesis repository
 
 Every registered package is extracted from source (see the next section):
 `--run-doc-gen4` clones it and nothing is built. Each entry specifies its git

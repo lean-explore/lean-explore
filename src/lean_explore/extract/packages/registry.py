@@ -69,6 +69,15 @@ PACKAGE_REGISTRY: dict[str, PackageConfig] = {
         depends_on=["mathlib"],
         extraction=ExtractionMethod.SOURCE,
     ),
+    "riemann-hypothesis": PackageConfig(
+        name="riemann-hypothesis",
+        git_url="https://github.com/leanprover-community/riemann-hypothesis",
+        module_prefixes=["Lib", "New", "Statements", "Main"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["mathlib", "tauceti"],
+        extraction=ExtractionMethod.SOURCE,
+        source_subdirectory="src",
+    ),
     "cslib": PackageConfig(
         name="cslib",
         git_url="https://github.com/leanprover/cslib",
