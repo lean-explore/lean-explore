@@ -22,6 +22,20 @@ class PipelineSteps:
     index: bool
     update: bool = False
 
+    def __post_init__(self) -> None:
+        """Reject parsing into a new extraction together with an update.
+
+        Raises:
+            ValueError: If both ``parse_docs`` and ``update`` are set. Rows
+                written by parsing would get ids outside the update's
+                bookkeeping.
+        """
+        if self.parse_docs and self.update:
+            raise ValueError(
+                "parse-docs and update cannot be combined: an update takes "
+                "the place of parsing"
+            )
+
     def enabled_names(self) -> list[str]:
         """Return the CLI names of the enabled steps, in execution order."""
         flags = {

@@ -22,7 +22,7 @@ import logging
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
-from sqlalchemy import ColumnElement, case, create_engine, or_, select
+from sqlalchemy import ColumnElement, and_, case, create_engine, or_, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import Session
 
@@ -33,6 +33,7 @@ from lean_explore.extract._cache import (
     split_cache_hits,
 )
 from lean_explore.extract.informalize.generation import (
+    CacheKey,
     InformalizationCache,
     InformalizationResult,
     InformalizationRun,
@@ -47,6 +48,7 @@ from lean_explore.extract.informalize.targets import (
     has_table,
     load_targets,
 )
+from lean_explore.extract.informalize.terms import parse_dependencies
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.models import (
     Declaration,
@@ -115,7 +117,13 @@ def _rank_column(ranks: dict[str, int]) -> ColumnElement[int]:
             *(
                 or_(
                     Declaration.module == prefix,
-                    Declaration.module.startswith(f"{prefix}.", autoescape=True),
+                    # The modules below the prefix, compared as the bytes
+                    # they are: "/" is the character after ".". ``LIKE``
+                    # would ignore case and miss the index.
+                    and_(
+                        Declaration.module >= f"{prefix}.",
+                        Declaration.module < f"{prefix}/",
+                    ),
                 )
                 for prefix in prefixes
             )
@@ -148,18 +156,17 @@ async def _get_rows_to_process(
 # --- Cross-Database Cache Loading ---
 
 
-def _read_cached_informalizations(
-    db_path: Path,
-) -> Iterator[tuple[tuple[str, str], str]]:
+def _read_cached_informalizations(db_path: Path) -> Iterator[tuple[CacheKey, str]]:
     """Yield informalization cache entries stored in one database.
 
     Args:
         db_path: Path to a lean_explore.db file.
 
     Yields:
-        ((name, input fingerprint), informalization) for each declaration
-        that was described with a recorded fingerprint. A database written
-        before fingerprints were recorded yields nothing.
+        (cache key, informalization) for each declaration that was described
+        with a recorded fingerprint. The key holds the declarations the
+        stored row refers to, which are those the description was made for.
+        A database written before fingerprints were recorded yields nothing.
     """
     engine = create_engine(f"sqlite:///{db_path}")
     try:
@@ -169,11 +176,13 @@ def _read_cached_informalizations(
             statement = select(
                 Declaration.name,
                 InformalizationInput.fingerprint,
+                Declaration.dependencies,
                 Declaration.informalization,
             ).join(InformalizationInput, InformalizationInput.name == Declaration.name)
-            for name, fingerprint, informalization in session.execute(statement):
-                if informalization is not None:
-                    yield (name, fingerprint), informalization
+            for name, fingerprint, dependencies, text in session.execute(statement):
+                if text is not None:
+                    references = frozenset(parse_dependencies(dependencies))
+                    yield (name, fingerprint, references), text
     finally:
         engine.dispose()
 
@@ -185,7 +194,7 @@ def _load_cache_from_databases(database_files: list[Path]) -> InformalizationCac
         database_files: List of database file paths to scan
 
     Returns:
-        Dictionary mapping (name, input fingerprint) -> informalization
+        Dictionary mapping each cache key to its informalization
     """
     return load_cache_from_databases(
         database_files, _read_cached_informalizations, "informalizations"
@@ -206,7 +215,7 @@ async def _apply_cache_to_targets(
     Args:
         session: Async database session
         targets: Declarations to check against the cache
-        cache: Map of (name, input fingerprint) to cached informalizations
+        cache: Map of cache key to cached informalizations
         commit_batch_size: Number of updates to batch before committing
 
     Returns:
@@ -256,7 +265,7 @@ async def _apply_cache_phase(
     Args:
         session: Async database session for the search database.
         targets: Declarations that need an informalization.
-        cache: Map of (name, input fingerprint) to cached informalizations.
+        cache: Map of cache key to cached informalizations.
         commit_batch_size: Number of updates to batch before committing.
         ranks: Place of each selected package in the order to describe them
             in; empty when no packages were selected.
@@ -363,10 +372,13 @@ async def informalize_declarations(
         limit: Maximum number of declarations to process (None for all)
         generator: Model to send requests to, in place of the one that
             ``provider``, ``model`` and ``reasoning_effort`` select.
-        packages: Registry names of the packages to describe. Their requests
-            are sent in the order the packages are named in; with several
-            requests in flight, the last of one package and the first of the
-            next overlap. Empty describes every declaration.
+        packages: Registry names of the packages to describe. The first
+            request for each group of declarations is sent in the order the
+            packages are named in. With several requests in flight the last
+            of one package and the first of the next overlap, and a request
+            that is repeated, for a failure or for names missing from an
+            answer, can follow requests of a later package. Empty describes
+            every declaration.
 
     Raises:
         ValueError: If the provider or a package is unknown or ``group_size``

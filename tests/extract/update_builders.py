@@ -13,7 +13,7 @@ from tests.extract.builders import (
     make_declaration,
 )
 
-VERSIONS = {"mathlib": "aaa", PROMPT_KEY: "3"}
+VERSIONS = {"lean": "l", "batteries": "b", "mathlib": "aaa", PROMPT_KEY: "3"}
 
 
 def parsed(name: str, module: str = "Mathlib.A", **fields) -> Declaration:

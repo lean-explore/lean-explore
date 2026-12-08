@@ -65,9 +65,9 @@ class FailingGenerator:
         raise self.error
 
 
-def test_cache_key_is_name_and_fingerprint():
+def test_cache_key_is_name_fingerprint_and_references():
     """An earlier description matches on what the model was shown."""
-    assert _target("Foo").cache_key == ("Foo", "print-Foo")
+    assert _target("Foo").cache_key == ("Foo", "print-Foo", frozenset())
 
 
 class TestDescribe:

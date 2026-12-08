@@ -17,7 +17,8 @@ parsed again and the stored rows are made to match, by declaration name.
   indices no longer match the database and are removed.
 
 The commit of each package is recorded, and an update whose packages are all
-at their recorded commits does nothing.
+at their recorded commits parses nothing. If the prompt version is new, the
+stored descriptions are still checked against it.
 """
 
 import json
@@ -36,7 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from lean_explore.extract._cache import chunked
 from lean_explore.extract.docgen.parser import extract_all_packages
 from lean_explore.extract.docgen.writer import declaration_values
-from lean_explore.extract.informalize.prompt import PROMPT_VERSION
+from lean_explore.extract.informalize import prompt
 from lean_explore.extract.packages.config import ExtractionMethod
 from lean_explore.extract.packages.registry import (
     PACKAGE_REGISTRY,
@@ -143,7 +144,7 @@ def current_versions(lean_root: Path) -> dict[str, str]:
         The commit of every source package whose sources are fetched, by
         registry name, and the prompt version under ``PROMPT_KEY``.
     """
-    versions = {PROMPT_KEY: PROMPT_VERSION}
+    versions = {PROMPT_KEY: prompt.PROMPT_VERSION}
     for name, configuration in PACKAGE_REGISTRY.items():
         directory = source_directory(lean_root, name)
         if (
@@ -164,6 +165,11 @@ def _all_versioned(versions: dict[str, str]) -> bool:
         configuration.extraction is ExtractionMethod.SOURCE
         for configuration in PACKAGE_REGISTRY.values()
     ) and any(name != PROMPT_KEY for name in versions)
+
+
+def _commits(versions: dict[str, str]) -> dict[str, str]:
+    """Return the package commits among the recorded versions."""
+    return {name: commit for name, commit in versions.items() if name != PROMPT_KEY}
 
 
 async def _stored_state(session: AsyncSession) -> dict[str, str]:
@@ -331,6 +337,62 @@ def remove_search_indices(directory: Path) -> None:
     logger.info("Removed the search indices of %s; run --index to rebuild", directory)
 
 
+class UpdateRefusedError(RuntimeError):
+    """The fetched sources cannot be what the database should be made to match."""
+
+
+def _present_packages(
+    versions: dict[str, str], parsed: dict[str, Declaration]
+) -> set[str]:
+    """Return the packages whose stored rows the parse speaks for.
+
+    Those are the packages with fetched sources and any other package that
+    declarations were extracted from.
+    """
+    package = cache(package_of_module)
+    present = {name for name in versions if name != PROMPT_KEY}
+    present.update(
+        name for declaration in parsed.values() if (name := package(declaration.module))
+    )
+    return present
+
+
+async def _check_sources(
+    session: AsyncSession, present: set[str], parsed: dict[str, Declaration]
+) -> None:
+    """Refuse an update from sources that are plainly incomplete.
+
+    Raises:
+        UpdateRefusedError: If a package was read without one that it
+            depends on, so that its references to that package could not be
+            resolved; or if a package that has stored declarations was read
+            to none at all, as a checkout with its source directory missing
+            is. Deleting a package's every row is not something to do on
+            that evidence: take the package out of the registry instead.
+    """
+    for name in sorted(present):
+        missing = [
+            dependency
+            for dependency in PACKAGE_REGISTRY[name].depends_on
+            if dependency in PACKAGE_REGISTRY and dependency not in present
+        ]
+        if missing:
+            raise UpdateRefusedError(
+                f"The sources of {', '.join(missing)}, which {name} depends on, "
+                "are not fetched; fetch them before updating"
+            )
+    package = cache(package_of_module)
+    parsed_from = {package(declaration.module) for declaration in parsed.values()}
+    modules = await session.execute(select(DBDeclaration.module).distinct())
+    stored_in = {package(module) for (module,) in modules}
+    empty = sorted((present & stored_in) - parsed_from)
+    if empty:
+        raise UpdateRefusedError(
+            f"No declarations were read from {', '.join(empty)}, which the "
+            "database has declarations of; check that the checkout is complete"
+        )
+
+
 async def _apply(
     session: AsyncSession,
     parsed: dict[str, Declaration],
@@ -338,12 +400,8 @@ async def _apply(
     state: dict[str, str],
 ) -> UpdateSummary:
     """Write an update inside the caller's transaction."""
-    present = {name for name in versions if name != PROMPT_KEY}
-    present.update(
-        name
-        for name in map(package_of_module, {d.module for d in parsed.values()})
-        if name
-    )
+    present = _present_packages(versions, parsed)
+    await _check_sources(session, present, parsed)
     next_id = await _next_id(session, state)
     changes = await _compare(session, parsed, present)
     await _write_rows(session, changes)
@@ -358,6 +416,20 @@ async def _apply(
         removed=len(changes.removed),
         stale=stale,
     )
+
+
+async def _apply_prompt_change(
+    session: AsyncSession, versions: dict[str, str], state: dict[str, str]
+) -> UpdateSummary:
+    """Check the stored descriptions against a new prompt version.
+
+    Nothing is parsed: the declarations are at the commits they were read
+    at, and only what a description is made from has changed.
+    """
+    stale = await clear_stale_descriptions(session)
+    kept = {NEXT_ID_KEY: state[NEXT_ID_KEY]} if NEXT_ID_KEY in state else {}
+    await _record_state(session, versions | kept)
+    return UpdateSummary(stale=stale)
 
 
 async def update_declarations(
@@ -385,18 +457,24 @@ async def update_declarations(
 
     Raises:
         FileNotFoundError: If no declarations were extracted from any package.
+        UpdateRefusedError: If the fetched sources are plainly incomplete.
     """
     versions = current_versions(lean_root)
     async with AsyncSession(engine) as session:
         state = await _stored_state(session)
     recorded = {key: value for key, value in state.items() if key != NEXT_ID_KEY}
-    if recorded == versions and _all_versioned(versions):
+    unmoved = _all_versioned(versions) and _commits(recorded) == _commits(versions)
+    if unmoved and recorded == versions:
         logger.info("Every package is at its recorded commit; nothing to update")
         return UpdateSummary(skipped=True)
 
-    parsed = _first_by_name(extract_all_packages(lean_root))
+    parsed = {} if unmoved else _first_by_name(extract_all_packages(lean_root))
     async with AsyncSession(engine) as session, session.begin():
-        summary = await _apply(session, parsed, versions, state)
+        if unmoved:
+            logger.info("Only the prompt version is new; checking the descriptions")
+            summary = await _apply_prompt_change(session, versions, state)
+        else:
+            summary = await _apply(session, parsed, versions, state)
         if index_directory is not None and summary.outdates_indices:
             remove_search_indices(index_directory)
     logger.info(

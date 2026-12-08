@@ -113,19 +113,32 @@ async def test_package_without_sources_keeps_its_rows(tmp_path, previous_runs, s
     await engine.dispose()
 
 
-async def test_package_that_lost_every_declaration_loses_its_rows(
-    tmp_path, previous_runs, sources
-):
-    """A fetched package with nothing in it was parsed, not skipped."""
+async def test_package_read_to_nothing_is_refused(tmp_path, previous_runs, sources):
+    """A fetched package with no declarations is taken for a broken checkout."""
     rows = [stored("A"), stored("F", module="FLT.Basic")]
     engine = await described_database(tmp_path, rows, previous_runs)
     sources["declarations"] = [parsed("A")]
     sources["versions"] = VERSIONS | {"flt": "bbb"}
 
-    summary = await update_declarations(engine)
+    with pytest.raises(update.UpdateRefusedError, match="flt"):
+        await update_declarations(engine)
 
-    assert set(await load_by_name(engine)) == {"A"}
-    assert summary.removed == 1
+    assert set(await load_by_name(engine)) == {"A", "F"}
+    assert await stored_state(engine) == {}
+    await engine.dispose()
+
+
+async def test_package_without_its_dependency_is_refused(
+    tmp_path, previous_runs, sources
+):
+    """A package cannot resolve references to one whose sources are missing."""
+    engine = await described_database(tmp_path, [stored("A")], previous_runs)
+    sources["declarations"] = [parsed("A")]
+    sources["versions"] = {"mathlib": "aaa", PROMPT_KEY: "3"}
+
+    with pytest.raises(update.UpdateRefusedError, match="lean, batteries.*mathlib"):
+        await update_declarations(engine)
+
     await engine.dispose()
 
 
@@ -221,14 +234,35 @@ async def test_nothing_is_parsed_when_no_package_moved(
     await engine.dispose()
 
 
-async def test_new_prompt_version_is_not_skipped(tmp_path, previous_runs, sources):
-    """A new prompt version brings about an update at unchanged commits."""
-    engine = await described_database(tmp_path, [stored("A")], previous_runs)
-    sources["declarations"] = [parsed("A")]
-    await update_declarations(engine)
-    sources["versions"] = VERSIONS | {PROMPT_KEY: "4"}
+async def test_new_prompt_version_checks_descriptions_without_parsing(
+    tmp_path, previous_runs, monkeypatch
+):
+    """At unchanged commits a new prompt version clears what it outdates."""
+    from lean_explore.extract.informalize import prompt
 
-    assert not (await update_declarations(engine)).skipped
+    engine = await described_database(tmp_path, [stored("A")], previous_runs)
+    parses = []
+    monkeypatch.setattr(
+        update, "extract_all_packages", lambda root: parses.append(1) or [parsed("A")]
+    )
+    monkeypatch.setattr(
+        update,
+        "current_versions",
+        lambda root: VERSIONS | {PROMPT_KEY: prompt.PROMPT_VERSION},
+    )
+    await update_declarations(engine)
+    next_id = (await stored_state(engine))[update.NEXT_ID_KEY]
+    monkeypatch.setattr(prompt, "PROMPT_VERSION", "next")
+    _write_indices(tmp_path / "run")
+
+    summary = await update_declarations(engine, index_directory=tmp_path / "run")
+
+    state = await stored_state(engine)
+    assert (summary.skipped, summary.stale, len(parses)) == (False, 1, 1)
+    assert (await load_by_name(engine))["A"].informalization is None
+    assert (state[PROMPT_KEY], state[update.NEXT_ID_KEY]) == ("next", next_id)
+    assert not (tmp_path / "run" / "bm25_ids_map.json").exists()
+    assert (await update_declarations(engine)).skipped
     await engine.dispose()
 
 
@@ -269,5 +303,5 @@ def test_current_versions_reads_fetched_source_packages(tmp_path, monkeypatch):
 
     assert versions == {
         "mathlib": "abc123",
-        PROMPT_KEY: update.PROMPT_VERSION,
+        PROMPT_KEY: update.prompt.PROMPT_VERSION,
     }

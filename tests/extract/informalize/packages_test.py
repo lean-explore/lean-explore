@@ -101,8 +101,39 @@ async def test_prefix_is_matched_as_a_module_name(tmp_path, previous_runs, model
         make_declaration("B", module="Lean.Elab"),
         make_declaration("C", module="LeanSearch.Basic"),
         make_declaration("D", module="Lean_Extra"),
+        make_declaration("E", module="lean.Elab"),
     ]
 
     await _informalize(tmp_path, declarations, model, packages=["lean"])
 
     assert sorted(model.order) == ["A", "B"]
+
+
+async def test_other_references_are_not_served_from_the_cache(
+    tmp_path, previous_runs, model
+):
+    """The same text referring to other declarations is described anew.
+
+    Neither name is quoted, so the fingerprints agree; what the statement
+    says does not.
+    """
+    earlier = [
+        make_declaration("Eq"),
+        make_declaration("User", dependencies=["Eq"]),
+    ]
+    engine = await create_database(
+        previous_runs[0] / "old" / "lean_explore.db", earlier
+    )
+    await informalize_declarations(engine, generator=model)
+    await engine.dispose()
+    asked_before = len(model.order)
+    now = [
+        make_declaration("Eq"),
+        make_declaration("HAdd.hAdd"),
+        make_declaration("User", dependencies=["HAdd.hAdd"]),
+    ]
+
+    stored = await _informalize(tmp_path, now, model)
+
+    assert sorted(model.order[asked_before:]) == ["HAdd.hAdd", "User"]
+    assert stored["Eq"].informalization is not None

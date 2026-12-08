@@ -227,6 +227,21 @@ class TestCli:
         assert result.exit_code != 0
         assert "Another run is using it" in result.output
 
+    def test_busy_parse_leaves_no_empty_extraction(self, data_directory, monkeypatch):
+        """The directory made for a parse that could not start is removed."""
+        earlier = data_directory / "20250101_000000"
+        earlier.mkdir()
+
+        async def busy(**kwargs):
+            raise pipeline.ExtractionBusyError("Another run is parsing")
+
+        monkeypatch.setattr(pipeline, "run_pipeline", busy)
+
+        result = _invoke(["--parse-docs"])
+
+        assert result.exit_code != 0
+        assert list(data_directory.iterdir()) == [earlier]
+
     def test_missing_extraction_is_an_error(self, data_directory, captured_pipeline):
         """Reusing an extraction when none exists fails with a clear message."""
         result = _invoke(["--index"])
@@ -274,6 +289,19 @@ class TestRunPipeline:
         ]
         assert recorded_steps[0][2] == {"fresh": True}
         assert recorded_steps[-1][1][1] == tmp_path
+
+    async def test_parsing_and_updating_cannot_be_combined(
+        self, tmp_path, recorded_steps
+    ):
+        """Parsing writes rows the update's id bookkeeping does not see."""
+        with pytest.raises(ValueError, match="cannot be combined"):
+            await run_pipeline(
+                database_url=database_url_for(tmp_path),
+                extraction_path=tmp_path,
+                update=True,
+            )
+
+        assert recorded_steps == []
 
     async def test_settings_passed_to_steps(self, tmp_path, recorded_steps):
         """Step settings are assembled from run_pipeline arguments."""

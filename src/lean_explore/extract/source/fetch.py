@@ -58,6 +58,9 @@ def checkout_sources(git_url: str, git_ref: str, directory: Path) -> None:
         directory: Clone directory.
     """
     if (directory / ".git").exists():
+        # From the configured address, not the clone's remote: a package
+        # that moved to another repository is fetched from the new one.
+        _run_git(["remote", "set-url", "origin", git_url], cwd=directory)
         _run_git(["fetch", "--depth", "1", "origin", git_ref], cwd=directory)
         _run_git(["checkout", "--force", "--detach", "FETCH_HEAD"], cwd=directory)
         return

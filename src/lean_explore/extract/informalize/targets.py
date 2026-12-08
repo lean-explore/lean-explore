@@ -101,10 +101,17 @@ def build_target(row: DeclarationRow, contexts: Contexts, terms: TermIndex) -> T
     """Build what the model is shown for one declaration."""
     identifier, name, module, _, _, dependencies = row
     shown = _shown(row, contexts)
-    quoted = tuple(terms.terms_for([parse_dependencies(dependencies)]))
-    fingerprint = input_fingerprint(shown, quoted)
+    references = parse_dependencies(dependencies)
+    quoted = tuple(terms.terms_for([references]))
     return Target(
-        identifier, name, module, shown.statement, shown.note, quoted, fingerprint
+        identifier,
+        name,
+        module,
+        shown.statement,
+        shown.note,
+        quoted,
+        input_fingerprint(shown, quoted),
+        frozenset(references),
     )
 
 

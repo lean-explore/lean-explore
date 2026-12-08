@@ -36,8 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An extraction directory is locked while a run uses it, so an update cannot
   run beside another run, and the package sources are locked while a run
   fetches or parses them.
-- A request to the API is one HTTP request per attempt, and an attempt is cut
-  off after five minutes however the answer is arriving.
+- The API client no longer lets the SDK repeat a request on top of its own
+  attempts, and an attempt is cut off after five minutes however the answer
+  is arriving.
+- An earlier description is reused only for a statement that refers to the
+  same declarations, and an existing clone is fetched from the package's
+  configured address.
 
 ### Changed
 - Descriptions are written for a reader who does not know Lean: type class

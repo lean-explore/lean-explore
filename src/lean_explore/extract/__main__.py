@@ -11,6 +11,7 @@ Layers: CLI resolution (``resolve_*``), orchestration (``run_pipeline``), steps.
 
 import asyncio
 import logging
+import shutil
 from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
@@ -239,9 +240,8 @@ async def run_pipeline(
 ) -> None:
     """Run the Lean declaration extraction and enrichment pipeline.
 
-    The extraction directory is locked for the run: an update takes it
-    alone, and the other steps share it with each other. The package sources
-    are locked while they are fetched and read.
+    The extraction directory is locked for the run (an update takes it alone;
+    the other steps share it) and the sources while they are fetched and read.
 
     Args:
         database_url: SQLite database URL (e.g., sqlite+aiosqlite:///path/to/db)
@@ -276,6 +276,7 @@ async def run_pipeline(
     Raises:
         RuntimeError: If informalization runs through OpenRouter but
             ``OPENROUTER_API_KEY`` is not set.
+        ValueError: If both ``parse_docs`` and ``update`` are set.
         ExtractionBusyError: If another run holds the extraction or the
             package sources.
     """
@@ -284,7 +285,6 @@ async def run_pipeline(
         require_openrouter_key()
 
     steps = PipelineSteps(parse_docs, informalize, embeddings, index, update)
-    logger.info("Starting Lean Explore extraction pipeline")
     logger.info("Database URL: %s", database_url)
     logger.info("Steps to run: %s", ", ".join(steps.enabled_names()))
 
@@ -316,7 +316,6 @@ async def run_pipeline(
                 server_url=embedding_server_url,
             ),
         )
-        logger.info("Pipeline completed successfully!")
     finally:
         lock.close()
         await engine.dispose()
@@ -455,11 +454,12 @@ def main(
     Subsequent steps (informalize, embeddings, index) use the latest extraction,
     and so does ``--update``, which changes its declarations in place.
     """
-    steps = resolve_steps(
-        run_doc_gen4, parse_docs, informalize, embeddings, index, update
-    )
-    if steps.parse_docs and steps.update:
-        raise click.UsageError("--parse-docs and --update cannot be combined")
+    try:
+        steps = resolve_steps(
+            run_doc_gen4, parse_docs, informalize, embeddings, index, update
+        )
+    except ValueError as error:
+        raise click.UsageError(str(error)) from error
     extraction_path = resolve_extraction_path(create_new=steps.parse_docs)
     packages = [name.strip() for name in informalize_packages.split(",")]
     try:
@@ -490,6 +490,9 @@ def main(
             )
         )
     except ExtractionBusyError as error:
+        if steps.parse_docs:
+            # Left behind, the empty directory would be the latest extraction.
+            shutil.rmtree(extraction_path, ignore_errors=True)
         raise click.ClickException(str(error)) from error
 
 
