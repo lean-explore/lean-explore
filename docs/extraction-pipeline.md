@@ -218,22 +218,30 @@ python -m lean_explore.extract --run-doc-gen4 --update \
   --informalize --embeddings --index
 ```
 
-- A declaration that is still there keeps its row and its id. Its source,
-  link, docstring and dependencies are replaced when they differ.
-- New declarations are inserted. Declarations that are gone are deleted, but
-  only from packages that were parsed: a package whose sources are missing
-  keeps its rows.
+- A declaration that is still there keeps its row and its id, wherever its
+  name is now declared. Its source, link, docstring and dependencies are
+  replaced when they differ.
+- New declarations are inserted, with ids that no declaration has had
+  before. Declarations that are gone are deleted, but only from packages
+  whose sources are fetched: a package whose sources are missing keeps its
+  rows.
 - A description stays while what it was made from still holds: the
-  statement, its note, and the definitions that were quoted for it. The
-  names of those definitions are stored with the fingerprint
-  (`informalization_inputs.terms`), because which definitions a new prompt
-  would quote shifts as the database grows. Otherwise the description and
-  its embedding are cleared, and the following stages make them again. That
-  includes every description after `PROMPT_VERSION` is raised, and any
-  description that was stored without a fingerprint. A fingerprint stored
-  before the names were recorded is compared with a prompt made now, and
-  gets the names recorded when it agrees.
-- The commit each package was read at is stored in the `package_versions`
+  statement, its note, the definitions that were quoted for it, and the
+  declarations the statement refers to. The names of the quoted definitions
+  are stored with the fingerprint (`informalization_inputs.terms`), because
+  which definitions a new prompt would quote shifts as the database grows.
+  Otherwise the description and its embedding are cleared, and the following
+  stages make them again. That includes every description after
+  `PROMPT_VERSION` is raised, and any description that was stored without a
+  fingerprint. A fingerprint stored before the names were recorded is
+  compared with a prompt made now, and gets the names recorded when it
+  agrees.
+- When declarations or descriptions came or went, the extraction's search
+  indices no longer match the database, and the update removes them. Search
+  only uses an extraction that has all of its indices, so it falls back to an
+  earlier extraction until `--index` has built them again. Serve searches
+  from a copy of the extraction, or run `--index` in the same command.
+- The commit each package was read at is stored in the `extraction_state`
   table. When every package is still at its stored commit, nothing is parsed.
   A package moving means all of them are parsed again, since one package's
   names are resolved against the others'.
@@ -244,12 +252,19 @@ second one ends with an error. Runs without `--update` can share an
 extraction with each other, as two informalization runs with different
 `--informalize-packages` do.
 
+The package sources under `lean/` are held while a run fetches or parses
+them, by `--update` and by `--parse-docs` alike, so that no other run checks
+out another commit in the middle. A second run that needs them ends with an
+error.
+
 ### Describe some packages first
 
 `--informalize-packages` restricts informalization to the named packages and
-describes them in the order given. A scheduled update can describe the
-packages that matter most at once and leave a large one to a separate,
-slower run:
+sends their requests in the order given: every request of the first package
+is sent before any of the second. With several requests in flight, the last
+answers of one package arrive while the first of the next are being asked
+for. A scheduled update can describe the packages that matter most at once
+and leave a large one to a separate, slower run:
 
 ```bash
 python -m lean_explore.extract --informalize \

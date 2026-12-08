@@ -22,7 +22,7 @@ import logging
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
-from sqlalchemy import create_engine, select
+from sqlalchemy import ColumnElement, case, create_engine, or_, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import Session
 
@@ -47,10 +47,7 @@ from lean_explore.extract.informalize.targets import (
     has_table,
     load_targets,
 )
-from lean_explore.extract.packages.registry import (
-    PACKAGE_REGISTRY,
-    package_of_module,
-)
+from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.models import (
     Declaration,
     InformalizationInput,
@@ -101,31 +98,51 @@ def _package_ranks(packages: Sequence[str]) -> dict[str, int]:
     return ranks
 
 
+def _rank(module: str, ranks: dict[str, int]) -> int | None:
+    """Return the place of a module's package among the selected ones."""
+    for name, rank in ranks.items():
+        if PACKAGE_REGISTRY[name].should_include_module(module):
+            return rank
+    return None
+
+
+def _rank_column(ranks: dict[str, int]) -> ColumnElement[int]:
+    """Write ``_rank`` as a column, for selecting and ordering in SQL."""
+    cases = []
+    for name, rank in ranks.items():
+        prefixes = PACKAGE_REGISTRY[name].module_prefixes
+        in_package = or_(
+            *(
+                or_(
+                    Declaration.module == prefix,
+                    Declaration.module.startswith(f"{prefix}.", autoescape=True),
+                )
+                for prefix in prefixes
+            )
+        )
+        cases.append((in_package, rank))
+    return case(*cases, else_=None)
+
+
 async def _get_rows_to_process(
     session: AsyncSession, limit: int | None, ranks: dict[str, int]
 ) -> list[DeclarationRow]:
     """Query the declarations that need informalization.
 
     Only the columns a prompt needs are read, which leaves embeddings out.
-    With packages selected, only their declarations are returned, those of
-    the package named first coming first.
+    With packages selected, only their declarations are read, those of the
+    package named first coming first, and the limit counts among them.
     """
     statement = select(*DECLARATION_COLUMNS).where(
         Declaration.informalization.is_(None)
     )
-    if limit and not ranks:
+    if ranks:
+        rank = _rank_column(ranks)
+        statement = statement.where(rank.isnot(None)).order_by(rank, Declaration.id)
+    if limit:
         statement = statement.limit(limit)
     result = await session.execute(statement)
-    rows: list[DeclarationRow] = [tuple(row) for row in result]  # type: ignore[misc]
-    if not ranks:
-        return rows
-    ranked = [
-        (ranks[package], row)
-        for row in rows
-        if (package := package_of_module(row[2])) in ranks
-    ]
-    ranked.sort(key=lambda pair: pair[0])
-    return [row for _, row in ranked][: limit or None]
+    return [tuple(row) for row in result]  # type: ignore[misc]
 
 
 # --- Cross-Database Cache Loading ---
@@ -264,7 +281,7 @@ async def _apply_cache_phase(
     remaining.sort(key=lambda target: (target.module, target.id))
     return sorted(
         remaining,
-        key=lambda target: ranks.get(package_of_module(target.module) or "", 0),
+        key=lambda target: _rank(target.module, ranks) or 0,
     )
 
 
@@ -346,8 +363,10 @@ async def informalize_declarations(
         limit: Maximum number of declarations to process (None for all)
         generator: Model to send requests to, in place of the one that
             ``provider``, ``model`` and ``reasoning_effort`` select.
-        packages: Registry names of the packages to describe, in the order to
-            describe them in. Empty describes every declaration.
+        packages: Registry names of the packages to describe. Their requests
+            are sent in the order the packages are named in; with several
+            requests in flight, the last of one package and the first of the
+            next overlap. Empty describes every declaration.
 
     Raises:
         ValueError: If the provider or a package is unknown or ``group_size``

@@ -154,21 +154,23 @@ class InformalizationInput(Base):
     """
 
 
-class PackageVersion(Base):
-    """The commit a package's declarations were last extracted at.
+class ExtractionState(Base):
+    """What an in-place update of the database has to remember between runs.
 
-    An update of the database in place compares these with the fetched
-    sources and does nothing when no package has moved. It is working data of
-    the extraction pipeline: search never reads it.
+    It is working data of the extraction pipeline: search never reads it.
+    The keys are the registry name of each package, whose value is the
+    commit its declarations were last extracted at, and the keys that
+    ``lean_explore.extract.update`` names: the prompt version the
+    descriptions were checked against and the next unused declaration id.
     """
 
-    __tablename__ = "package_versions"
+    __tablename__ = "extraction_state"
 
-    package: Mapped[str] = mapped_column(Text, primary_key=True)
-    """Registry name of the package."""
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    """What is remembered."""
 
-    commit: Mapped[str] = mapped_column(Text, nullable=False)
-    """Commit of the package's sources that the stored rows were read from."""
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    """Its value at the end of the last update."""
 
 
 class Declaration(Base):

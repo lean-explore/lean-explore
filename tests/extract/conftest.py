@@ -5,6 +5,8 @@ from pathlib import Path
 import pytest
 
 from lean_explore.config import Config
+from lean_explore.extract import update as update_module
+from tests.extract.update_builders import VERSIONS
 
 
 @pytest.fixture
@@ -22,3 +24,19 @@ def previous_runs(tmp_path, monkeypatch) -> tuple[Path, Path]:
     monkeypatch.setattr(Config, "DATA_DIRECTORY", data_directory)
     monkeypatch.setattr(Config, "CACHE_DIRECTORY", cache_directory)
     return data_directory, cache_directory
+
+
+@pytest.fixture
+def sources(monkeypatch):
+    """Set what the update finds: the parsed declarations and the versions."""
+    found = {"declarations": [], "versions": dict(VERSIONS), "parses": 0}
+
+    def extract(lean_root):
+        found["parses"] += 1
+        return list(found["declarations"])
+
+    monkeypatch.setattr(update_module, "extract_all_packages", extract)
+    monkeypatch.setattr(
+        update_module, "current_versions", lambda root: found["versions"]
+    )
+    return found

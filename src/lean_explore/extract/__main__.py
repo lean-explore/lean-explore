@@ -11,7 +11,6 @@ Layers: CLI resolution (``resolve_*``), orchestration (``run_pipeline``), steps.
 
 import asyncio
 import logging
-import os
 from collections.abc import Sequence
 from contextlib import ExitStack
 from pathlib import Path
@@ -19,9 +18,14 @@ from pathlib import Path
 import click
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from lean_explore.extract.lock import ExtractionBusyError, extraction_lock
+from lean_explore.extract.lock import (
+    ExtractionBusyError,
+    extraction_lock,
+    sources_lock,
+)
 from lean_explore.extract.resolve import (
     database_url_for,
+    require_openrouter_key,
     resolve_extraction_path,
     resolve_steps,
 )
@@ -34,19 +38,6 @@ from lean_explore.models import create_schema
 from lean_explore.util.logging import setup_logging
 
 logger = logging.getLogger(__name__)
-
-
-def _require_openrouter_key() -> None:
-    """Fail fast when the OpenRouter API key needed to informalize is missing.
-
-    Raises:
-        RuntimeError: If ``OPENROUTER_API_KEY`` is not set.
-    """
-    if not os.getenv("OPENROUTER_API_KEY"):
-        logger.error(
-            "OPENROUTER_API_KEY environment variable is required for informalization"
-        )
-        raise RuntimeError("OPENROUTER_API_KEY not set")
 
 
 async def _create_database_schema(engine: AsyncEngine) -> None:
@@ -87,16 +78,18 @@ async def _run_extract_step(engine: AsyncEngine) -> None:
     logger.info("Declaration extraction complete")
 
 
-async def _run_update_step(engine: AsyncEngine) -> None:
+async def _run_update_step(engine: AsyncEngine, extraction_path: Path) -> None:
     """Bring the extraction's declarations up to date in place.
 
     Args:
         engine: SQLAlchemy async engine instance.
+        extraction_path: Directory of the extraction, whose search indices
+            are removed when they no longer match the declarations.
     """
     from lean_explore.extract.update import update_declarations
 
     logger.info("Step 1: Updating declarations in place...")
-    await update_declarations(engine)
+    await update_declarations(engine, index_directory=extraction_path)
     logger.info("Declaration update complete")
 
 
@@ -164,6 +157,36 @@ async def _run_index_step(engine: AsyncEngine, extraction_path: Path) -> None:
     logger.info("Index building complete")
 
 
+async def _run_source_steps(
+    engine: AsyncEngine,
+    extraction_path: Path,
+    steps: PipelineSteps,
+    run_doc_gen4: bool,
+    fresh: bool,
+) -> None:
+    """Fetch the sources and read them into the database.
+
+    The sources are held for as long as that takes, so that no other run
+    checks out another commit while this one reads them.
+
+    Args:
+        engine: SQLAlchemy async engine with the schema already created.
+        extraction_path: Directory of the extraction.
+        steps: Which steps to run.
+        run_doc_gen4: Fetch the sources first.
+        fresh: Clear cached dependencies when fetching.
+    """
+    if not (run_doc_gen4 or steps.parse_docs or steps.update):
+        return
+    with sources_lock(Path("lean")):
+        if run_doc_gen4:
+            await _run_doc_gen4_step(fresh=fresh)
+        if steps.parse_docs:
+            await _run_extract_step(engine)
+        if steps.update:
+            await _run_update_step(engine, extraction_path)
+
+
 async def _run_steps(
     engine: AsyncEngine,
     extraction_path: Path,
@@ -174,16 +197,12 @@ async def _run_steps(
     """Run the enabled enrichment steps in pipeline order.
 
     Args:
-        engine: SQLAlchemy async engine with the schema already created.
+        engine: SQLAlchemy async engine with the declarations in place.
         extraction_path: Directory to save indices in.
         steps: Which steps to run.
         informalize_settings: Settings for the informalization step.
         embedding_settings: Settings for the embeddings step.
     """
-    if steps.parse_docs:
-        await _run_extract_step(engine)
-    if steps.update:
-        await _run_update_step(engine)
     if steps.informalize:
         await _run_informalize_step(engine, informalize_settings)
     if steps.embeddings:
@@ -221,7 +240,8 @@ async def run_pipeline(
     """Run the Lean declaration extraction and enrichment pipeline.
 
     The extraction directory is locked for the run: an update takes it
-    alone, and the other steps share it with each other.
+    alone, and the other steps share it with each other. The package sources
+    are locked while they are fetched and read.
 
     Args:
         database_url: SQLite database URL (e.g., sqlite+aiosqlite:///path/to/db)
@@ -256,11 +276,12 @@ async def run_pipeline(
     Raises:
         RuntimeError: If informalization runs through OpenRouter but
             ``OPENROUTER_API_KEY`` is not set.
-        ExtractionBusyError: If another run holds the extraction.
+        ExtractionBusyError: If another run holds the extraction or the
+            package sources.
     """
     setup_logging(verbose)
     if informalize and informalize_provider == "openrouter":
-        _require_openrouter_key()
+        require_openrouter_key()
 
     steps = PipelineSteps(parse_docs, informalize, embeddings, index, update)
     logger.info("Starting Lean Explore extraction pipeline")
@@ -272,8 +293,7 @@ async def run_pipeline(
     try:
         lock.enter_context(extraction_lock(extraction_path, exclusive=update))
         await _create_database_schema(engine)
-        if run_doc_gen4:
-            await _run_doc_gen4_step(fresh=fresh)
+        await _run_source_steps(engine, extraction_path, steps, run_doc_gen4, fresh)
         await _run_steps(
             engine,
             extraction_path,

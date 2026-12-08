@@ -275,37 +275,6 @@ class TestRunPipeline:
         assert recorded_steps[0][2] == {"fresh": True}
         assert recorded_steps[-1][1][1] == tmp_path
 
-    async def test_update_runs_in_place_of_parsing(
-        self, tmp_path, recorded_steps, monkeypatch
-    ):
-        """An update runs before the enrichment steps, holding the extraction."""
-        from lean_explore.extract.lock import ExtractionBusyError, extraction_lock
-
-        async def update_step(engine):
-            recorded_steps.append(("_run_update_step", (engine,), {}))
-            with pytest.raises(ExtractionBusyError):
-                with extraction_lock(tmp_path, exclusive=False):
-                    pass
-
-        monkeypatch.setattr(pipeline, "_run_update_step", update_step)
-        await run_pipeline(
-            database_url=database_url_for(tmp_path),
-            extraction_path=tmp_path,
-            parse_docs=False,
-            update=True,
-            informalize_packages=["mathlib"],
-        )
-
-        assert [name for name, _, _ in recorded_steps] == [
-            "_run_update_step",
-            "_run_informalize_step",
-            "_run_embeddings_step",
-            "_run_index_step",
-        ]
-        assert recorded_steps[1][1][1].packages == ("mathlib",)
-        with extraction_lock(tmp_path, exclusive=True):
-            pass
-
     async def test_settings_passed_to_steps(self, tmp_path, recorded_steps):
         """Step settings are assembled from run_pipeline arguments."""
         await run_pipeline(

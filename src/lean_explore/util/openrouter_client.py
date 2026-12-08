@@ -4,6 +4,7 @@ Provides a client class that wraps OpenRouter's API and returns OpenAI SDK-compa
 types for easy integration.
 """
 
+import asyncio
 import os
 import re
 
@@ -131,13 +132,13 @@ def is_overload(error: BaseException | None) -> bool:
 
     Returns:
         True for a status that reports overload and for a request that got
-        no answer at all; False for a rejection.
+        no answer at all or none in time; False for a rejection.
     """
     if error is None or is_rejection(error):
         return False
     if isinstance(error, openai.APIStatusError):
         return error.status_code in _OVERLOADED_STATUSES
-    return isinstance(error, openai.APIConnectionError)
+    return isinstance(error, (openai.APIConnectionError, asyncio.TimeoutError))
 
 
 def _give_up(state: RetryCallState) -> bool:
@@ -158,7 +159,11 @@ def _wait(state: RetryCallState) -> float:
 
 
 _REQUEST_TIMEOUT_SECONDS = 300.0
-"""Longest wait for one answer; a service that stalls is asked again."""
+"""Longest one attempt may take from start to finish.
+
+A service that stalls is asked again. The limit is on the whole attempt: an
+answer that keeps arriving in pieces would otherwise never run out of time.
+"""
 
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 """Address of the API when ``OPENROUTER_BASE_URL`` is not set."""
@@ -182,6 +187,9 @@ class OpenRouterClient:
             base_url=os.getenv("OPENROUTER_BASE_URL") or DEFAULT_BASE_URL,
             api_key=api_key,
             timeout=_REQUEST_TIMEOUT_SECONDS,
+            # ``generate`` asks again itself; the SDK doing so as well would
+            # multiply the attempts.
+            max_retries=0,
         )
 
     @retry(
@@ -209,10 +217,13 @@ class OpenRouterClient:
         Returns:
             ChatCompletion object from OpenAI SDK
         """
-        return await self.client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            **kwargs,
+        return await asyncio.wait_for(
+            self.client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                **kwargs,
+            ),
+            _REQUEST_TIMEOUT_SECONDS,
         )

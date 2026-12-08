@@ -1,6 +1,7 @@
 """Turn the command line's choices into the steps and directory of a run."""
 
 import logging
+import os
 from pathlib import Path
 
 import click
@@ -72,3 +73,16 @@ def resolve_extraction_path(create_new: bool) -> Path:
 def database_url_for(extraction_path: Path) -> str:
     """Return the async SQLite URL of ``lean_explore.db`` in an extraction."""
     return f"sqlite+aiosqlite:///{extraction_path / 'lean_explore.db'}"
+
+
+def require_openrouter_key() -> None:
+    """Fail fast when the OpenRouter API key needed to informalize is missing.
+
+    Raises:
+        RuntimeError: If ``OPENROUTER_API_KEY`` is not set.
+    """
+    if not os.getenv("OPENROUTER_API_KEY"):
+        logger.error(
+            "OPENROUTER_API_KEY environment variable is required for informalization"
+        )
+        raise RuntimeError("OPENROUTER_API_KEY not set")

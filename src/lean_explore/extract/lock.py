@@ -1,8 +1,13 @@
-"""Keep two runs from changing one extraction at the same time.
+"""Keep two runs from changing the same things at the same time.
 
-A run that updates the declarations in place takes the extraction for
-itself; the other steps share it with each other. The lock is advisory and
-is held on a file in the extraction directory until the run ends.
+Two things are locked, each on a file in its directory, and each lock is
+advisory:
+
+- An extraction directory, for the whole run. A run that updates the
+  declarations in place takes it for itself; the other steps share it with
+  each other.
+- The package sources, while they are fetched or read. A run that parses
+  must not have another run check out a different commit under it.
 """
 
 import logging
@@ -13,11 +18,29 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 LOCK_FILENAME = ".lock"
-"""Name of the lock file in an extraction directory."""
+"""Name of the lock file in a locked directory."""
 
 
 class ExtractionBusyError(RuntimeError):
-    """Another run holds the extraction in a way that excludes this one."""
+    """Another run holds what this run needs."""
+
+
+@contextmanager
+def _directory_lock(directory: Path, exclusive: bool, busy: str) -> Iterator[None]:
+    """Hold a lock on a file in a directory; fail at once if it is taken."""
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - not a POSIX system
+        logger.warning("File locks are unavailable; running without one")
+        yield
+        return
+    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+    with open(directory / LOCK_FILENAME, "a") as handle:
+        try:
+            fcntl.flock(handle, mode | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ExtractionBusyError(busy) from error
+        yield
 
 
 @contextmanager
@@ -36,19 +59,32 @@ def extraction_lock(extraction_path: Path, *, exclusive: bool) -> Iterator[None]
         ExtractionBusyError: If another run holds the extraction alone, or
             holds it at all when this run needs it alone.
     """
-    try:
-        import fcntl
-    except ImportError:  # pragma: no cover - not a POSIX system
-        logger.warning("File locks are unavailable; running without one")
+    busy = (
+        f"Another run is using the extraction at {extraction_path}; "
+        "wait for it to finish or stop it first"
+    )
+    with _directory_lock(extraction_path, exclusive, busy):
         yield
-        return
-    mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-    with open(extraction_path / LOCK_FILENAME, "a") as handle:
-        try:
-            fcntl.flock(handle, mode | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise ExtractionBusyError(
-                f"Another run is using the extraction at {extraction_path}; "
-                "wait for it to finish or stop it first"
-            ) from error
+
+
+@contextmanager
+def sources_lock(lean_root: Path) -> Iterator[None]:
+    """Hold the package sources while they are fetched or parsed.
+
+    Args:
+        lean_root: Root directory containing the package workspaces; it is
+            created if it does not exist.
+
+    Yields:
+        Nothing; the lock is held inside the ``with`` block.
+
+    Raises:
+        ExtractionBusyError: If another run is fetching or parsing them.
+    """
+    lean_root.mkdir(parents=True, exist_ok=True)
+    busy = (
+        f"Another run is fetching or parsing the sources under {lean_root}; "
+        "wait for it to finish or stop it first"
+    )
+    with _directory_lock(lean_root, True, busy):
         yield

@@ -2,7 +2,11 @@
 
 import pytest
 
-from lean_explore.extract.lock import ExtractionBusyError, extraction_lock
+from lean_explore.extract.lock import (
+    ExtractionBusyError,
+    extraction_lock,
+    sources_lock,
+)
 
 
 def test_shared_holders_do_not_exclude_each_other(tmp_path):
@@ -28,4 +32,17 @@ def test_lock_is_released_at_the_end(tmp_path):
             raise ValueError("failed")
 
     with extraction_lock(tmp_path, exclusive=True):
+        pass
+
+
+def test_sources_are_held_by_one_run_at_a_time(tmp_path):
+    """A second run cannot fetch or parse until the first is done."""
+    lean_root = tmp_path / "lean"
+
+    with sources_lock(lean_root):
+        with pytest.raises(ExtractionBusyError, match="fetching or parsing"):
+            with sources_lock(lean_root):
+                pass
+
+    with sources_lock(lean_root):
         pass

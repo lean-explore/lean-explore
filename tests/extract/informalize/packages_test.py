@@ -63,3 +63,46 @@ async def test_unknown_package_is_rejected(tmp_path, previous_runs):
     """A package that is not registered is an error before any request."""
     with pytest.raises(ValueError, match="nonesuch"):
         await _informalize(tmp_path, [make_declaration("Base")], packages=["nonesuch"])
+
+
+async def test_requests_of_the_first_package_are_all_sent_first(
+    tmp_path, previous_runs
+):
+    """With several requests in flight, the order is the order of sending.
+
+    No request of the second package starts before every request of the
+    first has started, though answers come back in any order.
+    """
+
+    class Recording(FakeTextGenerator):
+        started: list[str] = []
+
+        async def generate(self, prompt: str) -> str | None:
+            self.started.extend(self.NAME_PATTERN.findall(prompt))
+            return await super().generate(prompt)
+
+    declarations = [
+        make_declaration(f"M{i}", module=f"Mathlib.A{i}") for i in range(6)
+    ] + [make_declaration(f"F{i}", module=f"FLT.A{i}") for i in range(6)]
+    model = Recording(delay=0.01)
+
+    await _informalize(
+        tmp_path, declarations, model, packages=["flt", "mathlib"], max_concurrent=4
+    )
+
+    assert sorted(model.started[:6]) == [f"F{i}" for i in range(6)]
+    assert sorted(model.started[6:]) == [f"M{i}" for i in range(6)]
+
+
+async def test_prefix_is_matched_as_a_module_name(tmp_path, previous_runs, model):
+    """``Lean`` selects ``Lean`` and ``Lean.Elab``, not ``LeanSearch``."""
+    declarations = [
+        make_declaration("A", module="Lean"),
+        make_declaration("B", module="Lean.Elab"),
+        make_declaration("C", module="LeanSearch.Basic"),
+        make_declaration("D", module="Lean_Extra"),
+    ]
+
+    await _informalize(tmp_path, declarations, model, packages=["lean"])
+
+    assert sorted(model.order) == ["A", "B"]

@@ -26,13 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--informalize-group-size`: several declarations of a module are asked for in
   one request.
 - `--update` brings the latest extraction up to date in place from the fetched
-  sources: declarations keep their ids, descriptions whose inputs changed are
-  cleared, and nothing is parsed when no package has a new commit. The names
-  of the definitions quoted for a description are stored with its
-  fingerprint for this.
-- `--informalize-packages` describes only the named packages, in that order.
+  sources. Declarations keep their ids and new ones get ids that were never
+  used; descriptions whose statement, quoted definitions or references
+  changed are cleared; search indices that no longer match are removed; and
+  nothing is parsed when no package has a new commit. The names of the
+  definitions quoted for a description are stored with its fingerprint.
+- `--informalize-packages` describes only the named packages, sending their
+  requests in that order.
 - An extraction directory is locked while a run uses it, so an update cannot
-  run beside another run.
+  run beside another run, and the package sources are locked while a run
+  fetches or parses them.
+- A request to the API is one HTTP request per attempt, and an attempt is cut
+  off after five minutes however the answer is arriving.
 
 ### Changed
 - Descriptions are written for a reader who does not know Lean: type class
