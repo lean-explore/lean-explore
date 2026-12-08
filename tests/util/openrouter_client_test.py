@@ -13,6 +13,7 @@ import pytest
 
 from lean_explore.util.openrouter_client import (
     OpenRouterClient,
+    is_overload,
     is_rejection,
     rejects_every_request,
 )
@@ -172,6 +173,34 @@ class TestRejections:
             await client.generate(model="m", messages=[])
 
         assert create.await_count == 1
+
+    @pytest.mark.parametrize(("status", "attempts"), [(503, 8), (429, 8), (418, 3)])
+    async def test_busy_service_is_asked_again_more_often(
+        self, status, attempts, monkeypatch
+    ):
+        """An overloaded service gets more attempts than another failure."""
+        monkeypatch.setattr(OpenRouterClient.generate.retry, "sleep", AsyncMock())
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "key"}):
+            client = OpenRouterClient()
+        create = AsyncMock(side_effect=self._error(status))
+        client.client = MagicMock()
+        client.client.chat.completions.create = create
+
+        with pytest.raises(Exception):  # noqa: B017 - tenacity wraps the error
+            await client.generate(model="m", messages=[])
+
+        assert create.await_count == attempts
+
+    def test_what_counts_as_a_busy_service(self):
+        """Overload statuses and unanswered requests; not rejections."""
+        assert is_overload(self._error(503))
+        assert is_overload(self._error(429))
+        assert is_overload(
+            openai.APIConnectionError(request=httpx.Request("POST", "https://x"))
+        )
+        assert not is_overload(self._error(401))
+        assert not is_overload(self._error(418))
+        assert not is_overload(None)
 
     def test_which_rejections_concern_every_request(self):
         """The credential, the credits and the model; not one prompt."""

@@ -11,10 +11,11 @@ import openai
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 from tenacity import (
+    RetryCallState,
     retry,
     retry_if_exception,
-    stop_after_attempt,
     wait_exponential,
+    wait_random_exponential,
 )
 
 _REJECTED_STATUSES = frozenset({400, 401, 402, 403, 404})
@@ -114,6 +115,48 @@ def rejects_every_request(error: BaseException) -> bool:
     return bool(_MODEL_REJECTED.search(details))
 
 
+_OVERLOADED_STATUSES = frozenset({429, 500, 502, 503, 504, 529})
+"""Statuses with which a service says it cannot take the request just now."""
+
+_ATTEMPTS = 3
+_OVERLOADED_ATTEMPTS = 8
+"""A busy service is asked again more often, and after longer waits."""
+
+
+def is_overload(error: BaseException | None) -> bool:
+    """Say whether a failure means the service was busy or out of reach.
+
+    Args:
+        error: What a request raised.
+
+    Returns:
+        True for a status that reports overload and for a request that got
+        no answer at all; False for a rejection.
+    """
+    if error is None or is_rejection(error):
+        return False
+    if isinstance(error, openai.APIStatusError):
+        return error.status_code in _OVERLOADED_STATUSES
+    return isinstance(error, openai.APIConnectionError)
+
+
+def _give_up(state: RetryCallState) -> bool:
+    """Stop asking again once a request has had its attempts."""
+    error = state.outcome.exception() if state.outcome else None
+    limit = _OVERLOADED_ATTEMPTS if is_overload(error) else _ATTEMPTS
+    return state.attempt_number >= limit
+
+
+_SHORT_WAIT = wait_exponential(multiplier=1, min=2, max=10)
+_LONG_WAIT = wait_random_exponential(multiplier=2, max=60)
+
+
+def _wait(state: RetryCallState) -> float:
+    """Wait longer, and not in step with other requests, for a busy service."""
+    error = state.outcome.exception() if state.outcome else None
+    return (_LONG_WAIT if is_overload(error) else _SHORT_WAIT)(state)
+
+
 DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 """Address of the API when ``OPENROUTER_BASE_URL`` is not set."""
 
@@ -138,8 +181,8 @@ class OpenRouterClient:
         )
 
     @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
+        stop=_give_up,
+        wait=_wait,
         retry=retry_if_exception(lambda error: not is_rejection(error)),
     )
     async def generate(
