@@ -4,6 +4,7 @@ Provides a client class that wraps OpenRouter's API and returns OpenAI SDK-compa
 types for easy integration.
 """
 
+import asyncio
 import os
 import re
 
@@ -11,10 +12,11 @@ import openai
 from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 from tenacity import (
+    RetryCallState,
     retry,
     retry_if_exception,
-    stop_after_attempt,
     wait_exponential,
+    wait_random_exponential,
 )
 
 _REJECTED_STATUSES = frozenset({400, 401, 402, 403, 404})
@@ -114,26 +116,104 @@ def rejects_every_request(error: BaseException) -> bool:
     return bool(_MODEL_REJECTED.search(details))
 
 
+_OVERLOADED_STATUSES = frozenset({429, 500, 502, 503, 504, 529})
+"""Statuses with which a service says it cannot take the request just now."""
+
+_ATTEMPTS = 3
+_OVERLOADED_ATTEMPTS = 8
+"""A busy service is asked again more often, and after longer waits."""
+
+
+def is_overload(error: BaseException | None) -> bool:
+    """Say whether a failure means the service was busy or out of reach.
+
+    Args:
+        error: What a request raised.
+
+    Returns:
+        True for a status that reports overload and for a request that got
+        no answer at all or none in time; False for a rejection.
+    """
+    if error is None or is_rejection(error):
+        return False
+    if isinstance(error, openai.APIStatusError):
+        return error.status_code in _OVERLOADED_STATUSES
+    return isinstance(error, (openai.APIConnectionError, asyncio.TimeoutError))
+
+
+def _give_up(state: RetryCallState) -> bool:
+    """Stop asking again once a request has had its attempts."""
+    error = state.outcome.exception() if state.outcome else None
+    limit = _OVERLOADED_ATTEMPTS if is_overload(error) else _ATTEMPTS
+    return state.attempt_number >= limit
+
+
+_SHORT_WAIT = wait_exponential(multiplier=1, min=2, max=10)
+_LONG_WAIT = wait_random_exponential(multiplier=2, max=60)
+
+
+_LONGEST_REQUESTED_WAIT = 120.0
+"""Longest wait that a ``Retry-After`` header is followed for, in seconds."""
+
+
+def _requested_wait(error: BaseException | None) -> float:
+    """Return the seconds a response asked to wait before the next request."""
+    if not isinstance(error, openai.APIStatusError):
+        return 0.0
+    try:
+        seconds = float(error.response.headers.get("retry-after", ""))
+    except ValueError:
+        return 0.0
+    return min(max(seconds, 0.0), _LONGEST_REQUESTED_WAIT)
+
+
+def _wait(state: RetryCallState) -> float:
+    """Wait longer, and not in step with other requests, for a busy service.
+
+    A service that says how long to wait is not asked again sooner.
+    """
+    error = state.outcome.exception() if state.outcome else None
+    planned = (_LONG_WAIT if is_overload(error) else _SHORT_WAIT)(state)
+    return max(planned, _requested_wait(error))
+
+
+_REQUEST_TIMEOUT_SECONDS = 300.0
+"""Longest one attempt may take from start to finish.
+
+A service that stalls is asked again. The limit is on the whole attempt: an
+answer that keeps arriving in pieces would otherwise never run out of time.
+"""
+
+DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+"""Address of the API when ``OPENROUTER_BASE_URL`` is not set."""
+
+
 class OpenRouterClient:
     """Client for interacting with OpenRouter API using OpenAI SDK types."""
 
     def __init__(self):
         """Initialize OpenRouter client.
 
-        Reads API key from OPENROUTER_API_KEY environment variable.
+        Reads the API key from the ``OPENROUTER_API_KEY`` environment
+        variable. ``OPENROUTER_BASE_URL`` names another service that speaks
+        the same OpenAI-compatible API, with its own key and model names.
         """
         api_key = os.getenv("OPENROUTER_API_KEY")
         if not api_key:
             raise ValueError("OPENROUTER_API_KEY environment variable not set")
 
         self.client = AsyncOpenAI(
-            base_url="https://openrouter.ai/api/v1",
+            base_url=os.getenv("OPENROUTER_BASE_URL") or DEFAULT_BASE_URL,
             api_key=api_key,
+            timeout=_REQUEST_TIMEOUT_SECONDS,
+            # ``generate`` asks again itself; the SDK doing so as well would
+            # multiply the attempts.
+            max_retries=0,
         )
 
     @retry(
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
+        stop=_give_up,
+        wait=_wait,
         retry=retry_if_exception(lambda error: not is_rejection(error)),
     )
     async def generate(
@@ -156,10 +236,13 @@ class OpenRouterClient:
         Returns:
             ChatCompletion object from OpenAI SDK
         """
-        return await self.client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            **kwargs,
+        return await asyncio.wait_for(
+            self.client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                **kwargs,
+            ),
+            _REQUEST_TIMEOUT_SECONDS,
         )

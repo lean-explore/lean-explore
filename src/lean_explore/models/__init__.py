@@ -6,8 +6,10 @@ This package contains database models and type definitions for search results.
 from lean_explore.models.search_db import (
     Base,
     Declaration,
+    ExtractionState,
     InformalizationInput,
     StatementContext,
+    add_column_if_missing,
     create_schema,
     create_table_if_missing,
 )
@@ -22,12 +24,14 @@ from lean_explore.models.search_types import (
 __all__ = [
     "Base",
     "Declaration",
+    "ExtractionState",
     "InformalizationInput",
     "SearchResult",
     "SearchResponse",
     "SearchResultSummary",
     "SearchSummaryResponse",
     "StatementContext",
+    "add_column_if_missing",
     "create_schema",
     "create_table_if_missing",
     "extract_bold_description",

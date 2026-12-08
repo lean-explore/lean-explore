@@ -3,8 +3,8 @@
 import pytest
 
 from lean_explore.extract.informalize import statement
-from lean_explore.extract.informalize.pipeline import _target
 from lean_explore.extract.informalize.statement import statement_text
+from lean_explore.extract.informalize.targets import build_target as _target
 from lean_explore.extract.informalize.terms import TermIndex
 
 THEOREM = "/-- Doc. -/\n@[simp]\ntheorem foo (n : Nat) : n + 0 = n := by\n  simp\n"

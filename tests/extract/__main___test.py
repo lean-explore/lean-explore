@@ -178,6 +178,70 @@ class TestCli:
         assert captured_pipeline["parse_docs"] is False
         assert len(list(data_directory.iterdir())) == 2
 
+    def test_update_reuses_the_latest_extraction(
+        self, data_directory, captured_pipeline
+    ):
+        """--update changes the newest extraction and creates no directory."""
+        latest = data_directory / "20250101_000000"
+        latest.mkdir()
+
+        result = _invoke(["--update", "--informalize-packages", "mathlib, flt"])
+
+        assert result.exit_code == 0
+        assert captured_pipeline["extraction_path"] == latest
+        assert captured_pipeline["update"] is True
+        assert captured_pipeline["parse_docs"] is False
+        assert captured_pipeline["informalize"] is False
+        assert captured_pipeline["informalize_packages"] == ["mathlib", "flt"]
+        assert list(data_directory.iterdir()) == [latest]
+
+    def test_update_is_off_by_default(self, data_directory, captured_pipeline):
+        """Without flags every step runs into a new extraction, not an update."""
+        _invoke([])
+
+        assert captured_pipeline["update"] is False
+        assert captured_pipeline["parse_docs"] is True
+        assert captured_pipeline["informalize_packages"] == []
+
+    def test_update_cannot_be_combined_with_parsing(
+        self, data_directory, captured_pipeline
+    ):
+        """Parsing into a new extraction and updating one in place conflict."""
+        result = _invoke(["--parse-docs", "--update"])
+
+        assert result.exit_code != 0
+        assert "cannot be combined" in result.output
+        assert captured_pipeline == {}
+
+    def test_busy_extraction_is_reported(self, data_directory, monkeypatch):
+        """A run that cannot get the extraction ends with a message."""
+        (data_directory / "20250101_000000").mkdir()
+
+        async def busy(**kwargs):
+            raise pipeline.ExtractionBusyError("Another run is using it")
+
+        monkeypatch.setattr(pipeline, "run_pipeline", busy)
+
+        result = _invoke(["--update"])
+
+        assert result.exit_code != 0
+        assert "Another run is using it" in result.output
+
+    def test_busy_parse_leaves_no_empty_extraction(self, data_directory, monkeypatch):
+        """The directory made for a parse that could not start is removed."""
+        earlier = data_directory / "20250101_000000"
+        earlier.mkdir()
+
+        async def busy(**kwargs):
+            raise pipeline.ExtractionBusyError("Another run is parsing")
+
+        monkeypatch.setattr(pipeline, "run_pipeline", busy)
+
+        result = _invoke(["--parse-docs"])
+
+        assert result.exit_code != 0
+        assert list(data_directory.iterdir()) == [earlier]
+
     def test_missing_extraction_is_an_error(self, data_directory, captured_pipeline):
         """Reusing an extraction when none exists fails with a clear message."""
         result = _invoke(["--index"])
@@ -225,6 +289,20 @@ class TestRunPipeline:
         ]
         assert recorded_steps[0][2] == {"fresh": True}
         assert recorded_steps[-1][1][1] == tmp_path
+
+    async def test_parsing_and_updating_cannot_be_combined(
+        self, tmp_path, recorded_steps, monkeypatch
+    ):
+        """Parsing writes rows the update's id bookkeeping does not see."""
+        monkeypatch.delenv("OPENROUTER_API_KEY")
+        with pytest.raises(ValueError, match="cannot be combined"):
+            await run_pipeline(
+                database_url=database_url_for(tmp_path),
+                extraction_path=tmp_path,
+                update=True,
+            )
+
+        assert recorded_steps == []
 
     async def test_settings_passed_to_steps(self, tmp_path, recorded_steps):
         """Step settings are assembled from run_pipeline arguments."""
@@ -373,6 +451,7 @@ class TestSteps:
             "model": "m",
             "reasoning_effort": "none",
             "group_size": 16,
+            "packages": (),
             "commit_batch_size": 10,
             "max_concurrent": 2,
             "limit": None,

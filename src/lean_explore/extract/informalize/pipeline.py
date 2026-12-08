@@ -19,11 +19,10 @@ and sent to the model several per request (see ``generation``).
 """
 
 import logging
-import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
-from sqlalchemy import Connection, create_engine, inspect, select
+from sqlalchemy import ColumnElement, and_, case, create_engine, or_, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import Session
 
@@ -34,6 +33,7 @@ from lean_explore.extract._cache import (
     split_cache_hits,
 )
 from lean_explore.extract.informalize.generation import (
+    CacheKey,
     InformalizationCache,
     InformalizationResult,
     InformalizationRun,
@@ -42,18 +42,18 @@ from lean_explore.extract.informalize.generation import (
     store_informalizations,
 )
 from lean_explore.extract.informalize.grouping import plan_groups
-from lean_explore.extract.informalize.prompt import (
-    PromptDeclaration,
-    input_fingerprint,
+from lean_explore.extract.informalize.targets import (
+    DECLARATION_COLUMNS,
+    DeclarationRow,
+    has_table,
+    load_targets,
 )
-from lean_explore.extract.informalize.statement import statement_text
-from lean_explore.extract.informalize.terms import TermIndex, parse_dependencies
-from lean_explore.extract.source.comments import blank_comments, comment_spans
-from lean_explore.extract.source.scope import mask_strings
+from lean_explore.extract.informalize.terms import parse_dependencies
+from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.models import (
     Declaration,
     InformalizationInput,
-    StatementContext,
+    add_column_if_missing,
     create_table_if_missing,
 )
 from lean_explore.util.text_generation import TextGenerator, create_text_generator
@@ -73,116 +73,78 @@ Eight to sixteen measured as accurate as one per request with a model that
 follows the output format, at a fraction of the cost.
 """
 
-_INNERMOST_BRACKETS = re.compile(r"\[[^\[\]]*\]")
-
-Contexts = dict[str, tuple[str, str | None]]
-"""Statement context and note of each declaration that has one, by name."""
-
-DeclarationRow = tuple[int, str, str, str, str | None, str | None]
-"""Id, name, module, source text, docstring and dependencies."""
-
-
-# --- Database Loading ---
-
-
-def _has_table(connection: Connection, table: str) -> bool:
-    """Whether a database has a table that older extractions lack."""
-    return inspect(connection).has_table(table)
-
-
-async def _load_statement_contexts(session: AsyncSession) -> Contexts:
-    """Load every recorded statement context and note, by declaration name."""
-    connection = await session.connection()
-    if not await connection.run_sync(_has_table, StatementContext.__tablename__):
-        return {}
-    result = await session.execute(
-        select(StatementContext.name, StatementContext.context, StatementContext.note)
-    )
-    return {name: (context, note) for name, context, note in result}
-
 
 async def _ensure_fingerprint_table(session: AsyncSession) -> None:
-    """Create the fingerprint table in a database made before it existed."""
+    """Create the fingerprint table, or its newer column, in an older database."""
     connection = await session.connection()
     await connection.run_sync(create_table_if_missing, InformalizationInput)
+    await connection.run_sync(add_column_if_missing, InformalizationInput, "terms")
     await session.commit()
 
 
-def _own_doc_comment(statement: str) -> str:
-    """Find the doc comment that documents a declaration.
+def _package_ranks(packages: Sequence[str]) -> dict[str, int]:
+    """Give each selected package its place in the order it was named in.
 
-    Args:
-        statement: The declaration's source.
-
-    Returns:
-        The first doc comment, if only attributes, other comments and
-        wrappers such as ``open Nat in`` stand before it; otherwise nothing.
-        ``/-- … -/`` inside a string literal or after the declaration has
-        begun is not its doc comment.
+    Raises:
+        ValueError: If a name is not a registered package.
     """
-    code = mask_strings(blank_comments(statement))
-    for start, end in comment_spans(statement):
-        if not statement.startswith("/--", start):
-            continue
-        before = code[:start]
-        while _INNERMOST_BRACKETS.search(before):
-            before = _INNERMOST_BRACKETS.sub("", before)
-        before = before.strip("@ \n\t")
-        is_own = not before or before.split()[-1] == "in"
-        return statement[start + 3 : end - 2] if is_own else ""
-    return ""
+    unknown = [name for name in packages if name not in PACKAGE_REGISTRY]
+    if unknown:
+        raise ValueError(
+            f"Unknown package(s) {', '.join(unknown)}; "
+            f"registered: {', '.join(PACKAGE_REGISTRY)}"
+        )
+    ranks: dict[str, int] = {}
+    for name in packages:
+        ranks.setdefault(name, len(ranks))
+    return ranks
 
 
-def _statement(source_text: str, docstring: str | None) -> str:
-    """Write what is shown for a declaration without a statement context.
-
-    The stored docstring is added when the source does not hold it, as for a
-    docstring that doc-gen4 reports from elsewhere.
-    """
-    statement = statement_text(source_text)
-    documentation = " ".join((docstring or "").split())
-    # Only the declaration's doc comment counts: the words can also occur in
-    # the code itself.
-    comment = " ".join(_own_doc_comment(statement).split())
-    if documentation and documentation not in comment:
-        return f"/-- {(docstring or '').strip()} -/\n{statement}"
-    return statement
+def _rank(module: str, ranks: dict[str, int]) -> int | None:
+    """Return the place of a module's package among the selected ones."""
+    for name, rank in ranks.items():
+        if PACKAGE_REGISTRY[name].should_include_module(module):
+            return rank
+    return None
 
 
-def _target(row: DeclarationRow, contexts: Contexts, terms: TermIndex) -> Target:
-    """Build what the model is shown for one declaration."""
-    identifier, name, module, source_text, docstring, dependencies = row
-    context, note = contexts.get(name, (None, None))
-    statement = context or _statement(source_text, docstring)
-    quoted = tuple(terms.terms_for([parse_dependencies(dependencies)]))
-    fingerprint = input_fingerprint(PromptDeclaration(name, statement, note), quoted)
-    return Target(identifier, name, module, statement, note, quoted, fingerprint)
-
-
-async def _load_term_index(session: AsyncSession, contexts: Contexts) -> TermIndex:
-    """Index every declaration's definition for quoting in prompts."""
-    result = await session.execute(
-        select(Declaration.name, Declaration.source_text, Declaration.dependencies)
+def _in_package(name: str) -> ColumnElement[bool]:
+    """Write a package's ``should_include_module`` as a condition in SQL."""
+    return or_(
+        *(
+            or_(
+                Declaration.module == prefix,
+                # The modules below the prefix, compared as the bytes they
+                # are: "/" is the character after ".". ``LIKE`` would ignore
+                # case and miss the index.
+                and_(
+                    Declaration.module >= f"{prefix}.",
+                    Declaration.module < f"{prefix}/",
+                ),
+            )
+            for prefix in PACKAGE_REGISTRY[name].module_prefixes
+        )
     )
-    rows = ((name, source, dependencies) for name, source, dependencies in result)
-    return TermIndex.from_rows(rows, contexts)
 
 
 async def _get_rows_to_process(
-    session: AsyncSession, limit: int | None
+    session: AsyncSession, limit: int | None, ranks: dict[str, int]
 ) -> list[DeclarationRow]:
     """Query the declarations that need informalization.
 
     Only the columns a prompt needs are read, which leaves embeddings out.
+    With packages selected, only their declarations are read, those of the
+    package named first coming first, and the limit counts among them.
     """
-    statement = select(
-        Declaration.id,
-        Declaration.name,
-        Declaration.module,
-        Declaration.source_text,
-        Declaration.docstring,
-        Declaration.dependencies,
-    ).where(Declaration.informalization.is_(None))
+    statement = select(*DECLARATION_COLUMNS).where(
+        Declaration.informalization.is_(None)
+    )
+    if ranks:
+        # The conditions select, so that the index on the module is used;
+        # the same conditions as a column order the packages.
+        rank = case(*((_in_package(name), rank) for name, rank in ranks.items()))
+        selected = or_(*(_in_package(name) for name in ranks))
+        statement = statement.where(selected).order_by(rank, Declaration.id)
     if limit:
         statement = statement.limit(limit)
     result = await session.execute(statement)
@@ -192,32 +154,33 @@ async def _get_rows_to_process(
 # --- Cross-Database Cache Loading ---
 
 
-def _read_cached_informalizations(
-    db_path: Path,
-) -> Iterator[tuple[tuple[str, str], str]]:
+def _read_cached_informalizations(db_path: Path) -> Iterator[tuple[CacheKey, str]]:
     """Yield informalization cache entries stored in one database.
 
     Args:
         db_path: Path to a lean_explore.db file.
 
     Yields:
-        ((name, input fingerprint), informalization) for each declaration
-        that was described with a recorded fingerprint. A database written
-        before fingerprints were recorded yields nothing.
+        (cache key, informalization) for each declaration that was described
+        with a recorded fingerprint. The key holds the declarations the
+        stored row refers to, which are those the description was made for.
+        A database written before fingerprints were recorded yields nothing.
     """
     engine = create_engine(f"sqlite:///{db_path}")
     try:
         with Session(engine) as session:
-            if not _has_table(session.connection(), InformalizationInput.__tablename__):
+            if not has_table(session.connection(), InformalizationInput.__tablename__):
                 return
             statement = select(
                 Declaration.name,
                 InformalizationInput.fingerprint,
+                Declaration.dependencies,
                 Declaration.informalization,
             ).join(InformalizationInput, InformalizationInput.name == Declaration.name)
-            for name, fingerprint, informalization in session.execute(statement):
-                if informalization is not None:
-                    yield (name, fingerprint), informalization
+            for name, fingerprint, dependencies, text in session.execute(statement):
+                if text is not None:
+                    references = tuple(parse_dependencies(dependencies))
+                    yield (name, fingerprint, references), text
     finally:
         engine.dispose()
 
@@ -229,7 +192,7 @@ def _load_cache_from_databases(database_files: list[Path]) -> InformalizationCac
         database_files: List of database file paths to scan
 
     Returns:
-        Dictionary mapping (name, input fingerprint) -> informalization
+        Dictionary mapping each cache key to its informalization
     """
     return load_cache_from_databases(
         database_files, _read_cached_informalizations, "informalizations"
@@ -250,7 +213,7 @@ async def _apply_cache_to_targets(
     Args:
         session: Async database session
         targets: Declarations to check against the cache
-        cache: Map of (name, input fingerprint) to cached informalizations
+        cache: Map of cache key to cached informalizations
         commit_batch_size: Number of updates to batch before committing
 
     Returns:
@@ -273,7 +236,9 @@ async def _apply_cache_to_targets(
         await store_informalizations(
             session,
             [
-                InformalizationResult(t.id, t.name, informal, t.fingerprint)
+                InformalizationResult(
+                    t.id, t.name, informal, t.fingerprint, t.term_names
+                )
                 for t, informal in batch
             ],
         )
@@ -291,17 +256,21 @@ async def _apply_cache_phase(
     targets: list[Target],
     cache: InformalizationCache,
     commit_batch_size: int,
+    ranks: dict[str, int],
 ) -> list[Target]:
     """Fill in cache hits.
 
     Args:
         session: Async database session for the search database.
         targets: Declarations that need an informalization.
-        cache: Map of (name, input fingerprint) to cached informalizations.
+        cache: Map of cache key to cached informalizations.
         commit_batch_size: Number of updates to batch before committing.
+        ranks: Place of each selected package in the order to describe them
+            in; empty when no packages were selected.
 
     Returns:
-        Declarations that still need a request, in file order by module.
+        Declarations that still need a request, in file order by module,
+        the selected packages one after the other.
     """
     logger.info("Phase 1: Applying cached informalizations...")
     cache_hits, remaining = await _apply_cache_to_targets(
@@ -315,7 +284,12 @@ async def _apply_cache_phase(
     if not remaining:
         logger.info("All declarations served from cache, no requests needed")
     # Rows are inserted in file order, so the id orders a module's declarations.
-    return sorted(remaining, key=lambda target: (target.module, target.id))
+    # The sort is stable, so the packages keep the order they were selected in.
+    remaining.sort(key=lambda target: (target.module, target.id))
+    return sorted(
+        remaining,
+        key=lambda target: _rank(target.module, ranks) or 0,
+    )
 
 
 async def _generate_phase(
@@ -354,17 +328,16 @@ async def _generate_phase(
     )
 
 
-async def _load_targets(session: AsyncSession, limit: int | None) -> list[Target]:
+async def _load_targets(
+    session: AsyncSession, limit: int | None, ranks: dict[str, int]
+) -> list[Target]:
     """Find the declarations to describe and what the model is shown for each."""
-    rows = await _get_rows_to_process(session, limit)
+    rows = await _get_rows_to_process(session, limit, ranks)
     logger.info("Found %d declarations needing informalization", len(rows))
     if not rows:
         logger.info("No declarations to process")
         return []
-    contexts = await _load_statement_contexts(session)
-    logger.info("Loaded %d statement contexts", len(contexts))
-    terms = await _load_term_index(session, contexts)
-    return [_target(row, contexts, terms) for row in rows]
+    return await load_targets(session, rows)
 
 
 # --- Public API ---
@@ -381,6 +354,7 @@ async def informalize_declarations(
     max_concurrent: int = 10,
     limit: int | None = None,
     generator: TextGenerator | None = None,
+    packages: Sequence[str] = (),
 ) -> None:
     """Generate informalizations for declarations missing them.
 
@@ -396,10 +370,17 @@ async def informalize_declarations(
         limit: Maximum number of declarations to process (None for all)
         generator: Model to send requests to, in place of the one that
             ``provider``, ``model`` and ``reasoning_effort`` select.
+        packages: Registry names of the packages to describe. The first
+            request for each group of declarations is sent in the order the
+            packages are named in. With several requests in flight the last
+            of one package and the first of the next overlap, and a request
+            that is repeated, for a failure or for names missing from an
+            answer, can follow requests of a later package. Empty describes
+            every declaration.
 
     Raises:
-        ValueError: If the provider is unknown or ``group_size`` is not
-            positive.
+        ValueError: If the provider or a package is unknown or ``group_size``
+            is not positive.
         RuntimeError: If the provider cannot be set up, rejects the requests
             for a reason no retry can fix, or describes none of the
             declarations.
@@ -413,15 +394,18 @@ async def informalize_declarations(
         max_concurrent,
     )
 
+    ranks = _package_ranks(packages)
     logger.info("Discovering existing databases for cache...")
     cache = _load_cache_from_databases(discover_database_files())
 
     async with AsyncSession(search_db_engine, expire_on_commit=False) as session:
-        targets = await _load_targets(session, limit)
+        targets = await _load_targets(session, limit, ranks)
         if not targets:
             return
         await _ensure_fingerprint_table(session)
-        remaining = await _apply_cache_phase(session, targets, cache, commit_batch_size)
+        remaining = await _apply_cache_phase(
+            session, targets, cache, commit_batch_size, ranks
+        )
         if remaining:
             own = generator is None
             if generator is None:

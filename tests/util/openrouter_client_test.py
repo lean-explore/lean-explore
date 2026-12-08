@@ -4,6 +4,7 @@ These tests verify the OpenRouterClient class for interacting with the
 OpenRouter API using OpenAI SDK types.
 """
 
+import asyncio
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,6 +14,7 @@ import pytest
 
 from lean_explore.util.openrouter_client import (
     OpenRouterClient,
+    is_overload,
     is_rejection,
     rejects_every_request,
 )
@@ -31,9 +33,28 @@ class TestOpenRouterClientInit:
             with pytest.raises(ValueError, match="OPENROUTER_API_KEY"):
                 OpenRouterClient()
 
+    def test_init_with_another_service(self):
+        """The address of the API can be set to a compatible service."""
+        environment = {
+            "OPENROUTER_API_KEY": "test-key",
+            "OPENROUTER_BASE_URL": "https://api.example.com/v1",
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            with patch(
+                "lean_explore.util.openrouter_client.AsyncOpenAI"
+            ) as mock_openai:
+                OpenRouterClient()
+
+                mock_openai.assert_called_once_with(
+                    base_url="https://api.example.com/v1",
+                    api_key="test-key",
+                    timeout=300.0,
+                    max_retries=0,
+                )
+
     def test_init_with_api_key(self):
         """Test successful initialization with API key."""
-        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}, clear=True):
             with patch(
                 "lean_explore.util.openrouter_client.AsyncOpenAI"
             ) as mock_openai:
@@ -42,6 +63,8 @@ class TestOpenRouterClientInit:
                 mock_openai.assert_called_once_with(
                     base_url="https://openrouter.ai/api/v1",
                     api_key="test-key",
+                    timeout=300.0,
+                    max_retries=0,
                 )
                 assert client.client is not None
 
@@ -155,6 +178,117 @@ class TestRejections:
             await client.generate(model="m", messages=[])
 
         assert create.await_count == 1
+
+    @pytest.mark.parametrize(("status", "attempts"), [(503, 8), (429, 8), (418, 3)])
+    async def test_busy_service_is_asked_again_more_often(
+        self, status, attempts, monkeypatch
+    ):
+        """An overloaded service gets more attempts than another failure."""
+        monkeypatch.setattr(OpenRouterClient.generate.retry, "sleep", AsyncMock())
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "key"}):
+            client = OpenRouterClient()
+        create = AsyncMock(side_effect=self._error(status))
+        client.client = MagicMock()
+        client.client.chat.completions.create = create
+
+        with pytest.raises(Exception):  # noqa: B017 - tenacity wraps the error
+            await client.generate(model="m", messages=[])
+
+        assert create.await_count == attempts
+
+    @pytest.mark.parametrize(("status", "requests"), [(503, 8), (418, 3), (401, 1)])
+    async def test_requests_on_the_wire(self, status, requests, monkeypatch):
+        """Each attempt is one HTTP request: the SDK adds none of its own."""
+        monkeypatch.setattr(OpenRouterClient.generate.retry, "sleep", AsyncMock())
+        seen = []
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(status, json={"error": {"message": "no"}})
+
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "key"}):
+            client = OpenRouterClient()
+        client.client = client.client.with_options(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer))
+        )
+
+        with pytest.raises(Exception):  # noqa: B017 - tenacity wraps the error
+            await client.generate(model="m", messages=[])
+
+        assert len(seen) == requests
+
+    async def test_attempt_that_never_finishes_is_given_up(self, monkeypatch):
+        """An attempt is cut off at the time limit, however it is stalling."""
+        from lean_explore.util import openrouter_client
+
+        monkeypatch.setattr(OpenRouterClient.generate.retry, "sleep", AsyncMock())
+        monkeypatch.setattr(openrouter_client, "_REQUEST_TIMEOUT_SECONDS", 0.01)
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "key"}):
+            client = OpenRouterClient()
+        calls = 0
+
+        async def stall(**kwargs):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(30)
+
+        client.client = MagicMock()
+        client.client.chat.completions.create = stall
+
+        with pytest.raises(Exception):  # noqa: B017 - tenacity wraps the error
+            await client.generate(model="m", messages=[])
+
+        assert calls == 8
+        assert is_overload(asyncio.TimeoutError())
+
+    @pytest.mark.parametrize(
+        ("header", "least"), [("60", 60.0), ("9999", 120.0), ("soon", 0.0), (None, 0.0)]
+    )
+    async def test_requested_wait_is_followed(self, header, least, monkeypatch):
+        """A service that says how long to wait is not asked again sooner."""
+        sleep = AsyncMock()
+        monkeypatch.setattr(OpenRouterClient.generate.retry, "sleep", sleep)
+        headers = {"retry-after": header} if header else {}
+        calls = 0
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(429, headers=headers, json={"error": {}})
+            return httpx.Response(
+                200,
+                json={
+                    "id": "x",
+                    "choices": [],
+                    "created": 0,
+                    "model": "m",
+                    "object": "chat.completion",
+                },
+            )
+
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "key"}):
+            client = OpenRouterClient()
+        client.client = client.client.with_options(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer))
+        )
+
+        await client.generate(model="m", messages=[])
+
+        waited = sleep.await_args.args[0]
+        assert waited >= least
+        assert waited <= max(least, 60.0)
+
+    def test_what_counts_as_a_busy_service(self):
+        """Overload statuses and unanswered requests; not rejections."""
+        assert is_overload(self._error(503))
+        assert is_overload(self._error(429))
+        assert is_overload(
+            openai.APIConnectionError(request=httpx.Request("POST", "https://x"))
+        )
+        assert not is_overload(self._error(401))
+        assert not is_overload(self._error(418))
+        assert not is_overload(None)
 
     def test_which_rejections_concern_every_request(self):
         """The credential, the credits and the model; not one prompt."""

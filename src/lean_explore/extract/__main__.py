@@ -11,13 +11,25 @@ Layers: CLI resolution (``resolve_*``), orchestration (``run_pipeline``), steps.
 
 import asyncio
 import logging
-import os
+import shutil
+from collections.abc import Sequence
+from contextlib import ExitStack
 from pathlib import Path
 
 import click
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from lean_explore.config import Config
+from lean_explore.extract.lock import (
+    ExtractionBusyError,
+    extraction_lock,
+    sources_lock,
+)
+from lean_explore.extract.resolve import (
+    database_url_for,
+    require_openrouter_key,
+    resolve_extraction_path,
+    resolve_steps,
+)
 from lean_explore.extract.settings import (
     EmbeddingSettings,
     InformalizeSettings,
@@ -27,80 +39,6 @@ from lean_explore.models import create_schema
 from lean_explore.util.logging import setup_logging
 
 logger = logging.getLogger(__name__)
-
-
-def resolve_steps(
-    run_doc_gen4: bool,
-    parse_docs: bool | None,
-    informalize: bool | None,
-    embeddings: bool | None,
-    index: bool | None,
-) -> PipelineSteps:
-    """Resolve tri-state CLI step flags into a concrete step selection.
-
-    If no step flag was given and ``--run-doc-gen4`` was not passed, every
-    step runs. Otherwise only the explicitly enabled steps run, so a lone
-    ``--no-<step>`` flag disables every step.
-
-    Args:
-        run_doc_gen4: Whether ``--run-doc-gen4`` was passed.
-        parse_docs: ``--parse-docs`` flag value, or None when not given.
-        informalize: ``--informalize`` flag value, or None when not given.
-        embeddings: ``--embeddings`` flag value, or None when not given.
-        index: ``--index`` flag value, or None when not given.
-
-    Returns:
-        The resolved step selection.
-    """
-    flags = (parse_docs, informalize, embeddings, index)
-    if not run_doc_gen4 and all(flag is None for flag in flags):
-        return PipelineSteps(True, True, True, True)
-    return PipelineSteps(*(bool(flag) for flag in flags))
-
-
-def resolve_extraction_path(create_new: bool) -> Path:
-    """Choose the extraction directory for this run.
-
-    Args:
-        create_new: Create a new timestamped directory (used when parsing
-            docs); otherwise reuse the latest existing extraction.
-
-    Returns:
-        Path to the extraction directory.
-
-    Raises:
-        click.ClickException: If reusing and no extraction exists yet.
-    """
-    if create_new:
-        new_path = Config.create_timestamped_extraction_path()
-        logger.info("Created new extraction directory: %s", new_path)
-        return new_path
-
-    extraction_path = Config.get_latest_extraction_path()
-    if extraction_path is None:
-        raise click.ClickException(
-            "No existing extraction found. Run with --parse-docs first."
-        )
-    logger.info("Using existing extraction: %s", extraction_path)
-    return extraction_path
-
-
-def database_url_for(extraction_path: Path) -> str:
-    """Return the async SQLite URL of ``lean_explore.db`` in an extraction."""
-    return f"sqlite+aiosqlite:///{extraction_path / 'lean_explore.db'}"
-
-
-def _require_openrouter_key() -> None:
-    """Fail fast when the OpenRouter API key needed to informalize is missing.
-
-    Raises:
-        RuntimeError: If ``OPENROUTER_API_KEY`` is not set.
-    """
-    if not os.getenv("OPENROUTER_API_KEY"):
-        logger.error(
-            "OPENROUTER_API_KEY environment variable is required for informalization"
-        )
-        raise RuntimeError("OPENROUTER_API_KEY not set")
 
 
 async def _create_database_schema(engine: AsyncEngine) -> None:
@@ -141,6 +79,21 @@ async def _run_extract_step(engine: AsyncEngine) -> None:
     logger.info("Declaration extraction complete")
 
 
+async def _run_update_step(engine: AsyncEngine, extraction_path: Path) -> None:
+    """Bring the extraction's declarations up to date in place.
+
+    Args:
+        engine: SQLAlchemy async engine instance.
+        extraction_path: Directory of the extraction, whose search indices
+            are removed when they no longer match the declarations.
+    """
+    from lean_explore.extract.update import update_declarations
+
+    logger.info("Step 1: Updating declarations in place...")
+    await update_declarations(engine, index_directory=extraction_path)
+    logger.info("Declaration update complete")
+
+
 async def _run_informalize_step(
     engine: AsyncEngine, settings: InformalizeSettings
 ) -> None:
@@ -162,6 +115,7 @@ async def _run_informalize_step(
         commit_batch_size=settings.batch_size,
         max_concurrent=settings.max_concurrent,
         limit=settings.limit,
+        packages=settings.packages,
     )
     logger.info("Informalization complete")
 
@@ -204,6 +158,36 @@ async def _run_index_step(engine: AsyncEngine, extraction_path: Path) -> None:
     logger.info("Index building complete")
 
 
+async def _run_source_steps(
+    engine: AsyncEngine,
+    extraction_path: Path,
+    steps: PipelineSteps,
+    run_doc_gen4: bool,
+    fresh: bool,
+) -> None:
+    """Fetch the sources and read them into the database.
+
+    The sources are held for as long as that takes, so that no other run
+    checks out another commit while this one reads them.
+
+    Args:
+        engine: SQLAlchemy async engine with the schema already created.
+        extraction_path: Directory of the extraction.
+        steps: Which steps to run.
+        run_doc_gen4: Fetch the sources first.
+        fresh: Clear cached dependencies when fetching.
+    """
+    if not (run_doc_gen4 or steps.parse_docs or steps.update):
+        return
+    with sources_lock(Path("lean")):
+        if run_doc_gen4:
+            await _run_doc_gen4_step(fresh=fresh)
+        if steps.parse_docs:
+            await _run_extract_step(engine)
+        if steps.update:
+            await _run_update_step(engine, extraction_path)
+
+
 async def _run_steps(
     engine: AsyncEngine,
     extraction_path: Path,
@@ -214,14 +198,12 @@ async def _run_steps(
     """Run the enabled enrichment steps in pipeline order.
 
     Args:
-        engine: SQLAlchemy async engine with the schema already created.
+        engine: SQLAlchemy async engine with the declarations in place.
         extraction_path: Directory to save indices in.
         steps: Which steps to run.
         informalize_settings: Settings for the informalization step.
         embedding_settings: Settings for the embeddings step.
     """
-    if steps.parse_docs:
-        await _run_extract_step(engine)
     if steps.informalize:
         await _run_informalize_step(engine, informalize_settings)
     if steps.embeddings:
@@ -253,8 +235,13 @@ async def run_pipeline(
     informalize_provider: str = "openrouter",
     informalize_reasoning_effort: str | None = None,
     informalize_group_size: int = 8,
+    informalize_packages: Sequence[str] = (),
+    update: bool = False,
 ) -> None:
     """Run the Lean declaration extraction and enrichment pipeline.
+
+    The extraction directory and, while they are read, the sources are locked
+    for the run; see ``lean_explore.extract.lock``.
 
     Args:
         database_url: SQLite database URL (e.g., sqlite+aiosqlite:///path/to/db)
@@ -282,25 +269,31 @@ async def run_pipeline(
         informalize_reasoning_effort: Reasoning effort to request, or None for
             the provider's default
         informalize_group_size: Declarations asked for in one request
+        informalize_packages: Registry names of the packages to describe, in
+            the order to describe them in; empty for every declaration
+        update: Bring the extraction's declarations up to date in place
 
     Raises:
         RuntimeError: If informalization runs through OpenRouter but
             ``OPENROUTER_API_KEY`` is not set.
+        ValueError: If both ``parse_docs`` and ``update`` are set.
+        ExtractionBusyError: If another run holds the extraction or the
+            package sources.
     """
+    steps = PipelineSteps(parse_docs, informalize, embeddings, index, update)
     setup_logging(verbose)
     if informalize and informalize_provider == "openrouter":
-        _require_openrouter_key()
-
-    steps = PipelineSteps(parse_docs, informalize, embeddings, index)
-    logger.info("Starting Lean Explore extraction pipeline")
+        require_openrouter_key()
     logger.info("Database URL: %s", database_url)
     logger.info("Steps to run: %s", ", ".join(steps.enabled_names()))
 
+    lock = ExitStack()
     engine = create_async_engine(database_url, echo=verbose)
     try:
+        alone = update or index
+        lock.enter_context(extraction_lock(extraction_path, exclusive=alone))
         await _create_database_schema(engine)
-        if run_doc_gen4:
-            await _run_doc_gen4_step(fresh=fresh)
+        await _run_source_steps(engine, extraction_path, steps, run_doc_gen4, fresh)
         await _run_steps(
             engine,
             extraction_path,
@@ -313,6 +306,7 @@ async def run_pipeline(
                 provider=informalize_provider,
                 reasoning_effort=informalize_reasoning_effort,
                 group_size=informalize_group_size,
+                packages=tuple(informalize_packages),
             ),
             EmbeddingSettings(
                 model_name=embedding_model,
@@ -322,8 +316,8 @@ async def run_pipeline(
                 server_url=embedding_server_url,
             ),
         )
-        logger.info("Pipeline completed successfully!")
     finally:
+        lock.close()
         await engine.dispose()
 
 
@@ -342,6 +336,12 @@ async def run_pipeline(
     "--parse-docs/--no-parse-docs",
     default=None,
     help="Run doc-gen4 parsing step (creates new timestamped directory)",
+)
+@click.option(
+    "--update/--no-update",
+    default=None,
+    help="Update the latest extraction's declarations in place from the "
+    "fetched sources (in place of --parse-docs)",
 )
 @click.option(
     "--informalize/--no-informalize",
@@ -387,6 +387,11 @@ async def run_pipeline(
     help="Maximum concurrent informalization requests",
 )
 @click.option(
+    "--informalize-packages",
+    default="",
+    help="Comma-separated packages to describe, in that order (default: all)",
+)
+@click.option(
     "--informalize-limit",
     type=int,
     default=None,
@@ -428,11 +433,13 @@ def main(
     informalize: bool | None,
     embeddings: bool | None,
     index: bool | None,
+    update: bool | None,
     informalize_provider: str,
     informalize_model: str | None,
     informalize_reasoning_effort: str | None,
     informalize_group_size: int,
     informalize_max_concurrent: int,
+    informalize_packages: str,
     informalize_limit: int | None,
     embedding_model: str,
     embedding_batch_size: int,
@@ -444,34 +451,49 @@ def main(
     """Run the Lean declaration extraction and enrichment pipeline.
 
     Extraction creates timestamped directories (YYYYMMDD_HHMMSS format).
-    Subsequent steps (informalize, embeddings, index) use the latest extraction.
+    Subsequent steps (informalize, embeddings, index) use the latest extraction,
+    and so does ``--update``, which changes its declarations in place.
     """
-    steps = resolve_steps(run_doc_gen4, parse_docs, informalize, embeddings, index)
-    extraction_path = resolve_extraction_path(create_new=steps.parse_docs)
-    asyncio.run(
-        run_pipeline(
-            database_url=database_url_for(extraction_path),
-            extraction_path=extraction_path,
-            run_doc_gen4=run_doc_gen4,
-            fresh=fresh,
-            parse_docs=steps.parse_docs,
-            informalize=steps.informalize,
-            embeddings=steps.embeddings,
-            index=steps.index,
-            informalize_provider=informalize_provider,
-            informalize_model=informalize_model,
-            informalize_reasoning_effort=informalize_reasoning_effort,
-            informalize_group_size=informalize_group_size,
-            informalize_max_concurrent=informalize_max_concurrent,
-            informalize_limit=informalize_limit,
-            embedding_model=embedding_model,
-            embedding_batch_size=embedding_batch_size,
-            embedding_limit=embedding_limit,
-            embedding_max_seq_length=embedding_max_seq_length,
-            embedding_server_url=embedding_server_url,
-            verbose=verbose,
+    try:
+        steps = resolve_steps(
+            run_doc_gen4, parse_docs, informalize, embeddings, index, update
         )
-    )
+    except ValueError as error:
+        raise click.UsageError(str(error)) from error
+    extraction_path = resolve_extraction_path(create_new=steps.parse_docs)
+    packages = [name.strip() for name in informalize_packages.split(",")]
+    try:
+        asyncio.run(
+            run_pipeline(
+                database_url=database_url_for(extraction_path),
+                extraction_path=extraction_path,
+                run_doc_gen4=run_doc_gen4,
+                fresh=fresh,
+                parse_docs=steps.parse_docs,
+                informalize=steps.informalize,
+                embeddings=steps.embeddings,
+                index=steps.index,
+                update=steps.update,
+                informalize_provider=informalize_provider,
+                informalize_model=informalize_model,
+                informalize_reasoning_effort=informalize_reasoning_effort,
+                informalize_group_size=informalize_group_size,
+                informalize_max_concurrent=informalize_max_concurrent,
+                informalize_packages=[name for name in packages if name],
+                informalize_limit=informalize_limit,
+                embedding_model=embedding_model,
+                embedding_batch_size=embedding_batch_size,
+                embedding_limit=embedding_limit,
+                embedding_max_seq_length=embedding_max_seq_length,
+                embedding_server_url=embedding_server_url,
+                verbose=verbose,
+            )
+        )
+    except ExtractionBusyError as error:
+        if steps.parse_docs:
+            # Left behind, the empty directory would be the latest extraction.
+            shutil.rmtree(extraction_path, ignore_errors=True)
+        raise click.ClickException(str(error)) from error
 
 
 if __name__ == "__main__":

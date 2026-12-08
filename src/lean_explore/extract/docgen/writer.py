@@ -13,21 +13,32 @@ from lean_explore.models import Declaration as DBDeclaration
 from lean_explore.models import StatementContext, create_table_if_missing
 
 
+def declaration_values(declaration: Declaration) -> dict[str, str | None]:
+    """Return the extracted columns of a declaration as they are stored.
+
+    Args:
+        declaration: An extracted declaration.
+
+    Returns:
+        The value of each column that extraction fills in, by column name.
+    """
+    return {
+        "name": declaration.name,
+        "module": declaration.module,
+        "docstring": declaration.docstring,
+        "source_text": declaration.source_text,
+        "source_link": declaration.source_link,
+        "dependencies": (
+            json.dumps(declaration.dependencies) if declaration.dependencies else None
+        ),
+    }
+
+
 def _insert_statement(declaration: Declaration) -> Insert:
     """Build an insert for one declaration that ignores duplicate names."""
-    dependencies_json = (
-        json.dumps(declaration.dependencies) if declaration.dependencies else None
-    )
     return (
         insert(DBDeclaration)
-        .values(
-            name=declaration.name,
-            module=declaration.module,
-            docstring=declaration.docstring,
-            source_text=declaration.source_text,
-            source_link=declaration.source_link,
-            dependencies=dependencies_json,
-        )
+        .values(**declaration_values(declaration))
         .on_conflict_do_nothing(index_elements=["name"])
     )
 

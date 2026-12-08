@@ -41,6 +41,19 @@ def test_clone_then_update_branch(origin, tmp_path):
     assert (clone / "Pkg" / "B.lean").exists()
 
 
+def test_existing_clone_follows_a_package_to_its_new_repository(origin, tmp_path):
+    """A clone made from the old address is updated from the new one."""
+    clone = tmp_path / "lean" / "pkg" / "source"
+    checkout_sources(origin.as_uri(), "main", clone)
+    moved = make_repository(tmp_path / "moved", {"Pkg/New.lean": "def n := 3\n"})
+
+    checkout_sources(moved.as_uri(), "main", clone)
+
+    assert read_commit(clone) == git(moved, "rev-parse", "HEAD")
+    assert (clone / "Pkg" / "New.lean").exists()
+    assert git(clone, "remote", "get-url", "origin") == moved.as_uri()
+
+
 def test_clone_tag(origin, tmp_path):
     """A tag checks out the tagged commit, not the branch head."""
     tagged = git(origin, "rev-parse", "v1")

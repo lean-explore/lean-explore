@@ -17,8 +17,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Source extraction records each declaration's statement together with the
   section variables and included hypotheses it uses, and informalization shows
   that to the model in place of the declaration's own source.
+- `OPENROUTER_BASE_URL` points the `openrouter` provider at another service
+  with an OpenAI-compatible API.
+- A service that answers that it is overloaded is asked again up to eight
+  times, with longer and staggered waits.
+- Tau Ceti and the Lean community's Riemann hypothesis formalization are
+  extracted, and Physlib is fetched from its new repository.
 - `--informalize-group-size`: several declarations of a module are asked for in
   one request.
+- `--update` brings the latest extraction up to date in place from the fetched
+  sources. Declarations keep their ids and new ones get ids that were never
+  used; descriptions whose statement, quoted definitions or references
+  changed are cleared; search indices that no longer match are removed; and
+  nothing is parsed when no package has a new commit. The names of the
+  definitions quoted for a description are stored with its fingerprint.
+- `--informalize-packages` describes only the named packages, sending the
+  first request for each group of declarations in that order.
+- An extraction directory is locked while a run uses it, so an update or an
+  index build cannot run beside another run, and the package sources are
+  locked while a run fetches or parses them.
+- The API client no longer lets the SDK repeat a request on top of its own
+  attempts, waits as long as a `Retry-After` header asks (up to two minutes),
+  and cuts an attempt off after five minutes however the answer is arriving.
+- An earlier description is reused only for a statement that refers to the
+  same declarations, and an existing clone is fetched from the package's
+  configured address.
 
 ### Changed
 - Descriptions are written for a reader who does not know Lean: type class

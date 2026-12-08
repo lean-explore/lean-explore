@@ -131,6 +131,22 @@ class TermIndex:
             self._definitions[name] = text
         return self._definitions[name]
 
+    def define(self, names: Iterable[str]) -> list[Term] | None:
+        """Quote the definitions of the given names as they are now.
+
+        Args:
+            names: Declaration names, such as those quoted in an earlier
+                prompt.
+
+        Returns:
+            The definition of each name, in the order given, or None if one
+            of them is no longer stored.
+        """
+        names = list(names)
+        if any(name not in self._sources for name in names):
+            return None
+        return [Term(name, self._definition(name)) for name in names]
+
     def terms_for(self, dependency_lists: Iterable[Iterable[str]]) -> list[Term]:
         """Select the terms to define for one request.
 

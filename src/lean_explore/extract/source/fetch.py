@@ -28,7 +28,7 @@ def source_directory(lean_root: Path, package_name: str) -> Path:
     return lean_root / package_name / "source"
 
 
-def _run_git(arguments: list[str], cwd: Path | None = None) -> str:
+def run_git(arguments: list[str], cwd: Path | None = None) -> str:
     """Run a git command and return its standard output.
 
     Args:
@@ -58,11 +58,14 @@ def checkout_sources(git_url: str, git_ref: str, directory: Path) -> None:
         directory: Clone directory.
     """
     if (directory / ".git").exists():
-        _run_git(["fetch", "--depth", "1", "origin", git_ref], cwd=directory)
-        _run_git(["checkout", "--force", "--detach", "FETCH_HEAD"], cwd=directory)
+        # From the configured address, not the clone's remote: a package
+        # that moved to another repository is fetched from the new one.
+        run_git(["remote", "set-url", "origin", git_url], cwd=directory)
+        run_git(["fetch", "--depth", "1", "origin", git_ref], cwd=directory)
+        run_git(["checkout", "--force", "--detach", "FETCH_HEAD"], cwd=directory)
         return
     directory.parent.mkdir(parents=True, exist_ok=True)
-    _run_git(["clone", "--depth", "1", "--branch", git_ref, git_url, str(directory)])
+    run_git(["clone", "--depth", "1", "--branch", git_ref, git_url, str(directory)])
 
 
 def read_commit(directory: Path) -> str:
@@ -74,7 +77,7 @@ def read_commit(directory: Path) -> str:
     Returns:
         The full commit hash of ``HEAD``.
     """
-    return _run_git(["rev-parse", "HEAD"], cwd=directory)
+    return run_git(["rev-parse", "HEAD"], cwd=directory)
 
 
 def default_branch(git_url: str) -> str:
@@ -89,7 +92,7 @@ def default_branch(git_url: str) -> str:
     Raises:
         RuntimeError: If the remote does not say what its ``HEAD`` points to.
     """
-    listing = _run_git(["ls-remote", "--symref", git_url, "HEAD"])
+    listing = run_git(["ls-remote", "--symref", git_url, "HEAD"])
     for line in listing.splitlines():
         if line.startswith("ref: refs/heads/"):
             return line.split()[1].removeprefix("refs/heads/")

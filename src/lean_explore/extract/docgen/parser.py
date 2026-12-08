@@ -145,7 +145,7 @@ def _extract_package(
     return declarations
 
 
-def _extract_all_packages(lean_root: Path) -> list[Declaration]:
+def extract_all_packages(lean_root: Path) -> list[Declaration]:
     """Extract declarations from every package workspace in dependency order.
 
     Args:
@@ -195,7 +195,7 @@ async def extract_declarations(engine: AsyncEngine, batch_size: int = 1000) -> N
     Raises:
         FileNotFoundError: If no declarations were extracted from any package.
     """
-    all_declarations = _extract_all_packages(Path("lean"))
+    all_declarations = extract_all_packages(Path("lean"))
 
     async with AsyncSession(engine) as session:
         inserted_count = await insert_declarations_batch(

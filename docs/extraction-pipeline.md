@@ -104,7 +104,8 @@ extraction database. Search does not read it.
 ### Requests
 
 Declarations of one module are asked for together, `--informalize-group-size`
-per request in file order, so that the instructions and the term definitions
+per request in the order of their ids (file order in a fresh extraction;
+declarations added by `--update` come after the ones that were there), so that the instructions and the term definitions
 are sent once. Each declaration lists which of the quoted definitions are its
 own. The model answers with a JSON object from declaration name to
 description. A name that is missing from the answer is asked for again on its
@@ -112,13 +113,15 @@ own. A run in which the model describes nothing fails, since that means the
 provider is not working.
 
 The step fills in declarations that have no description. It never replaces a
-description already in the database it is run on.
+description already in the database it is run on; `--update` is what clears
+the descriptions whose inputs have changed.
 
 Each description is stored with a fingerprint of what the model was shown
 for it: the statement, its note, and the definitions of its own terms
 (`informalization_inputs` table). When a new extraction is informalized, a
 description is copied from an earlier extraction database if the
-declaration's name and that fingerprint are both unchanged. Editing a proof
+declaration's name, that fingerprint and the declarations its statement
+refers to, in order of first use, are all unchanged. Editing a proof
 keeps the description; changing the statement, a `variable` line it uses, or
 a definition it quotes means it is generated again.
 
@@ -207,6 +210,85 @@ python -m lean_explore.extract --no-parse-docs --no-informalize --embeddings --i
 python -m lean_explore.extract --index
 ```
 
+### Keep one extraction up to date
+
+`--update` takes the place of `--parse-docs`. It parses the fetched sources
+again and makes the declarations of the latest extraction match, in place:
+
+```bash
+python -m lean_explore.extract --run-doc-gen4 --update \
+  --informalize --embeddings --index
+```
+
+- A declaration that is still there keeps its row and its id, wherever its
+  name is now declared. Its source, link, docstring and dependencies are
+  replaced when they differ.
+- New declarations are inserted, with ids that no declaration has had
+  before. Declarations that are gone are deleted, but only from packages
+  whose sources are fetched: a package whose sources are missing keeps its
+  rows.
+- An update from sources that are plainly incomplete is refused, and nothing
+  is written: when a checkout is sparse or has tracked files missing or
+  modified; when a package is fetched without a package it depends on (its
+  references to that package could not be resolved); and when a package that
+  has stored declarations is read to none at all. An update never drops a
+  package that was taken out of the registry: its rows stay until a new
+  extraction is parsed with `--parse-docs`.
+- A description stays while what it was made from still holds: the
+  statement, its note, the definitions that were quoted for it, and the
+  declarations the statement refers to, in order of first use. The names of
+  the quoted definitions
+  are stored with the fingerprint (`informalization_inputs.terms`), because
+  which definitions a new prompt would quote shifts as the database grows.
+  Otherwise the description and its embedding are cleared, and the following
+  stages make them again. That includes every description after
+  `PROMPT_VERSION` is raised, and any description that was stored without a
+  fingerprint. A fingerprint stored before the names were recorded is
+  compared with a prompt made now, and gets the names recorded when it
+  agrees.
+- When declarations or descriptions came or went, the extraction's search
+  indices no longer match the database, and the update removes them. Search
+  only uses an extraction that has all of its indices, so a search process
+  started now falls back to an earlier extraction until `--index` has built
+  them again. A search process that is already running keeps the indices it
+  loaded in memory, which then no longer match the database on disk: serve
+  searches from a copy of the extraction, and restart the search process
+  when the copy is replaced.
+- The commit each package was read at is stored in the `extraction_state`
+  table, with a digest of its address, module prefixes and source
+  directory, so that changing those in the registry reads the package again. When every package is still at its stored commit, nothing is parsed;
+  if only `PROMPT_VERSION` is new, the stored descriptions are checked
+  against it. A package moving means all of them are parsed again, since one
+  package's names are resolved against the others'.
+
+The update is written in one transaction, so a failed update leaves the
+database as it was. While it runs, no other run can use the extraction: the
+second one ends with an error. The same holds for a run with `--index`, so
+that the indices are built from one state of the database. Other runs can
+share an extraction with each other, as two informalization runs with
+different `--informalize-packages` do.
+
+The package sources under `lean/` are held while a run fetches or parses
+them, by `--update` and by `--parse-docs` alike, so that no other run checks
+out another commit in the middle. A second run that needs them ends with an
+error.
+
+### Describe some packages first
+
+`--informalize-packages` restricts informalization to the named packages.
+The first request for each group of declarations is sent in the order the
+packages are named in. With several requests in flight, the last answers of
+one package arrive while the first of the next are being asked for, and a
+request that is repeated, after a failure or for names an answer left out,
+can follow requests of a later package. A scheduled update can describe the
+packages that matter most at once and leave a large one to a separate,
+slower run:
+
+```bash
+python -m lean_explore.extract --informalize \
+  --informalize-packages mathlib,lean,batteries
+```
+
 ### Smoke-test on a small slice
 
 ```bash
@@ -225,6 +307,7 @@ commonly used flags:
 | `--run-doc-gen4` | off | Regenerate Lean documentation with Lake + doc-gen4. |
 | `--fresh` | off | Clear Lake caches before building. |
 | `--parse-docs / --no-parse-docs` | on* | Parse doc-gen4 output into the database. |
+| `--update / --no-update` | off | Update the latest extraction's declarations in place, in place of `--parse-docs`. |
 | `--informalize / --no-informalize` | on* | Generate natural-language descriptions. |
 | `--embeddings / --no-embeddings` | on* | Generate embeddings. |
 | `--index / --no-index` | on* | Build FAISS + BM25 indices. |
@@ -233,6 +316,7 @@ commonly used flags:
 | `--informalize-reasoning-effort` | the provider's default (`none` for `codex`) | Reasoning effort to request, such as `none` or `low`. |
 | `--informalize-group-size` | `8` | Declarations asked for in one request. |
 | `--informalize-max-concurrent` | `10` | Parallel informalization requests. |
+| `--informalize-packages` | all | Comma-separated packages to describe, in that order. |
 | `--informalize-limit` | none | Cap informalization count (for testing). |
 | `--embedding-model` | `Qwen/Qwen3-Embedding-0.6B` | Sentence-transformer model. |
 | `--embedding-batch-size` | `250` | Lower this if you hit OOM. |
@@ -245,8 +329,8 @@ to `off`.
 
 ## Output layout
 
-Every run writes to a new timestamped directory under
-`LEAN_EXPLORE_DATA_DIR`:
+Every run that parses writes to a new timestamped directory under
+`LEAN_EXPLORE_DATA_DIR`; `--update` and the later stages use the newest one:
 
 ```
 <LEAN_EXPLORE_DATA_DIR>/
@@ -285,6 +369,9 @@ The registry lives in `src/lean_explore/extract/packages/registry.py`:
 - `flt`
 - `formal-conjectures`
 - `cslib`
+- `tauceti`
+- `riemann-hypothesis`: `Lib`, `New`, `Statements` and `Main`, from the `src`
+  directory of the community's Riemann hypothesis repository
 
 Every registered package is extracted from source (see the next section):
 `--run-doc-gen4` clones it and nothing is built. Each entry specifies its git

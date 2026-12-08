@@ -6,9 +6,10 @@ Uses SQLAlchemy 2.0 syntax with SQLite for storage and FAISS for vector search.
 
 import struct
 
-from sqlalchemy import Connection, Integer, LargeBinary, Text
+from sqlalchemy import Connection, Integer, LargeBinary, Text, inspect, text
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlalchemy.schema import CreateColumn, CreateIndex, CreateTable
 from sqlalchemy.types import TypeDecorator
 
 
@@ -56,11 +57,41 @@ def create_table_if_missing(connection: Connection, model: type[Base]) -> None:
     connection.execute(CreateTable(table, if_not_exists=True))
 
 
+def _has_column(connection: Connection, table: str, column: str) -> bool:
+    """Whether a table of the database has a column."""
+    return column in {found["name"] for found in inspect(connection).get_columns(table)}
+
+
+def add_column_if_missing(
+    connection: Connection, model: type[Base], column_name: str
+) -> None:
+    """Add a model's column to a table made before the column existed.
+
+    The table must exist. Two processes preparing one database cannot fail
+    on each other: the one that finds the column already added carries on.
+
+    Args:
+        connection: Connection to the database.
+        model: The ORM model whose table needs the column.
+        column_name: Name of the column to add.
+    """
+    table = Base.metadata.tables[model.__tablename__]
+    if _has_column(connection, table.name, column_name):
+        return
+    definition = CreateColumn(table.c[column_name]).compile(dialect=connection.dialect)
+    try:
+        connection.execute(text(f"ALTER TABLE {table.name} ADD COLUMN {definition}"))
+    except OperationalError:
+        if not _has_column(connection, table.name, column_name):
+            raise
+
+
 def create_schema(connection: Connection) -> None:
     """Create every table and index that the database does not have yet.
 
     Each statement is ``CREATE … IF NOT EXISTS``, so two processes preparing
-    one database cannot fail on each other.
+    one database cannot fail on each other. A column added to a table since
+    the database was made is added to it.
 
     Args:
         connection: Connection to the database.
@@ -69,6 +100,7 @@ def create_schema(connection: Connection) -> None:
         connection.execute(CreateTable(table, if_not_exists=True))
         for index in sorted(table.indexes, key=lambda index: index.name or ""):
             connection.execute(CreateIndex(index, if_not_exists=True))
+    add_column_if_missing(connection, InformalizationInput, "terms")
 
 
 class StatementContext(Base):
@@ -110,6 +142,35 @@ class InformalizationInput(Base):
 
     fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
     """Hash of the prompt version, the statement shown and its term definitions."""
+
+    terms: Mapped[str | None] = mapped_column(Text, nullable=True)
+    """JSON array of the names of the definitions that were quoted, in the
+    order shown. None for a description stored before they were recorded.
+
+    Which definitions a prompt quotes depends on how often each name is used
+    in the whole database, so it shifts as declarations come and go. With
+    the names recorded, an update can tell whether what the model was
+    actually shown still holds, whatever a prompt would quote today.
+    """
+
+
+class ExtractionState(Base):
+    """What an in-place update of the database has to remember between runs.
+
+    It is working data of the extraction pipeline: search never reads it.
+    The keys are the registry name of each package, whose value is the
+    commit its declarations were last extracted at, and the keys that
+    ``lean_explore.extract.update`` names: the prompt version the
+    descriptions were checked against and the next unused declaration id.
+    """
+
+    __tablename__ = "extraction_state"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    """What is remembered."""
+
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    """Its value at the end of the last update."""
 
 
 class Declaration(Base):

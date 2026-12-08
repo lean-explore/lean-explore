@@ -39,7 +39,7 @@ PACKAGE_REGISTRY: dict[str, PackageConfig] = {
     ),
     "physlean": PackageConfig(
         name="physlean",
-        git_url="https://github.com/HEPLean/PhysLean",
+        git_url="https://github.com/leanprover-community/physlib",
         module_prefixes=["Physlib", "PhyslibAlpha", "QuantumInfo"],
         version_strategy=VersionStrategy.LATEST,
         depends_on=["mathlib"],
@@ -61,6 +61,23 @@ PACKAGE_REGISTRY: dict[str, PackageConfig] = {
         depends_on=["mathlib"],
         extraction=ExtractionMethod.SOURCE,
     ),
+    "tauceti": PackageConfig(
+        name="tauceti",
+        git_url="https://github.com/TauCetiProject/TauCeti",
+        module_prefixes=["TauCeti"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["mathlib"],
+        extraction=ExtractionMethod.SOURCE,
+    ),
+    "riemann-hypothesis": PackageConfig(
+        name="riemann-hypothesis",
+        git_url="https://github.com/leanprover-community/riemann-hypothesis",
+        module_prefixes=["Lib", "New", "Statements", "Main"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["mathlib", "tauceti"],
+        extraction=ExtractionMethod.SOURCE,
+        source_subdirectory="src",
+    ),
     "cslib": PackageConfig(
         name="cslib",
         git_url="https://github.com/leanprover/cslib",
@@ -70,3 +87,19 @@ PACKAGE_REGISTRY: dict[str, PackageConfig] = {
         extraction=ExtractionMethod.SOURCE,
     ),
 }
+
+
+def package_of_module(module_name: str) -> str | None:
+    """Find the registered package that a module belongs to.
+
+    Args:
+        module_name: Fully qualified module name (e.g., 'Mathlib.Data.List').
+
+    Returns:
+        Registry name of the first package that includes the module, or None
+        if no registered package does.
+    """
+    for name, configuration in PACKAGE_REGISTRY.items():
+        if configuration.should_include_module(module_name):
+            return name
+    return None
