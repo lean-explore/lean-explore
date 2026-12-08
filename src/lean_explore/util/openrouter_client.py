@@ -152,10 +152,29 @@ _SHORT_WAIT = wait_exponential(multiplier=1, min=2, max=10)
 _LONG_WAIT = wait_random_exponential(multiplier=2, max=60)
 
 
+_LONGEST_REQUESTED_WAIT = 120.0
+"""Longest wait that a ``Retry-After`` header is followed for, in seconds."""
+
+
+def _requested_wait(error: BaseException | None) -> float:
+    """Return the seconds a response asked to wait before the next request."""
+    if not isinstance(error, openai.APIStatusError):
+        return 0.0
+    try:
+        seconds = float(error.response.headers.get("retry-after", ""))
+    except ValueError:
+        return 0.0
+    return min(max(seconds, 0.0), _LONGEST_REQUESTED_WAIT)
+
+
 def _wait(state: RetryCallState) -> float:
-    """Wait longer, and not in step with other requests, for a busy service."""
+    """Wait longer, and not in step with other requests, for a busy service.
+
+    A service that says how long to wait is not asked again sooner.
+    """
     error = state.outcome.exception() if state.outcome else None
-    return (_LONG_WAIT if is_overload(error) else _SHORT_WAIT)(state)
+    planned = (_LONG_WAIT if is_overload(error) else _SHORT_WAIT)(state)
+    return max(planned, _requested_wait(error))
 
 
 _REQUEST_TIMEOUT_SECONDS = 300.0

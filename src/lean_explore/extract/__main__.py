@@ -240,8 +240,8 @@ async def run_pipeline(
 ) -> None:
     """Run the Lean declaration extraction and enrichment pipeline.
 
-    The extraction directory is locked for the run (an update takes it alone;
-    the other steps share it) and the sources while they are fetched and read.
+    The extraction directory and, while they are read, the sources are locked
+    for the run; see ``lean_explore.extract.lock``.
 
     Args:
         database_url: SQLite database URL (e.g., sqlite+aiosqlite:///path/to/db)
@@ -280,18 +280,18 @@ async def run_pipeline(
         ExtractionBusyError: If another run holds the extraction or the
             package sources.
     """
+    steps = PipelineSteps(parse_docs, informalize, embeddings, index, update)
     setup_logging(verbose)
     if informalize and informalize_provider == "openrouter":
         require_openrouter_key()
-
-    steps = PipelineSteps(parse_docs, informalize, embeddings, index, update)
     logger.info("Database URL: %s", database_url)
     logger.info("Steps to run: %s", ", ".join(steps.enabled_names()))
 
     lock = ExitStack()
     engine = create_async_engine(database_url, echo=verbose)
     try:
-        lock.enter_context(extraction_lock(extraction_path, exclusive=update))
+        alone = update or index
+        lock.enter_context(extraction_lock(extraction_path, exclusive=alone))
         await _create_database_schema(engine)
         await _run_source_steps(engine, extraction_path, steps, run_doc_gen4, fresh)
         await _run_steps(

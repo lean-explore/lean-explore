@@ -5,7 +5,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from lean_explore.extract import update
-from lean_explore.extract.update import PROMPT_KEY, update_declarations
+from lean_explore.extract.update import update_declarations
+from lean_explore.extract.versions import PROMPT_KEY
 from lean_explore.models import InformalizationInput, StatementContext
 from tests.extract.builders import (
     describe,
@@ -245,6 +246,7 @@ async def test_new_prompt_version_checks_descriptions_without_parsing(
     monkeypatch.setattr(
         update, "extract_all_packages", lambda root: parses.append(1) or [parsed("A")]
     )
+    monkeypatch.setattr(update, "incomplete_checkouts", lambda *_: [])
     monkeypatch.setattr(
         update,
         "current_versions",
@@ -294,14 +296,14 @@ async def test_failed_update_changes_nothing(tmp_path, previous_runs, sources):
     await engine.dispose()
 
 
-def test_current_versions_reads_fetched_source_packages(tmp_path, monkeypatch):
-    """Only packages with a checkout have a commit; the prompt always does."""
-    (tmp_path / "mathlib" / "source" / ".git").mkdir(parents=True)
-    monkeypatch.setattr(update, "read_commit", lambda directory: "abc123")
+async def test_incomplete_checkout_is_refused(tmp_path, previous_runs, sources):
+    """A checkout that is not the whole commit is not read at all."""
+    engine = await described_database(tmp_path, [stored("A")], previous_runs)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(update, "incomplete_checkouts", lambda *_: ["mathlib"])
+        with pytest.raises(update.UpdateRefusedError, match="mathlib"):
+            await update_declarations(engine)
 
-    versions = update.current_versions(tmp_path)
-
-    assert versions == {
-        "mathlib": "abc123",
-        PROMPT_KEY: update.prompt.PROMPT_VERSION,
-    }
+    assert sources["parses"] == 0
+    assert await stored_state(engine) == {}
+    await engine.dispose()

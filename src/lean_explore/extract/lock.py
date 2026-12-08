@@ -4,8 +4,9 @@ Two things are locked, each on a file in its directory, and each lock is
 advisory:
 
 - An extraction directory, for the whole run. A run that updates the
-  declarations in place takes it for itself; the other steps share it with
-  each other.
+  declarations in place or builds the search indices takes it for itself:
+  the indices must be built from one state of the database. The other steps
+  share it with each other.
 - The package sources, while they are fetched or read. A run that parses
   must not have another run check out a different commit under it.
 """
@@ -49,8 +50,9 @@ def extraction_lock(extraction_path: Path, *, exclusive: bool) -> Iterator[None]
 
     Args:
         extraction_path: Directory of the extraction.
-        exclusive: Take the extraction alone, as an in-place update must;
-            otherwise share it with other runs that also share it.
+        exclusive: Take the extraction alone, as an in-place update and an
+            index build must; otherwise share it with other runs that also
+            share it.
 
     Yields:
         Nothing; the lock is held inside the ``with`` block.

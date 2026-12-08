@@ -93,3 +93,29 @@ async def test_sources_are_free_once_they_have_been_read(
         "_run_embeddings_step",
         "_run_index_step",
     ]
+
+
+@pytest.mark.parametrize(("index", "shared"), [(True, False), (False, True)])
+async def test_index_build_takes_the_extraction_alone(
+    tmp_path, recorded_steps, monkeypatch, index, shared
+):
+    """The indices are built from one state: nothing else writes meanwhile."""
+    from lean_explore.extract.lock import ExtractionBusyError, extraction_lock
+
+    async def embeddings_step(engine, settings):
+        try:
+            with extraction_lock(tmp_path, exclusive=False):
+                recorded_steps.append(("shared", (), {}))
+        except ExtractionBusyError:
+            recorded_steps.append(("alone", (), {}))
+
+    monkeypatch.setattr(pipeline, "_run_embeddings_step", embeddings_step)
+    await run_pipeline(
+        database_url=database_url_for(tmp_path),
+        extraction_path=tmp_path,
+        parse_docs=False,
+        informalize=False,
+        index=index,
+    )
+
+    assert recorded_steps[0][0] == ("shared" if shared else "alone")

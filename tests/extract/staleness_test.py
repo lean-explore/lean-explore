@@ -187,10 +187,10 @@ async def test_reference_that_now_means_something_else_clears_the_description(
     await engine.dispose()
 
 
-async def test_reordered_references_keep_the_description(
+async def test_references_in_another_order_clear_the_description(
     tmp_path, previous_runs, sources
 ):
-    """The order the references are listed in says nothing new."""
+    """Two notations that swap meanings refer to the same pair, reversed."""
     rows = [stored("A"), stored("B"), stored("User", dependencies=["A", "B"])]
     engine = await described_database(tmp_path, rows, previous_runs)
     sources["declarations"] = [
@@ -201,5 +201,5 @@ async def test_reordered_references_keep_the_description(
 
     summary = await update_declarations(engine)
 
-    assert (summary.changed, summary.stale) == (1, 0)
+    assert (summary.changed, summary.stale) == (1, 1)
     await engine.dispose()

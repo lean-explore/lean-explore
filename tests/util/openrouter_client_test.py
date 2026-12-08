@@ -241,6 +241,44 @@ class TestRejections:
         assert calls == 8
         assert is_overload(asyncio.TimeoutError())
 
+    @pytest.mark.parametrize(
+        ("header", "least"), [("60", 60.0), ("9999", 120.0), ("soon", 0.0), (None, 0.0)]
+    )
+    async def test_requested_wait_is_followed(self, header, least, monkeypatch):
+        """A service that says how long to wait is not asked again sooner."""
+        sleep = AsyncMock()
+        monkeypatch.setattr(OpenRouterClient.generate.retry, "sleep", sleep)
+        headers = {"retry-after": header} if header else {}
+        calls = 0
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(429, headers=headers, json={"error": {}})
+            return httpx.Response(
+                200,
+                json={
+                    "id": "x",
+                    "choices": [],
+                    "created": 0,
+                    "model": "m",
+                    "object": "chat.completion",
+                },
+            )
+
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "key"}):
+            client = OpenRouterClient()
+        client.client = client.client.with_options(
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(answer))
+        )
+
+        await client.generate(model="m", messages=[])
+
+        waited = sleep.await_args.args[0]
+        assert waited >= least
+        assert waited <= max(least, 60.0)
+
     def test_what_counts_as_a_busy_service(self):
         """Overload statuses and unanswered requests; not rejections."""
         assert is_overload(self._error(503))

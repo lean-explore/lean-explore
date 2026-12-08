@@ -111,7 +111,7 @@ def build_target(row: DeclarationRow, contexts: Contexts, terms: TermIndex) -> T
         shown.note,
         quoted,
         input_fingerprint(shown, quoted),
-        frozenset(references),
+        tuple(references),
     )
 
 

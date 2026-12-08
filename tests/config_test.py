@@ -146,3 +146,15 @@ class TestConfigClass:
 
         assert created.is_dir()
         assert fresh.get_latest_extraction_path() == created
+
+    def test_two_runs_in_one_second_get_their_own_directories(
+        self, home: Path, monkeypatch
+    ):
+        """A directory another run has just made is never handed out again."""
+        fresh = load_fresh_config().Config
+        monkeypatch.setattr(fresh, "DATA_DIRECTORY", home / "data")
+
+        made = {fresh.create_timestamped_extraction_path() for _ in range(3)}
+
+        assert len(made) == 3
+        assert all(path.is_dir() for path in made)

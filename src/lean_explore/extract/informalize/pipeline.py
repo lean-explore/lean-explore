@@ -108,28 +108,23 @@ def _rank(module: str, ranks: dict[str, int]) -> int | None:
     return None
 
 
-def _rank_column(ranks: dict[str, int]) -> ColumnElement[int]:
-    """Write ``_rank`` as a column, for selecting and ordering in SQL."""
-    cases = []
-    for name, rank in ranks.items():
-        prefixes = PACKAGE_REGISTRY[name].module_prefixes
-        in_package = or_(
-            *(
-                or_(
-                    Declaration.module == prefix,
-                    # The modules below the prefix, compared as the bytes
-                    # they are: "/" is the character after ".". ``LIKE``
-                    # would ignore case and miss the index.
-                    and_(
-                        Declaration.module >= f"{prefix}.",
-                        Declaration.module < f"{prefix}/",
-                    ),
-                )
-                for prefix in prefixes
+def _in_package(name: str) -> ColumnElement[bool]:
+    """Write a package's ``should_include_module`` as a condition in SQL."""
+    return or_(
+        *(
+            or_(
+                Declaration.module == prefix,
+                # The modules below the prefix, compared as the bytes they
+                # are: "/" is the character after ".". ``LIKE`` would ignore
+                # case and miss the index.
+                and_(
+                    Declaration.module >= f"{prefix}.",
+                    Declaration.module < f"{prefix}/",
+                ),
             )
+            for prefix in PACKAGE_REGISTRY[name].module_prefixes
         )
-        cases.append((in_package, rank))
-    return case(*cases, else_=None)
+    )
 
 
 async def _get_rows_to_process(
@@ -145,8 +140,11 @@ async def _get_rows_to_process(
         Declaration.informalization.is_(None)
     )
     if ranks:
-        rank = _rank_column(ranks)
-        statement = statement.where(rank.isnot(None)).order_by(rank, Declaration.id)
+        # The conditions select, so that the index on the module is used;
+        # the same conditions as a column order the packages.
+        rank = case(*((_in_package(name), rank) for name, rank in ranks.items()))
+        selected = or_(*(_in_package(name) for name in ranks))
+        statement = statement.where(selected).order_by(rank, Declaration.id)
     if limit:
         statement = statement.limit(limit)
     result = await session.execute(statement)
@@ -181,7 +179,7 @@ def _read_cached_informalizations(db_path: Path) -> Iterator[tuple[CacheKey, str
             ).join(InformalizationInput, InformalizationInput.name == Declaration.name)
             for name, fingerprint, dependencies, text in session.execute(statement):
                 if text is not None:
-                    references = frozenset(parse_dependencies(dependencies))
+                    references = tuple(parse_dependencies(dependencies))
                     yield (name, fingerprint, references), text
     finally:
         engine.dispose()

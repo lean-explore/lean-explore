@@ -36,6 +36,7 @@ def sources(monkeypatch):
         return list(found["declarations"])
 
     monkeypatch.setattr(update_module, "extract_all_packages", extract)
+    monkeypatch.setattr(update_module, "incomplete_checkouts", lambda *_: [])
     monkeypatch.setattr(
         update_module, "current_versions", lambda root: found["versions"]
     )

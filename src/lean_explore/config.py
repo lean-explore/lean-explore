@@ -7,7 +7,7 @@ and other constants used throughout the application.
 import os
 import pathlib
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 def _get_active_cache_version() -> str:
@@ -179,13 +179,22 @@ class Config:
     def create_timestamped_extraction_path() -> pathlib.Path:
         """Create a new timestamped extraction directory.
 
+        The directory is new to the caller: when another run has just made
+        the one for the present second, the next second's is made instead.
+
         Returns:
             Path to the newly created directory (YYYYMMDD_HHMMSS format).
         """
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        extraction_path = Config.DATA_DIRECTORY / timestamp
-        extraction_path.mkdir(parents=True, exist_ok=True)
-        return extraction_path
+        Config.DATA_DIRECTORY.mkdir(parents=True, exist_ok=True)
+        moment = datetime.now()
+        while True:
+            extraction_path = Config.DATA_DIRECTORY / moment.strftime("%Y%m%d_%H%M%S")
+            try:
+                extraction_path.mkdir()
+            except FileExistsError:
+                moment += timedelta(seconds=1)
+                continue
+            return extraction_path
 
     # =========================================================================
     # Package Workspace Paths

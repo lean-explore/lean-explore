@@ -67,7 +67,7 @@ class FailingGenerator:
 
 def test_cache_key_is_name_fingerprint_and_references():
     """An earlier description matches on what the model was shown."""
-    assert _target("Foo").cache_key == ("Foo", "print-Foo", frozenset())
+    assert _target("Foo").cache_key == ("Foo", "print-Foo", ())
 
 
 class TestDescribe:

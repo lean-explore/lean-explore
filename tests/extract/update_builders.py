@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from lean_explore.extract.informalize.pipeline import informalize_declarations
 from lean_explore.extract.types import Declaration
-from lean_explore.extract.update import PROMPT_KEY
+from lean_explore.extract.versions import PROMPT_KEY
 from lean_explore.models import ExtractionState
 from tests.extract.builders import (
     FakeTextGenerator,

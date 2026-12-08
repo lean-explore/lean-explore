@@ -34,7 +34,7 @@ from lean_explore.util.text_generation import (
 
 logger = logging.getLogger(__name__)
 
-CacheKey = tuple[str, str, frozenset[str]]
+CacheKey = tuple[str, str, tuple[str, ...]]
 """Declaration name, input fingerprint and the declarations it refers to."""
 
 InformalizationCache = dict[CacheKey, str]
@@ -68,12 +68,14 @@ class Target:
     fingerprint: str = ""
     """Digest of what the model is shown; see ``prompt.input_fingerprint``."""
 
-    references: frozenset[str] = frozenset()
-    """The declarations the statement refers to.
+    references: tuple[str, ...] = ()
+    """The declarations the statement refers to, in order of first use.
 
     The same text can refer to other declarations than it did, as when a
     notation changes meaning, and then says something else. An earlier
-    description is reused only if it was made for the same references.
+    description is reused only if it was made for the same references in
+    the same order: two notations that swap meanings refer to the same
+    declarations the other way round.
     """
 
     @property

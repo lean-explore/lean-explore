@@ -121,7 +121,7 @@ for it: the statement, its note, and the definitions of its own terms
 (`informalization_inputs` table). When a new extraction is informalized, a
 description is copied from an earlier extraction database if the
 declaration's name, that fingerprint and the declarations its statement
-refers to are all unchanged. Editing a proof
+refers to, in order of first use, are all unchanged. Editing a proof
 keeps the description; changing the statement, a `variable` line it uses, or
 a definition it quotes means it is generated again.
 
@@ -228,14 +228,16 @@ python -m lean_explore.extract --run-doc-gen4 --update \
   whose sources are fetched: a package whose sources are missing keeps its
   rows.
 - An update from sources that are plainly incomplete is refused, and nothing
-  is written: when a package is fetched without a package it depends on
-  (its references to that package could not be resolved), and when a package
-  that has stored declarations is read to none at all, as a checkout with its
-  source directory missing is. To drop a package, take it out of the
-  registry.
+  is written: when a checkout is sparse or has tracked files missing or
+  modified; when a package is fetched without a package it depends on (its
+  references to that package could not be resolved); and when a package that
+  has stored declarations is read to none at all. An update never drops a
+  package that was taken out of the registry: its rows stay until a new
+  extraction is parsed with `--parse-docs`.
 - A description stays while what it was made from still holds: the
   statement, its note, the definitions that were quoted for it, and the
-  declarations the statement refers to. The names of the quoted definitions
+  declarations the statement refers to, in order of first use. The names of
+  the quoted definitions
   are stored with the fingerprint (`informalization_inputs.terms`), because
   which definitions a new prompt would quote shifts as the database grows.
   Otherwise the description and its embedding are cleared, and the following
@@ -253,16 +255,18 @@ python -m lean_explore.extract --run-doc-gen4 --update \
   searches from a copy of the extraction, and restart the search process
   when the copy is replaced.
 - The commit each package was read at is stored in the `extraction_state`
-  table. When every package is still at its stored commit, nothing is parsed;
+  table, with a digest of its address, module prefixes and source
+  directory, so that changing those in the registry reads the package again. When every package is still at its stored commit, nothing is parsed;
   if only `PROMPT_VERSION` is new, the stored descriptions are checked
   against it. A package moving means all of them are parsed again, since one
   package's names are resolved against the others'.
 
 The update is written in one transaction, so a failed update leaves the
 database as it was. While it runs, no other run can use the extraction: the
-second one ends with an error. Runs without `--update` can share an
-extraction with each other, as two informalization runs with different
-`--informalize-packages` do.
+second one ends with an error. The same holds for a run with `--index`, so
+that the indices are built from one state of the database. Other runs can
+share an extraction with each other, as two informalization runs with
+different `--informalize-packages` do.
 
 The package sources under `lean/` are held while a run fetches or parses
 them, by `--update` and by `--parse-docs` alike, so that no other run checks

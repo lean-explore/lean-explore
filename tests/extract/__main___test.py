@@ -291,9 +291,10 @@ class TestRunPipeline:
         assert recorded_steps[-1][1][1] == tmp_path
 
     async def test_parsing_and_updating_cannot_be_combined(
-        self, tmp_path, recorded_steps
+        self, tmp_path, recorded_steps, monkeypatch
     ):
         """Parsing writes rows the update's id bookkeeping does not see."""
+        monkeypatch.delenv("OPENROUTER_API_KEY")
         with pytest.raises(ValueError, match="cannot be combined"):
             await run_pipeline(
                 database_url=database_url_for(tmp_path),

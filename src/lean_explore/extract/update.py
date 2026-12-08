@@ -37,15 +37,19 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from lean_explore.extract._cache import chunked
 from lean_explore.extract.docgen.parser import extract_all_packages
 from lean_explore.extract.docgen.writer import declaration_values
-from lean_explore.extract.informalize import prompt
-from lean_explore.extract.packages.config import ExtractionMethod
 from lean_explore.extract.packages.registry import (
     PACKAGE_REGISTRY,
     package_of_module,
 )
-from lean_explore.extract.source.fetch import read_commit, source_directory
 from lean_explore.extract.staleness import clear_stale_descriptions, pages
 from lean_explore.extract.types import Declaration
+from lean_explore.extract.versions import (
+    PROMPT_KEY,
+    all_versioned,
+    commits,
+    current_versions,
+    incomplete_checkouts,
+)
 from lean_explore.models import Declaration as DBDeclaration
 from lean_explore.models import (
     ExtractionState,
@@ -54,13 +58,6 @@ from lean_explore.models import (
 )
 
 logger = logging.getLogger(__name__)
-
-PROMPT_KEY = "(informalization prompt)"
-"""State key of the prompt version the descriptions were checked against.
-
-A new prompt version changes every fingerprint, so it has to bring about an
-update even when no package has moved. No package can have this name.
-"""
 
 NEXT_ID_KEY = "(next declaration id)"
 """State key of the smallest id that no declaration has had.
@@ -134,44 +131,6 @@ class _Changes:
     """Names whose statement now refers to other declarations than before."""
 
 
-def current_versions(lean_root: Path) -> dict[str, str]:
-    """Read what the next update would be made from.
-
-    Args:
-        lean_root: Root directory containing the package workspaces.
-
-    Returns:
-        The commit of every source package whose sources are fetched, by
-        registry name, and the prompt version under ``PROMPT_KEY``.
-    """
-    versions = {PROMPT_KEY: prompt.PROMPT_VERSION}
-    for name, configuration in PACKAGE_REGISTRY.items():
-        directory = source_directory(lean_root, name)
-        if (
-            configuration.extraction is ExtractionMethod.SOURCE
-            and (directory / ".git").exists()
-        ):
-            versions[name] = read_commit(directory)
-    return versions
-
-
-def _all_versioned(versions: dict[str, str]) -> bool:
-    """Whether a commit is known for every package that could be extracted.
-
-    A package read from doc-gen4 output has no recorded commit, so with one
-    in the registry an update can never be skipped.
-    """
-    return all(
-        configuration.extraction is ExtractionMethod.SOURCE
-        for configuration in PACKAGE_REGISTRY.values()
-    ) and any(name != PROMPT_KEY for name in versions)
-
-
-def _commits(versions: dict[str, str]) -> dict[str, str]:
-    """Return the package commits among the recorded versions."""
-    return {name: commit for name, commit in versions.items() if name != PROMPT_KEY}
-
-
 async def _stored_state(session: AsyncSession) -> dict[str, str]:
     """Load what the last update recorded."""
     result = await session.execute(select(ExtractionState.key, ExtractionState.value))
@@ -186,9 +145,13 @@ def _first_by_name(declarations: Iterable[Declaration]) -> dict[str, Declaration
     return by_name
 
 
-def _references(dependencies: str | None) -> set[str]:
-    """Return the declarations a stored dependency list names."""
-    return set(json.loads(dependencies)) if dependencies else set()
+def _references(dependencies: str | None) -> list[str]:
+    """Return the declarations a stored dependency list names, in its order.
+
+    The order is that of first use in the statement, so it tells two
+    notations that swapped meanings from two that did not.
+    """
+    return json.loads(dependencies) if dependencies else []
 
 
 async def _compare(
@@ -368,7 +331,7 @@ async def _check_sources(
             resolved; or if a package that has stored declarations was read
             to none at all, as a checkout with its source directory missing
             is. Deleting a package's every row is not something to do on
-            that evidence: take the package out of the registry instead.
+            that evidence.
     """
     for name in sorted(present):
         missing = [
@@ -460,10 +423,16 @@ async def update_declarations(
         UpdateRefusedError: If the fetched sources are plainly incomplete.
     """
     versions = current_versions(lean_root)
+    incomplete = incomplete_checkouts(lean_root, commits(versions))
+    if incomplete:
+        raise UpdateRefusedError(
+            f"The checkout of {', '.join(incomplete)} is sparse or has missing "
+            "or modified files, so it is not what its commit holds; fetch it again"
+        )
     async with AsyncSession(engine) as session:
         state = await _stored_state(session)
     recorded = {key: value for key, value in state.items() if key != NEXT_ID_KEY}
-    unmoved = _all_versioned(versions) and _commits(recorded) == _commits(versions)
+    unmoved = all_versioned(versions) and commits(recorded) == commits(versions)
     if unmoved and recorded == versions:
         logger.info("Every package is at its recorded commit; nothing to update")
         return UpdateSummary(skipped=True)
