@@ -1,0 +1,31 @@
+"""Tests for the lock on an extraction directory."""
+
+import pytest
+
+from lean_explore.extract.lock import ExtractionBusyError, extraction_lock
+
+
+def test_shared_holders_do_not_exclude_each_other(tmp_path):
+    """Two runs that only add to an extraction can hold it together."""
+    with extraction_lock(tmp_path, exclusive=False):
+        with extraction_lock(tmp_path, exclusive=False):
+            pass
+
+
+@pytest.mark.parametrize("first, second", [(True, False), (False, True), (True, True)])
+def test_an_update_excludes_other_runs(tmp_path, first, second):
+    """An update cannot start beside another run, nor another run beside it."""
+    with extraction_lock(tmp_path, exclusive=first):
+        with pytest.raises(ExtractionBusyError, match=str(tmp_path)):
+            with extraction_lock(tmp_path, exclusive=second):
+                pass
+
+
+def test_lock_is_released_at_the_end(tmp_path):
+    """The extraction is free again once the holder is done, even on error."""
+    with pytest.raises(ValueError):
+        with extraction_lock(tmp_path, exclusive=True):
+            raise ValueError("failed")
+
+    with extraction_lock(tmp_path, exclusive=True):
+        pass

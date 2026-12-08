@@ -87,3 +87,19 @@ PACKAGE_REGISTRY: dict[str, PackageConfig] = {
         extraction=ExtractionMethod.SOURCE,
     ),
 }
+
+
+def package_of_module(module_name: str) -> str | None:
+    """Find the registered package that a module belongs to.
+
+    Args:
+        module_name: Fully qualified module name (e.g., 'Mathlib.Data.List').
+
+    Returns:
+        Registry name of the first package that includes the module, or None
+        if no registered package does.
+    """
+    for name, configuration in PACKAGE_REGISTRY.items():
+        if configuration.should_include_module(module_name):
+            return name
+    return None

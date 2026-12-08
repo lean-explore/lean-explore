@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extracted, and Physlib is fetched from its new repository.
 - `--informalize-group-size`: several declarations of a module are asked for in
   one request.
+- `--update` brings the latest extraction up to date in place from the fetched
+  sources: declarations keep their ids, descriptions whose inputs changed are
+  cleared, and nothing is parsed when no package has a new commit.
+- `--informalize-packages` describes only the named packages, in that order.
+- An extraction directory is locked while a run uses it, so an update cannot
+  run beside another run.
 
 ### Changed
 - Descriptions are written for a reader who does not know Lean: type class

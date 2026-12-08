@@ -112,7 +112,8 @@ own. A run in which the model describes nothing fails, since that means the
 provider is not working.
 
 The step fills in declarations that have no description. It never replaces a
-description already in the database it is run on.
+description already in the database it is run on; `--update` is what clears
+the descriptions whose inputs have changed.
 
 Each description is stored with a fingerprint of what the model was shown
 for it: the statement, its note, and the definitions of its own terms
@@ -207,6 +208,49 @@ python -m lean_explore.extract --no-parse-docs --no-informalize --embeddings --i
 python -m lean_explore.extract --index
 ```
 
+### Keep one extraction up to date
+
+`--update` takes the place of `--parse-docs`. It parses the fetched sources
+again and makes the declarations of the latest extraction match, in place:
+
+```bash
+python -m lean_explore.extract --run-doc-gen4 --update \
+  --informalize --embeddings --index
+```
+
+- A declaration that is still there keeps its row and its id. Its source,
+  link, docstring and dependencies are replaced when they differ.
+- New declarations are inserted. Declarations that are gone are deleted, but
+  only from packages that were parsed: a package whose sources are missing
+  keeps its rows.
+- A description stays when the fingerprint of what the model would be shown
+  now is the one stored with it. Otherwise the description and its embedding
+  are cleared, and the following stages make them again. That includes every
+  description after `PROMPT_VERSION` is raised, and any description that was
+  stored without a fingerprint.
+- The commit each package was read at is stored in the `package_versions`
+  table. When every package is still at its stored commit, nothing is parsed.
+  A package moving means all of them are parsed again, since one package's
+  names are resolved against the others'.
+
+The update is written in one transaction, so a failed update leaves the
+database as it was. While it runs, no other run can use the extraction: the
+second one ends with an error. Runs without `--update` can share an
+extraction with each other, as two informalization runs with different
+`--informalize-packages` do.
+
+### Describe some packages first
+
+`--informalize-packages` restricts informalization to the named packages and
+describes them in the order given. A scheduled update can describe the
+packages that matter most at once and leave a large one to a separate,
+slower run:
+
+```bash
+python -m lean_explore.extract --informalize \
+  --informalize-packages mathlib,lean,batteries
+```
+
 ### Smoke-test on a small slice
 
 ```bash
@@ -225,6 +269,7 @@ commonly used flags:
 | `--run-doc-gen4` | off | Regenerate Lean documentation with Lake + doc-gen4. |
 | `--fresh` | off | Clear Lake caches before building. |
 | `--parse-docs / --no-parse-docs` | on* | Parse doc-gen4 output into the database. |
+| `--update / --no-update` | off | Update the latest extraction's declarations in place, in place of `--parse-docs`. |
 | `--informalize / --no-informalize` | on* | Generate natural-language descriptions. |
 | `--embeddings / --no-embeddings` | on* | Generate embeddings. |
 | `--index / --no-index` | on* | Build FAISS + BM25 indices. |
@@ -233,6 +278,7 @@ commonly used flags:
 | `--informalize-reasoning-effort` | the provider's default (`none` for `codex`) | Reasoning effort to request, such as `none` or `low`. |
 | `--informalize-group-size` | `8` | Declarations asked for in one request. |
 | `--informalize-max-concurrent` | `10` | Parallel informalization requests. |
+| `--informalize-packages` | all | Comma-separated packages to describe, in that order. |
 | `--informalize-limit` | none | Cap informalization count (for testing). |
 | `--embedding-model` | `Qwen/Qwen3-Embedding-0.6B` | Sentence-transformer model. |
 | `--embedding-batch-size` | `250` | Lower this if you hit OOM. |
@@ -245,8 +291,8 @@ to `off`.
 
 ## Output layout
 
-Every run writes to a new timestamped directory under
-`LEAN_EXPLORE_DATA_DIR`:
+Every run that parses writes to a new timestamped directory under
+`LEAN_EXPLORE_DATA_DIR`; `--update` and the later stages use the newest one:
 
 ```
 <LEAN_EXPLORE_DATA_DIR>/

@@ -12,17 +12,21 @@ class PipelineSteps:
         informalize: Generate informal natural language descriptions.
         embeddings: Generate vector embeddings.
         index: Build FAISS and BM25 search indices.
+        update: Bring the latest extraction's declarations up to date in
+            place, instead of parsing into a new extraction.
     """
 
     parse_docs: bool
     informalize: bool
     embeddings: bool
     index: bool
+    update: bool = False
 
     def enabled_names(self) -> list[str]:
         """Return the CLI names of the enabled steps, in execution order."""
         flags = {
             "parse-docs": self.parse_docs,
+            "update": self.update,
             "informalize": self.informalize,
             "embeddings": self.embeddings,
             "index": self.index,
@@ -44,6 +48,8 @@ class InformalizeSettings:
         reasoning_effort: Reasoning effort to request, or None for the
             provider's default.
         group_size: Largest number of declarations asked for in one request.
+        packages: Registry names of the packages to describe, in the order
+            to describe them in; empty for every declaration.
     """
 
     model: str | None
@@ -53,6 +59,7 @@ class InformalizeSettings:
     provider: str = "openrouter"
     reasoning_effort: str | None = None
     group_size: int = 8
+    packages: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -112,6 +112,23 @@ class InformalizationInput(Base):
     """Hash of the prompt version, the statement shown and its term definitions."""
 
 
+class PackageVersion(Base):
+    """The commit a package's declarations were last extracted at.
+
+    An update of the database in place compares these with the fetched
+    sources and does nothing when no package has moved. It is working data of
+    the extraction pipeline: search never reads it.
+    """
+
+    __tablename__ = "package_versions"
+
+    package: Mapped[str] = mapped_column(Text, primary_key=True)
+    """Registry name of the package."""
+
+    commit: Mapped[str] = mapped_column(Text, nullable=False)
+    """Commit of the package's sources that the stored rows were read from."""
+
+
 class Declaration(Base):
     """Represents a Lean declaration for search."""
 
