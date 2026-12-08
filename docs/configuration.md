@@ -38,6 +38,7 @@ credentials. `LEANEXPLORE_API_KEY` is deprecated and ignored when present.
 | Variable | Default | Purpose |
 |---|---|---|
 | `OPENROUTER_API_KEY` | (none) | Used by the informalization step with the `openrouter` provider. The `codex` and `claude` providers use those tools' own sign-in. |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | Address the `openrouter` provider sends requests to. Set it to use another service with an OpenAI-compatible API; the key and the model names are then that service's. |
 
 ## On-disk layout
 

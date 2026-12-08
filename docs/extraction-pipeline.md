@@ -285,6 +285,7 @@ The registry lives in `src/lean_explore/extract/packages/registry.py`:
 - `flt`
 - `formal-conjectures`
 - `cslib`
+- `tauceti`
 
 Every registered package is extracted from source (see the next section):
 `--run-doc-gen4` clones it and nothing is built. Each entry specifies its git

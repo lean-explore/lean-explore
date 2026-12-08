@@ -114,20 +114,26 @@ def rejects_every_request(error: BaseException) -> bool:
     return bool(_MODEL_REJECTED.search(details))
 
 
+DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
+"""Address of the API when ``OPENROUTER_BASE_URL`` is not set."""
+
+
 class OpenRouterClient:
     """Client for interacting with OpenRouter API using OpenAI SDK types."""
 
     def __init__(self):
         """Initialize OpenRouter client.
 
-        Reads API key from OPENROUTER_API_KEY environment variable.
+        Reads the API key from the ``OPENROUTER_API_KEY`` environment
+        variable. ``OPENROUTER_BASE_URL`` names another service that speaks
+        the same OpenAI-compatible API, with its own key and model names.
         """
         api_key = os.getenv("OPENROUTER_API_KEY")
         if not api_key:
             raise ValueError("OPENROUTER_API_KEY environment variable not set")
 
         self.client = AsyncOpenAI(
-            base_url="https://openrouter.ai/api/v1",
+            base_url=os.getenv("OPENROUTER_BASE_URL") or DEFAULT_BASE_URL,
             api_key=api_key,
         )
 

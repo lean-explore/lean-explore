@@ -39,7 +39,7 @@ PACKAGE_REGISTRY: dict[str, PackageConfig] = {
     ),
     "physlean": PackageConfig(
         name="physlean",
-        git_url="https://github.com/HEPLean/PhysLean",
+        git_url="https://github.com/leanprover-community/physlib",
         module_prefixes=["Physlib", "PhyslibAlpha", "QuantumInfo"],
         version_strategy=VersionStrategy.LATEST,
         depends_on=["mathlib"],
@@ -57,6 +57,14 @@ PACKAGE_REGISTRY: dict[str, PackageConfig] = {
         name="formal-conjectures",
         git_url="https://github.com/google-deepmind/formal-conjectures",
         module_prefixes=["FormalConjectures", "FormalConjecturesForMathlib"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["mathlib"],
+        extraction=ExtractionMethod.SOURCE,
+    ),
+    "tauceti": PackageConfig(
+        name="tauceti",
+        git_url="https://github.com/TauCetiProject/TauCeti",
+        module_prefixes=["TauCeti"],
         version_strategy=VersionStrategy.LATEST,
         depends_on=["mathlib"],
         extraction=ExtractionMethod.SOURCE,

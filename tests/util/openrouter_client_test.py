@@ -31,9 +31,26 @@ class TestOpenRouterClientInit:
             with pytest.raises(ValueError, match="OPENROUTER_API_KEY"):
                 OpenRouterClient()
 
+    def test_init_with_another_service(self):
+        """The address of the API can be set to a compatible service."""
+        environment = {
+            "OPENROUTER_API_KEY": "test-key",
+            "OPENROUTER_BASE_URL": "https://api.example.com/v1",
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            with patch(
+                "lean_explore.util.openrouter_client.AsyncOpenAI"
+            ) as mock_openai:
+                OpenRouterClient()
+
+                mock_openai.assert_called_once_with(
+                    base_url="https://api.example.com/v1",
+                    api_key="test-key",
+                )
+
     def test_init_with_api_key(self):
         """Test successful initialization with API key."""
-        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}, clear=True):
             with patch(
                 "lean_explore.util.openrouter_client.AsyncOpenAI"
             ) as mock_openai:

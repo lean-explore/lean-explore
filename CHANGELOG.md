@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Source extraction records each declaration's statement together with the
   section variables and included hypotheses it uses, and informalization shows
   that to the model in place of the declaration's own source.
+- `OPENROUTER_BASE_URL` points the `openrouter` provider at another service
+  with an OpenAI-compatible API.
+- Tau Ceti is extracted, and Physlib is fetched from its new repository.
 - `--informalize-group-size`: several declarations of a module are asked for in
   one request.
 
