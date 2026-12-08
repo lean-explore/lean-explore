@@ -10,9 +10,9 @@ quoted are therefore stored too, and a description is judged by them.
 
 import json
 from collections.abc import AsyncIterator, Collection
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import bindparam, delete, select, update
+from sqlalchemy import Table, bindparam, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from lean_explore.extract._cache import chunked
@@ -28,8 +28,8 @@ from lean_explore.extract.informalize.targets import (
 from lean_explore.extract.informalize.terms import TermIndex
 from lean_explore.models import Declaration, InformalizationInput
 
-_DECLARATIONS = Declaration.__table__
-_FINGERPRINTS = InformalizationInput.__table__
+_DECLARATIONS = cast(Table, Declaration.__table__)
+_FINGERPRINTS = cast(Table, InformalizationInput.__table__)
 
 PAGE_SIZE = 2000
 """Rows read from the database at a time."""

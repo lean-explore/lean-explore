@@ -28,9 +28,9 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import bindparam, delete, func, insert, select, update
+from sqlalchemy import Table, bindparam, delete, func, insert, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -77,10 +77,10 @@ INDEX_FILES = (
 )
 """The search indices of an extraction, which refer to declarations by id."""
 
-_DECLARATIONS = DBDeclaration.__table__
-_CONTEXTS = StatementContext.__table__
-_FINGERPRINTS = InformalizationInput.__table__
-_STATE = ExtractionState.__table__
+_DECLARATIONS = cast(Table, DBDeclaration.__table__)
+_CONTEXTS = cast(Table, StatementContext.__table__)
+_FINGERPRINTS = cast(Table, InformalizationInput.__table__)
+_STATE = cast(Table, ExtractionState.__table__)
 """The tables, for statements that run once per row of a list.
 
 Such a statement is written against the table: the ORM would try to keep
