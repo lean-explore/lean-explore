@@ -1,11 +1,14 @@
-"""Fixtures for extraction pipeline tests."""
+"""Fixtures for extraction pipeline tests.
+
+The embedding fixtures import the embeddings module only when used: it needs
+sentence-transformers, which a run of the parser tests alone may not have.
+"""
 
 from pathlib import Path
 
 import pytest
 
 from lean_explore.config import Config
-from lean_explore.extract import embeddings
 from lean_explore.extract import update as update_module
 from tests.extract.builders import FakeEmbeddingClient
 from tests.extract.update_builders import VERSIONS
@@ -64,6 +67,8 @@ def embedders(monkeypatch) -> _Created:
     Set ``delays`` or ``failing`` on the result to slow down or fail the
     client created at each position.
     """
+    from lean_explore.extract import embeddings
+
     created = _Created()
 
     def create(**kwargs):
@@ -82,6 +87,8 @@ def embedders(monkeypatch) -> _Created:
 @pytest.fixture
 def embedder(monkeypatch) -> FakeEmbeddingClient:
     """Install a fake local embedding client and record its constructor args."""
+    from lean_explore.extract import embeddings
+
     client = FakeEmbeddingClient()
 
     def create(**kwargs):
@@ -95,6 +102,7 @@ def embedder(monkeypatch) -> FakeEmbeddingClient:
 @pytest.fixture
 def no_embedder(monkeypatch):
     """Fail the test if an embedding client is created."""
+    from lean_explore.extract import embeddings
 
     def fail(**kwargs):
         raise AssertionError("EmbeddingClient should not be created")
