@@ -64,9 +64,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model produced, and embeds the next request while the last is written.
   `--embedding-devices` shares the work between several devices (a list, or
   `all` for every visible CUDA device); by default one device is used, as
-  before. A reply with the wrong number of embeddings stops the run, and a
-  cached embedding that is not float32 data is generated again instead of
-  copied. `RemoteEmbeddingClient` no longer blocks the event loop while it
+  before. A reply with the wrong number or size of embeddings stops the
+  run, and a cached embedding that is not float32 data is generated again
+  instead of copied. When embeddings would be of mixed sizes, as with a
+  cache from another model or a run that failed partway, those not of the
+  model's size are generated again, so that the index can be built.
+  `--embedding-batch-size` must be at least 1. `RemoteEmbeddingClient` no longer blocks the event loop while it
   waits for the server.
 
 ## [1.3.0] - 2026-08-02

@@ -38,7 +38,9 @@ Four stages, run in order:
    visible, and they take requests in turn while finished ones are written.
    `--embedding-batch-size` is the number of declarations per request; the
    model works through a request `LEAN_EXPLORE_EMBEDDING_BATCH_SIZE` texts at
-   a time (default 8), which a large GPU can raise to a few hundred.
+   a time (default 8), which a large GPU can raise to a few hundred. All
+   embeddings must be of one size for the index to be built: when cached or
+   stored embeddings are not of the model's size, they are generated again.
 5. **Index** (`--index`): builds the FAISS semantic index and the two BM25
    indices over the declaration names.
 

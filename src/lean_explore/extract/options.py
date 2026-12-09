@@ -15,7 +15,7 @@ _EMBEDDING_OPTIONS = [
     ),
     click.option(
         "--embedding-batch-size",
-        type=int,
+        type=click.IntRange(min=1),
         default=250,
         help="Declarations per embedding request (lower = less memory, default 250)",
     ),

@@ -118,3 +118,19 @@ async def test_embed_array_returns_float32_rows(server):
     assert vectors.dtype == np.float32
     assert vectors.tolist() == [[1.0, 1.0], [3.0, 1.0]]
     assert server["calls"][0]["json"] == {"texts": ["a", "bcd"]}
+
+    async def test_dimension_is_asked_once(self, server):
+        """The server is asked for the size once, with one short text."""
+        client = RemoteEmbeddingClient("http://gpu:5001")
+
+        assert await client.embedding_dimension() == 2
+        assert await client.embedding_dimension() == 2
+        assert len(server["calls"]) == 1
+
+    async def test_no_texts_give_no_rows_of_the_model_size(self, server):
+        """An empty input gives an empty array that still has two dimensions."""
+        client = RemoteEmbeddingClient("http://gpu:5001")
+
+        vectors = await client.embed_array([])
+
+        assert vectors.shape == (0, 2)

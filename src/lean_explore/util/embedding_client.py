@@ -81,6 +81,13 @@ class EmbeddingClient:
             encode_kwargs["prompt_name"] = "query"
         return np.asarray(self.model.encode(texts, **encode_kwargs))
 
+    async def embedding_dimension(self) -> int:
+        """Return the number of values in each embedding."""
+        dimension = self.model.get_sentence_embedding_dimension()
+        if dimension is None:  # Not every model declares it.
+            dimension = (await self.embed_array(["size"])).shape[1]
+        return int(dimension)
+
     async def embed_array(self, texts: list[str], is_query: bool = False) -> np.ndarray:
         """Generate embeddings as one float32 array, one row per text.
 
@@ -94,6 +101,8 @@ class EmbeddingClient:
         Returns:
             Array of shape (len(texts), dimension) and dtype float32.
         """
+        if not texts:
+            return np.empty((0, await self.embedding_dimension()), dtype=np.float32)
         return np.asarray(await self._run(texts, is_query), dtype=np.float32)
 
     async def _run(self, texts: list[str], is_query: bool) -> np.ndarray:

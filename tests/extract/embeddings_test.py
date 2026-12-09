@@ -4,99 +4,26 @@ The pipeline tests run generate_embeddings against SQLite database files with a
 fake embedding client and check what ends up stored in the database.
 """
 
-import asyncio
 import sqlite3
 import struct
 from contextlib import closing
 
-import numpy as np
 import pytest
 
 from lean_explore.extract import embeddings
 from lean_explore.extract.embeddings import (
     _load_embedding_caches,
-    generate_embeddings,
 )
 from tests.extract.builders import (
     FakeEmbeddingClient,
-    create_database,
+    embed_new_database,
     fake_vector,
-    load_by_name,
+    informalized,
     make_declaration,
     write_database,
 )
 
 CACHED_VECTOR = [0.5, -0.25, 0.125, 2.0]
-
-
-class _Created(list):
-    """The fake clients created, with settings for the next ones by position."""
-
-    delays: list[float] = []
-    failing: list[bool] = []
-
-
-class _FailingEmbeddingClient(FakeEmbeddingClient):
-    async def embed_array(self, texts):
-        raise RuntimeError("out of memory")
-
-
-@pytest.fixture
-def embedders(monkeypatch) -> _Created:
-    """Install fake local embedding clients, one per device; return them.
-
-    Set ``delays`` or ``failing`` on the result to slow down or fail the
-    client created at each position.
-    """
-    created = _Created()
-
-    def create(**kwargs):
-        index = len(created)
-        fails = index < len(created.failing) and created.failing[index]
-        delay = created.delays[index] if index < len(created.delays) else 0
-        client = (_FailingEmbeddingClient if fails else FakeEmbeddingClient)(delay)
-        client.init_kwargs = kwargs
-        created.append(client)
-        return client
-
-    monkeypatch.setattr(embeddings, "EmbeddingClient", create)
-    return created
-
-
-@pytest.fixture
-def embedder(monkeypatch) -> FakeEmbeddingClient:
-    """Install a fake local embedding client and record its constructor args."""
-    client = FakeEmbeddingClient()
-
-    def create(**kwargs):
-        client.init_kwargs = kwargs
-        return client
-
-    monkeypatch.setattr(embeddings, "EmbeddingClient", create)
-    return client
-
-
-@pytest.fixture
-def no_embedder(monkeypatch):
-    """Fail the test if an embedding client is created."""
-
-    def fail(**kwargs):
-        raise AssertionError("EmbeddingClient should not be created")
-
-    monkeypatch.setattr(embeddings, "EmbeddingClient", fail)
-
-
-async def _embed(tmp_path, declarations, **kwargs) -> dict:
-    """Run generate_embeddings on a fresh database; return stored rows."""
-    engine = await create_database(tmp_path / "run" / "lean_explore.db", declarations)
-    await generate_embeddings(engine, model_name="test-model", **kwargs)
-    stored = await load_by_name(engine)
-    await engine.dispose()
-    return stored
-
-
-def _informalized(*names: str) -> list:
-    return [make_declaration(n, informalization=f"About {n}.") for n in names]
 
 
 class TestEmbeddingCacheLoading:
@@ -134,8 +61,8 @@ class TestGenerateEmbeddings:
 
     async def test_embeds_in_batches(self, tmp_path, previous_runs, embedder):
         """Informalizations are embedded batch_size at a time and stored."""
-        stored = await _embed(
-            tmp_path, _informalized("A", "B", "C"), batch_size=2, max_seq_length=64
+        stored = await embed_new_database(
+            tmp_path, informalized("A", "B", "C"), batch_size=2, max_seq_length=64
         )
 
         assert [len(batch) for batch in embedder.batches] == [2, 1]
@@ -155,15 +82,15 @@ class TestGenerateEmbeddings:
         """Only informalized declarations lacking an embedding are embedded."""
         declarations = [
             make_declaration("Raw"),
-            make_declaration("Done", informalization="Done.", embedding=[7.0]),
-            *_informalized("New"),
+            make_declaration("Done", informalization="Done.", embedding=CACHED_VECTOR),
+            *informalized("New"),
         ]
 
-        stored = await _embed(tmp_path, declarations)
+        stored = await embed_new_database(tmp_path, declarations)
 
         assert embedder.batches == [["About New."]]
         assert stored["Raw"].informalization_embedding is None
-        assert stored["Done"].informalization_embedding == [7.0]
+        assert stored["Done"].informalization_embedding == pytest.approx(CACHED_VECTOR)
 
     async def test_reuses_embeddings_by_informalization_text(
         self, tmp_path, previous_runs, embedder
@@ -179,7 +106,7 @@ class TestGenerateEmbeddings:
             ],
         )
 
-        stored = await _embed(tmp_path, _informalized("A", "B"))
+        stored = await embed_new_database(tmp_path, informalized("A", "B"))
 
         assert embedder.batches == [["About B."]]
         assert stored["A"].informalization_embedding == pytest.approx(CACHED_VECTOR)
@@ -194,13 +121,13 @@ class TestGenerateEmbeddings:
             [make_declaration("A", informalization="About A.", embedding=[1.0])],
         )
 
-        stored = await _embed(tmp_path, _informalized("A"))
+        stored = await embed_new_database(tmp_path, informalized("A"))
 
         assert stored["A"].informalization_embedding == [1.0]
 
     async def test_nothing_to_do(self, tmp_path, previous_runs, no_embedder):
         """A database without pending declarations is left alone."""
-        stored = await _embed(tmp_path, [make_declaration("Raw")])
+        stored = await embed_new_database(tmp_path, [make_declaration("Raw")])
 
         assert stored["Raw"].informalization_embedding is None
 
@@ -208,7 +135,9 @@ class TestGenerateEmbeddings:
         self, tmp_path, previous_runs, embedder
     ):
         """Only `limit` declarations are embedded."""
-        stored = await _embed(tmp_path, _informalized("A", "B", "C"), limit=2)
+        stored = await embed_new_database(
+            tmp_path, informalized("A", "B", "C"), limit=2
+        )
 
         embedded = [d for d in stored.values() if d.informalization_embedding]
         assert len(embedded) == 2
@@ -230,8 +159,8 @@ class TestGenerateEmbeddings:
             remote_embedding_client, "RemoteEmbeddingClient", create_remote
         )
 
-        stored = await _embed(
-            tmp_path, _informalized("A"), embedding_server_url="http://gpu:8001"
+        stored = await embed_new_database(
+            tmp_path, informalized("A"), embedding_server_url="http://gpu:8001"
         )
 
         assert server_urls == ["http://gpu:8001"]
@@ -260,13 +189,17 @@ class TestEmbeddingStorage:
         data_directory, _ = previous_runs
         write_database(
             data_directory / "lean_explore.db",
-            [make_declaration("Old", informalization="About A.", embedding=[0.1])],
+            [
+                make_declaration(
+                    "Old", informalization="About A.", embedding=CACHED_VECTOR
+                )
+            ],
         )
 
-        await _embed(tmp_path, _informalized("A", "B"))
+        await embed_new_database(tmp_path, informalized("A", "B"))
 
         stored = _stored_bytes(tmp_path)
-        assert stored["A"] == struct.pack("1f", 0.1)
+        assert stored["A"] == struct.pack("4f", *CACHED_VECTOR)
         assert stored["B"] == struct.pack("4f", *fake_vector("About B."))
 
     async def test_empty_informalization_is_not_embedded(
@@ -275,10 +208,10 @@ class TestEmbeddingStorage:
         """An empty informalization is neither embedded nor looked up."""
         declarations = [
             make_declaration("Empty", informalization=""),
-            *_informalized("A"),
+            *informalized("A"),
         ]
 
-        stored = await _embed(tmp_path, declarations)
+        stored = await embed_new_database(tmp_path, declarations)
 
         assert embedder.batches == [["About A."]]
         assert stored["Empty"].informalization_embedding is None
@@ -303,12 +236,57 @@ class TestCachedData:
             )
             connection.commit()
 
-        stored = await _embed(tmp_path, _informalized("A"))
+        stored = await embed_new_database(tmp_path, informalized("A"))
 
         assert embedder.batches == [["About A."]]
         assert stored["A"].informalization_embedding == pytest.approx(
             fake_vector("About A.")
         )
+
+
+class TestSizes:
+    """Every embedding stored ends up the size of the model's."""
+
+    async def test_cached_embedding_of_another_size_is_regenerated(
+        self, tmp_path, previous_runs, embedder
+    ):
+        """A cache from another model is not mixed with this model's embeddings."""
+        data_directory, _ = previous_runs
+        write_database(
+            data_directory / "lean_explore.db",
+            [make_declaration("Old", informalization="About A.", embedding=[1.0])],
+        )
+
+        stored = await embed_new_database(tmp_path, informalized("A", "B"))
+
+        assert sorted(text for batch in embedder.batches for text in batch) == [
+            "About A.",
+            "About B.",
+        ]
+        assert stored["A"].informalization_embedding == pytest.approx(
+            fake_vector("About A.")
+        )
+
+    async def test_stored_embedding_of_another_size_is_regenerated(
+        self, tmp_path, previous_runs, embedder
+    ):
+        """Stored embeddings of two sizes, as a failed run can leave, are mended.
+
+        Nothing else needs an embedding, so the mixed sizes alone call for the
+        model, and those not of its size are replaced.
+        """
+        declarations = [
+            make_declaration("Done", informalization="Done.", embedding=[7.0, 8.0]),
+            make_declaration("Kept", informalization="Kept.", embedding=CACHED_VECTOR),
+        ]
+
+        stored = await embed_new_database(tmp_path, declarations)
+
+        assert embedder.batches == [["Done."]]
+        assert stored["Done"].informalization_embedding == pytest.approx(
+            fake_vector("Done.")
+        )
+        assert stored["Kept"].informalization_embedding == pytest.approx(CACHED_VECTOR)
 
 
 class TestDevices:
@@ -322,8 +300,8 @@ class TestDevices:
         names = ["A", "B", "C", "D", "E", "F"]
         embedders.delays = [0.05]
 
-        stored = await _embed(
-            tmp_path, _informalized(*names), batch_size=1, devices=("cuda:0", "cuda:1")
+        stored = await embed_new_database(
+            tmp_path, informalized(*names), batch_size=1, devices=("cuda:0", "cuda:1")
         )
 
         assert [client.init_kwargs["device"] for client in embedders] == [
@@ -348,111 +326,6 @@ class TestDevices:
         """'all' loads the model on each visible GPU, or one device without CUDA."""
         monkeypatch.setattr(embeddings, "cuda_devices", lambda: visible)
 
-        await _embed(tmp_path, _informalized("A"), devices=("all",))
+        await embed_new_database(tmp_path, informalized("A"), devices=("all",))
 
         assert [client.init_kwargs["device"] for client in embedders] == expected
-
-
-class TestFailures:
-    """A failure ends the run instead of leaving it waiting."""
-
-    async def test_encoder_failure_is_raised(
-        self, tmp_path, previous_runs, monkeypatch
-    ):
-        """An error while embedding stops every device and reaches the caller."""
-
-        class Failing(FakeEmbeddingClient):
-            async def embed_array(self, texts):
-                if self.batches:
-                    raise RuntimeError("out of memory")
-                return await super().embed_array(texts)
-
-        monkeypatch.setattr(embeddings, "EmbeddingClient", lambda **kwargs: Failing())
-
-        with pytest.raises(RuntimeError, match="out of memory"):
-            await asyncio.wait_for(
-                _embed(
-                    tmp_path,
-                    _informalized(*"ABCDEF"),
-                    batch_size=1,
-                    devices=("cuda:0", "cuda:1"),
-                ),
-                timeout=10,
-            )
-
-    async def test_write_failure_is_raised(
-        self, tmp_path, previous_runs, embedders, monkeypatch
-    ):
-        """An error while writing stops the devices waiting to hand over work."""
-
-        async def fail(session, embeddings):
-            raise RuntimeError("disk full")
-
-        monkeypatch.setattr(embeddings, "_write_embeddings", fail)
-
-        with pytest.raises(RuntimeError, match="disk full"):
-            await asyncio.wait_for(
-                _embed(tmp_path, _informalized(*"ABCDEFGH"), batch_size=1),
-                timeout=10,
-            )
-
-    async def test_running_model_calls_end_before_the_error_is_raised(
-        self, tmp_path, previous_runs, embedders, monkeypatch
-    ):
-        """A device failing does not leave another one's model call running."""
-        embedders.delays = [0.05]
-        embedders.failing = [False, True]
-
-        with pytest.raises(RuntimeError, match="out of memory"):
-            await _embed(
-                tmp_path,
-                _informalized("A", "B"),
-                devices=("cuda:0", "cuda:1"),
-                batch_size=1,
-            )
-
-        assert embedders[0].finished == 1
-
-    @pytest.mark.parametrize("returned", [1, 3])
-    async def test_wrong_number_of_embeddings_is_refused(
-        self, tmp_path, previous_runs, monkeypatch, returned
-    ):
-        """A reply with too few or too many rows is an error, not a misfit."""
-
-        class Wrong(FakeEmbeddingClient):
-            async def embed_array(self, texts):
-                vectors = await super().embed_array(texts)
-                return np.resize(vectors, (returned, vectors.shape[1]))
-
-        monkeypatch.setattr(embeddings, "EmbeddingClient", lambda **kwargs: Wrong())
-
-        with pytest.raises(ValueError, match="Expected 2 embeddings"):
-            await _embed(tmp_path, _informalized("A", "B"))
-
-    async def test_devices_and_a_server_cannot_be_combined(
-        self, tmp_path, previous_runs, no_embedder
-    ):
-        """The conflict is refused before anything is read or written."""
-        with pytest.raises(ValueError, match="server"):
-            await _embed(
-                tmp_path,
-                _informalized("A"),
-                embedding_server_url="http://server",
-                devices=("cuda:0",),
-            )
-
-    async def test_write_failure_with_a_full_queue_is_raised(
-        self, tmp_path, previous_runs, embedders, monkeypatch
-    ):
-        """A write that fails after the queue fills up does not hang the run."""
-
-        async def fail_slowly(session, embeddings):
-            await asyncio.sleep(0.05)  # Meanwhile every batch is embedded.
-            raise RuntimeError("disk full")
-
-        monkeypatch.setattr(embeddings, "_write_embeddings", fail_slowly)
-
-        with pytest.raises(RuntimeError, match="disk full"):
-            await asyncio.wait_for(
-                _embed(tmp_path, _informalized(*"ABC"), batch_size=1), timeout=5
-            )

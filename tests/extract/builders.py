@@ -181,6 +181,10 @@ class FakeEmbeddingClient:
         self.batches.append(list(texts))
         return SimpleNamespace(embeddings=[fake_vector(t) for t in texts])
 
+    async def embedding_dimension(self) -> int:
+        """Return the size of fake_vector()."""
+        return 4
+
     async def embed_array(self, texts: list[str]) -> np.ndarray:
         """Return fake_vector() for each text as a float32 array.
 
@@ -191,3 +195,19 @@ class FakeEmbeddingClient:
         await asyncio.sleep(self.delay)
         self.finished += 1
         return np.array([fake_vector(t) for t in texts], dtype=np.float32)
+
+
+async def embed_new_database(tmp_path, declarations, **kwargs) -> dict:
+    """Run generate_embeddings on a fresh database; return stored rows."""
+    engine = await create_database(tmp_path / "run" / "lean_explore.db", declarations)
+    from lean_explore.extract.embeddings import generate_embeddings
+
+    await generate_embeddings(engine, model_name="test-model", **kwargs)
+    stored = await load_by_name(engine)
+    await engine.dispose()
+    return stored
+
+
+def informalized(*names: str) -> list:
+    """Declarations named ``names``, each with an informalization."""
+    return [make_declaration(n, informalization=f"About {n}.") for n in names]
