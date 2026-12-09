@@ -143,6 +143,14 @@ class TestEmbeddingClientEmbed:
         _, kwargs = client.model.encode_calls[0]
         assert "prompt_name" not in kwargs
 
+    async def test_embed_keeps_the_model_precision(self, client):
+        """Embed returns the model's values as they are, not narrowed."""
+        client.model.encode = lambda texts, **kwargs: np.array([[0.1, 0.2]])
+
+        response = await client.embed(["hi"])
+
+        assert response.embeddings == [[0.1, 0.2]]
+
     async def test_encode_errors_propagate(self, client):
         """Errors raised by the model reach the caller."""
         client.model.error = RuntimeError("CUDA out of memory")

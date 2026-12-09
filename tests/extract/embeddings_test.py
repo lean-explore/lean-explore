@@ -7,7 +7,9 @@ fake embedding client and check what ends up stored in the database.
 import asyncio
 import sqlite3
 import struct
+from contextlib import closing
 
+import numpy as np
 import pytest
 
 from lean_explore.extract import embeddings
@@ -27,13 +29,32 @@ from tests.extract.builders import (
 CACHED_VECTOR = [0.5, -0.25, 0.125, 2.0]
 
 
+class _Created(list):
+    """The fake clients created, with settings for the next ones by position."""
+
+    delays: list[float] = []
+    failing: list[bool] = []
+
+
+class _FailingEmbeddingClient(FakeEmbeddingClient):
+    async def embed_array(self, texts):
+        raise RuntimeError("out of memory")
+
+
 @pytest.fixture
-def embedders(monkeypatch) -> list[FakeEmbeddingClient]:
-    """Install fake local embedding clients, one per device; return them."""
-    created: list[FakeEmbeddingClient] = []
+def embedders(monkeypatch) -> _Created:
+    """Install fake local embedding clients, one per device; return them.
+
+    Set ``delays`` or ``failing`` on the result to slow down or fail the
+    client created at each position.
+    """
+    created = _Created()
 
     def create(**kwargs):
-        client = FakeEmbeddingClient()
+        index = len(created)
+        fails = index < len(created.failing) and created.failing[index]
+        delay = created.delays[index] if index < len(created.delays) else 0
+        client = (_FailingEmbeddingClient if fails else FakeEmbeddingClient)(delay)
         client.init_kwargs = kwargs
         created.append(client)
         return client
@@ -263,12 +284,43 @@ class TestEmbeddingStorage:
         assert stored["Empty"].informalization_embedding is None
 
 
+class TestCachedData:
+    """Cached data that is not float32 values is not copied."""
+
+    @pytest.mark.parametrize("data", [b"abc", b""])
+    async def test_malformed_cache_entry_is_regenerated(
+        self, tmp_path, previous_runs, embedder, data
+    ):
+        """An entry that could not be read back is embedded again instead."""
+        data_directory, _ = previous_runs
+        old = data_directory / "lean_explore.db"
+        write_database(
+            old, [make_declaration("Old", informalization="About A.", embedding=[0.1])]
+        )
+        with closing(sqlite3.connect(old)) as connection:
+            connection.execute(
+                "UPDATE declarations SET informalization_embedding=?", (data,)
+            )
+            connection.commit()
+
+        stored = await _embed(tmp_path, _informalized("A"))
+
+        assert embedder.batches == [["About A."]]
+        assert stored["A"].informalization_embedding == pytest.approx(
+            fake_vector("About A.")
+        )
+
+
 class TestDevices:
     """Batches are shared between the devices given."""
 
     async def test_devices_share_the_batches(self, tmp_path, previous_runs, embedders):
-        """Each device loads the model and embeds some of the batches."""
+        """Each device embeds some batches; each embedding reaches its own row.
+
+        The first device is slower, so batches finish out of order.
+        """
         names = ["A", "B", "C", "D", "E", "F"]
+        embedders.delays = [0.05]
 
         stored = await _embed(
             tmp_path, _informalized(*names), batch_size=1, devices=("cuda:0", "cuda:1")
@@ -342,4 +394,65 @@ class TestFailures:
             await asyncio.wait_for(
                 _embed(tmp_path, _informalized(*"ABCDEFGH"), batch_size=1),
                 timeout=10,
+            )
+
+    async def test_running_model_calls_end_before_the_error_is_raised(
+        self, tmp_path, previous_runs, embedders, monkeypatch
+    ):
+        """A device failing does not leave another one's model call running."""
+        embedders.delays = [0.05]
+        embedders.failing = [False, True]
+
+        with pytest.raises(RuntimeError, match="out of memory"):
+            await _embed(
+                tmp_path,
+                _informalized("A", "B"),
+                devices=("cuda:0", "cuda:1"),
+                batch_size=1,
+            )
+
+        assert embedders[0].finished == 1
+
+    @pytest.mark.parametrize("returned", [1, 3])
+    async def test_wrong_number_of_embeddings_is_refused(
+        self, tmp_path, previous_runs, monkeypatch, returned
+    ):
+        """A reply with too few or too many rows is an error, not a misfit."""
+
+        class Wrong(FakeEmbeddingClient):
+            async def embed_array(self, texts):
+                vectors = await super().embed_array(texts)
+                return np.resize(vectors, (returned, vectors.shape[1]))
+
+        monkeypatch.setattr(embeddings, "EmbeddingClient", lambda **kwargs: Wrong())
+
+        with pytest.raises(ValueError, match="Expected 2 embeddings"):
+            await _embed(tmp_path, _informalized("A", "B"))
+
+    async def test_devices_and_a_server_cannot_be_combined(
+        self, tmp_path, previous_runs, no_embedder
+    ):
+        """The conflict is refused before anything is read or written."""
+        with pytest.raises(ValueError, match="server"):
+            await _embed(
+                tmp_path,
+                _informalized("A"),
+                embedding_server_url="http://server",
+                devices=("cuda:0",),
+            )
+
+    async def test_write_failure_with_a_full_queue_is_raised(
+        self, tmp_path, previous_runs, embedders, monkeypatch
+    ):
+        """A write that fails after the queue fills up does not hang the run."""
+
+        async def fail_slowly(session, embeddings):
+            await asyncio.sleep(0.05)  # Meanwhile every batch is embedded.
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(embeddings, "_write_embeddings", fail_slowly)
+
+        with pytest.raises(RuntimeError, match="disk full"):
+            await asyncio.wait_for(
+                _embed(tmp_path, _informalized(*"ABC"), batch_size=1), timeout=5
             )

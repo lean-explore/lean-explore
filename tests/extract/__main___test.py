@@ -294,6 +294,22 @@ class TestRunPipeline:
 
         assert recorded_steps == []
 
+    async def test_invalid_settings_are_refused_before_any_step(
+        self, tmp_path, recorded_steps
+    ):
+        """Embedding devices with a server are refused before the update runs."""
+        with pytest.raises(ValueError, match="server"):
+            await run_pipeline(
+                database_url=database_url_for(tmp_path),
+                extraction_path=tmp_path,
+                parse_docs=False,
+                update=True,
+                embedding_server_url="http://server",
+                embedding_devices=("cuda:0",),
+            )
+
+        assert recorded_steps == []
+
     async def test_settings_passed_to_steps(self, tmp_path, recorded_steps):
         """Step settings are assembled from run_pipeline arguments."""
         await run_pipeline(

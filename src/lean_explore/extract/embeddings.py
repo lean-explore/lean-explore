@@ -12,11 +12,11 @@ written, the next is being embedded, on every device given at once.
 import asyncio
 import logging
 import sqlite3
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Protocol, cast
 
 import numpy as np
 from sqlalchemy import LargeBinary, Table, bindparam, select, update
@@ -104,8 +104,17 @@ def _read_cached_embeddings(db_path: Path) -> Iterator[tuple[str, bytes]]:
             """
         )
         for informalization, informalization_embedding in cursor:
-            if informalization is not None:
+            if informalization is not None and _is_float32(informalization_embedding):
                 yield informalization, informalization_embedding
+
+
+def _is_float32(data: object) -> bool:
+    """Whether stored data can be float32 values.
+
+    Anything else is left out of the cache, so the embedding is generated again
+    rather than copied, as reading it later would fail.
+    """
+    return isinstance(data, bytes) and len(data) > 0 and len(data) % 4 == 0
 
 
 def _load_embedding_caches(database_files: list[Path]) -> EmbeddingCaches:
@@ -247,6 +256,35 @@ def _create_encoders(
     ]
 
 
+async def _finish_if_cancelled(call: Awaitable[np.ndarray]) -> np.ndarray:
+    """Await a model call, and if cancelled, let the call end first.
+
+    The model runs in a thread, which cannot be stopped. Waiting for it means
+    that once the run has ended, no model is still at work on its device.
+    """
+    task = asyncio.ensure_future(call)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.wait({task})
+        if not task.cancelled():
+            task.exception()  # Retrieved, so that asyncio does not report it.
+        raise
+
+
+def _check_vectors(vectors: np.ndarray, count: int, widths: set[int]) -> None:
+    """Raise unless there is one embedding per text, as wide as the others.
+
+    A short or ragged reply, as from a faulty server, would otherwise leave
+    declarations without embeddings or put embeddings on the wrong ones.
+    """
+    if vectors.ndim != 2 or vectors.shape[0] != count or vectors.shape[1] == 0:
+        raise ValueError(f"Expected {count} embeddings, got shape {vectors.shape}")
+    widths.add(vectors.shape[1])
+    if len(widths) > 1:
+        raise ValueError(f"Embeddings of different sizes: {sorted(widths)}")
+
+
 async def _embed_and_write(
     session: AsyncSession,
     rows: list[PendingRow],
@@ -258,17 +296,27 @@ async def _embed_and_write(
 
     Each encoder takes the next batch when it finishes one, so faster devices
     do more. Batches are written as they arrive and each is committed, so an
-    interrupted run keeps what it wrote. The first failure stops everything.
+    interrupted run keeps what it wrote. The first failure stops everything,
+    after the model calls already running have ended.
     """
     results: asyncio.Queue[tuple[list[int], np.ndarray] | None] = asyncio.Queue(
         maxsize=2 * len(encoders)
     )
     batches = chunked(rows, batch_size)
+    widths: set[int] = set()
 
     async def produce(encoder: _Encoder) -> None:
         for batch in batches:
-            vectors = await encoder.embed_array([text for _, text in batch])
+            call = encoder.embed_array([text for _, text in batch])
+            vectors = await _finish_if_cancelled(call)
+            _check_vectors(vectors, len(batch), widths)
             await results.put(([row_id for row_id, _ in batch], vectors))
+
+    producers = [asyncio.ensure_future(produce(encoder)) for encoder in encoders]
+
+    async def finish() -> None:
+        await asyncio.gather(*producers)
+        await results.put(None)
 
     async def consume() -> None:
         while (item := await results.get()) is not None:
@@ -276,22 +324,19 @@ async def _embed_and_write(
             await _write_embeddings(session, zip(ids, _as_bytes(vectors)))
             on_written(len(ids))
 
-    producers = [asyncio.ensure_future(produce(encoder)) for encoder in encoders]
-    producing = asyncio.gather(*producers)
-    consuming = asyncio.ensure_future(consume())
-    watched: set[asyncio.Future[Any]] = {producing, consuming}
+    tasks = [*producers, asyncio.ensure_future(finish())]
+    tasks.append(asyncio.ensure_future(consume()))
     try:
-        await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
-        if consuming.done():
-            consuming.result()  # Before the end it only stops by failing.
-        await producing
-        await results.put(None)
-        await consuming
+        # Returns once every task is done, or at the first failure, which is
+        # raised. Waiting on all of them means no task waits on a dead one.
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        for task in tasks:
+            if task.done():
+                task.result()
     finally:
-        tasks = [*producers, consuming]
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, producing, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _generate(
@@ -344,7 +389,15 @@ async def generate_embeddings(
         devices: Devices to load the model on, each taking batches in turn:
             names such as ``"cuda:0"``, or ``("all",)`` for every visible CUDA
             device. By default one device is selected automatically.
+
+    Raises:
+        ValueError: If devices are given together with a server URL, or a
+            client returns the wrong number of embeddings.
     """
+    if embedding_server_url and devices:
+        raise ValueError(
+            "Embedding devices cannot be chosen when a server does the embedding."
+        )
     logger.info("Discovering existing databases for embedding cache...")
     caches = _load_embedding_caches(discover_database_files())
 

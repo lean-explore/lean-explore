@@ -285,11 +285,31 @@ async def run_pipeline(
     Raises:
         RuntimeError: If informalization runs through OpenRouter but
             ``OPENROUTER_API_KEY`` is not set.
-        ValueError: If both ``parse_docs`` and ``update`` are set.
+        ValueError: If both ``parse_docs`` and ``update`` are set, or
+            embedding devices are given together with a server URL.
         ExtractionBusyError: If another run holds the extraction or the
             package sources.
     """
     steps = PipelineSteps(parse_docs, informalize, embeddings, index, update)
+    # Built first, so that invalid settings are refused before any step runs.
+    informalize_settings = InformalizeSettings(
+        model=informalize_model,
+        batch_size=informalize_batch_size,
+        max_concurrent=informalize_max_concurrent,
+        limit=informalize_limit,
+        provider=informalize_provider,
+        reasoning_effort=informalize_reasoning_effort,
+        group_size=informalize_group_size,
+        packages=tuple(informalize_packages),
+    )
+    embedding_settings = EmbeddingSettings(
+        model_name=embedding_model,
+        batch_size=embedding_batch_size,
+        limit=embedding_limit,
+        max_seq_length=embedding_max_seq_length,
+        server_url=embedding_server_url,
+        devices=tuple(embedding_devices),
+    )
     setup_logging(verbose)
     if informalize and informalize_provider == "openrouter":
         require_openrouter_key()
@@ -304,27 +324,7 @@ async def run_pipeline(
         await _create_database_schema(engine)
         await _run_source_steps(engine, extraction_path, steps, run_doc_gen4, fresh)
         await _run_steps(
-            engine,
-            extraction_path,
-            steps,
-            InformalizeSettings(
-                model=informalize_model,
-                batch_size=informalize_batch_size,
-                max_concurrent=informalize_max_concurrent,
-                limit=informalize_limit,
-                provider=informalize_provider,
-                reasoning_effort=informalize_reasoning_effort,
-                group_size=informalize_group_size,
-                packages=tuple(informalize_packages),
-            ),
-            EmbeddingSettings(
-                model_name=embedding_model,
-                batch_size=embedding_batch_size,
-                limit=embedding_limit,
-                max_seq_length=embedding_max_seq_length,
-                server_url=embedding_server_url,
-                devices=tuple(embedding_devices),
-            ),
+            engine, extraction_path, steps, informalize_settings, embedding_settings
         )
     finally:
         lock.close()

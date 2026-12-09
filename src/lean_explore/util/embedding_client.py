@@ -94,9 +94,12 @@ class EmbeddingClient:
         Returns:
             Array of shape (len(texts), dimension) and dtype float32.
         """
+        return np.asarray(await self._run(texts, is_query), dtype=np.float32)
+
+    async def _run(self, texts: list[str], is_query: bool) -> np.ndarray:
+        """Run the model in a worker thread, keeping the event loop free."""
         loop = asyncio.get_running_loop()
-        vectors = await loop.run_in_executor(None, self._encode, texts, is_query)
-        return np.asarray(vectors, dtype=np.float32)
+        return await loop.run_in_executor(None, self._encode, texts, is_query)
 
     async def embed(
         self, texts: list[str], is_query: bool = False
@@ -113,7 +116,7 @@ class EmbeddingClient:
         Returns:
             EmbeddingResponse with texts, embeddings, and model info
         """
-        vectors = await self.embed_array(texts, is_query)
+        vectors = await self._run(texts, is_query)
         return EmbeddingResponse(
             texts=texts,
             embeddings=vectors.tolist(),

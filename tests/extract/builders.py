@@ -160,8 +160,8 @@ def describe(name: str, *, pad: bool = False) -> str:
 
 
 def fake_vector(text: str) -> list[float]:
-    """Deterministic 4-dimensional embedding of a text."""
-    return [float(len(text)), 1.0, 2.0, 3.0]
+    """Deterministic 4-dimensional embedding, different for different texts."""
+    return [float(len(text)), float(sum(map(ord, text))), 2.0, 3.0]
 
 
 class FakeEmbeddingClient:
@@ -169,10 +169,12 @@ class FakeEmbeddingClient:
 
     model_name = "fake-embedding-model"
 
-    def __init__(self):
-        """Initialize with no recorded batches."""
+    def __init__(self, delay: float = 0):
+        """Initialize with no recorded batches; each request takes ``delay``."""
         self.batches: list[list[str]] = []
         self.init_kwargs: dict = {}
+        self.delay = delay
+        self.finished = 0
 
     async def embed(self, texts: list[str]) -> SimpleNamespace:
         """Return fake_vector() for each text."""
@@ -185,6 +187,7 @@ class FakeEmbeddingClient:
         Yields to the event loop first, as a real client does while the model
         runs, so that several clients take turns.
         """
-        await asyncio.sleep(0)
         self.batches.append(list(texts))
+        await asyncio.sleep(self.delay)
+        self.finished += 1
         return np.array([fake_vector(t) for t in texts], dtype=np.float32)
