@@ -55,6 +55,7 @@ async def _run_search(
     limit: int,
     rerank_top: int | None,
     packages: list[str] | None,
+    ranking: str | None = None,
 ) -> SearchResponse:
     """Log a search tool call and run the search on the backend.
 
@@ -65,13 +66,23 @@ async def _run_search(
         limit: Maximum number of results.
         rerank_top: Number of candidates to rerank with the cross-encoder.
         packages: Optional package filter.
+        ranking: Optional search style; None uses the backend's default.
 
     Returns:
         The search response from the backend.
     """
     logger.info("MCP search tool %s called; input omitted.", tool_name)
-    return await _get_backend(ctx).search(
-        query=query, limit=limit, rerank_top=rerank_top, packages=packages
+    backend = _get_backend(ctx)
+    if ranking is None:
+        return await backend.search(
+            query=query, limit=limit, rerank_top=rerank_top, packages=packages
+        )
+    return await backend.search(
+        query=query,
+        limit=limit,
+        rerank_top=rerank_top,
+        packages=packages,
+        ranking=ranking,
     )
 
 
@@ -115,6 +126,7 @@ async def search(
     limit: int = 10,
     rerank_top: int | None = 50,
     packages: list[str] | None = None,
+    ranking: str | None = None,
 ) -> SearchResponseDict:
     """Deprecated MCP compatibility tool returning full search results.
 
@@ -144,11 +156,17 @@ async def search(
             None to skip reranking. Defaults to 50. Only used with local backend.
         packages: Filter results to specific packages (e.g., ["Mathlib", "Std"]).
             Defaults to None (all packages).
+        ranking: Search style. "tree+jev" (a learned ranker, then a decision
+            model) is the most accurate where the server offers it; "tree",
+            "reranker" and "fusion" are faster. Defaults to None, the
+            server's choice.
 
     Returns:
         A dictionary containing the full search response with all fields.
     """
-    response = await _run_search(ctx, "search", query, limit, rerank_top, packages)
+    response = await _run_search(
+        ctx, "search", query, limit, rerank_top, packages, ranking
+    )
     return cast(SearchResponseDict, response.model_dump(exclude_none=True))
 
 
@@ -162,6 +180,7 @@ async def search_summary(
     limit: int = 10,
     rerank_top: int | None = 50,
     packages: list[str] | None = None,
+    ranking: str | None = None,
 ) -> SearchSummaryResponseDict:
     """Search Lean 4 declarations and return concise results (recommended first step).
 
@@ -191,12 +210,16 @@ async def search_summary(
             None to skip reranking. Defaults to 50. Only used with local backend.
         packages: Filter results to specific packages (e.g., ["Mathlib", "Std"]).
             Defaults to None (all packages).
+        ranking: Search style. "tree+jev" (a learned ranker, then a decision
+            model) is the most accurate where the server offers it; "tree",
+            "reranker" and "fusion" are faster. Defaults to None, the
+            server's choice.
 
     Returns:
         A dictionary containing slim search results with id, name, and description.
     """
     response = await _run_search(
-        ctx, "search_summary", query, limit, rerank_top, packages
+        ctx, "search_summary", query, limit, rerank_top, packages, ranking
     )
     summary_response = SearchSummaryResponse(
         query=response.query,

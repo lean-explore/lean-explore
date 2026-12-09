@@ -33,6 +33,7 @@ class ApiClient:
         limit: int = 20,
         rerank_top: int | None = None,  # Ignored for API (server handles reranking)
         packages: list[str] | None = None,
+        ranking: str | None = None,
     ) -> SearchResponse:
         """Search for Lean declarations via the API.
 
@@ -41,6 +42,8 @@ class ApiClient:
             limit: Maximum number of results to return.
             rerank_top: Ignored for API backend (included for interface consistency).
             packages: Filter results to specific packages (e.g., ["Mathlib"]).
+            ranking: Search style to ask the server for (e.g., "tree+jev");
+                None leaves the choice to the server.
 
         Returns:
             SearchResponse containing results and metadata.
@@ -54,6 +57,8 @@ class ApiClient:
         params: dict[str, str | int] = {"q": query, "limit": limit}
         if packages:
             params["packages"] = ",".join(packages)
+        if ranking:
+            params["ranking"] = ranking
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             response = await client.get(endpoint, params=params, headers=self._headers)

@@ -103,6 +103,7 @@ class SearchIndexes:
         self._bm25_spaced: bm25s.BM25 | None = None
         self._bm25_raw: bm25s.BM25 | None = None
         self._bm25_id_map: list[int] = []
+        self._faiss_position_of_id: dict[int, int] | None = None
 
         self._validate_paths()
 
@@ -177,16 +178,21 @@ class SearchIndexes:
         return scores_by_id
 
     def semantic_candidates(
-        self, query_embedding: list[float], k: int
+        self,
+        query_embedding: "list[float] | np.ndarray",
+        k: int,
+        nprobe: int | None = None,
     ) -> dict[int, float]:
         """Retrieve candidates by cosine similarity to informalization embeddings.
 
         Args:
             query_embedding: Embedding of the search query.
             k: Number of nearest neighbours to retrieve.
+            nprobe: Inverted lists to probe for this query, overriding the
+                index's setting; FAISS_PROBE_ALL (0) makes the search exact.
 
         Returns:
-            Map of declaration id to similarity score.
+            Map of declaration id to similarity score, best first.
         """
         import faiss
 
@@ -195,7 +201,8 @@ class SearchIndexes:
 
         index = self.faiss_index
         if hasattr(index, "nprobe"):
-            index.nprobe = self.faiss_nprobe or getattr(index, "nlist")
+            probe = self.faiss_nprobe if nprobe is None else nprobe
+            index.nprobe = probe or getattr(index, "nlist")
         similarities, positions = index.search(query_vector, k)
 
         id_map = self.faiss_id_map
@@ -210,3 +217,35 @@ class SearchIndexes:
 
         logger.info("FAISS informal: %d candidates", len(scores_by_id))
         return scores_by_id
+
+    def semantic_vectors(self, declaration_ids: list[int]) -> np.ndarray:
+        """The stored informalization embeddings of these declarations.
+
+        Declarations without an embedding get a zero vector.
+
+        Args:
+            declaration_ids: Declaration ids.
+
+        Returns:
+            A float32 array with one row per id.
+        """
+        import faiss
+
+        index = self.faiss_index
+        if self._faiss_position_of_id is None:
+            position_of_id: dict[int, int] = {}
+            for position, declaration_id in enumerate(self.faiss_id_map):
+                position_of_id.setdefault(declaration_id, position)
+            self._faiss_position_of_id = position_of_id
+            ivf = faiss.try_extract_index_ivf(index)
+            if ivf is not None:
+                ivf.make_direct_map()
+        positions = np.array(
+            [self._faiss_position_of_id.get(i, -1) for i in declaration_ids],
+            dtype=np.int64,
+        )
+        vectors = np.zeros((len(declaration_ids), index.d), dtype=np.float32)
+        known = positions >= 0
+        if known.any():
+            vectors[known] = index.reconstruct_batch(positions[known])
+        return vectors

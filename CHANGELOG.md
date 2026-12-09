@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Search styles: `fusion`, `reranker` (the default, unchanged), `tree`,
+  `tree+reranker` and `tree+jev`, chosen per search with a `ranking` argument
+  on `SearchEngine.search`, `Service.search`, the MCP search tools, the API
+  client and the CLI (`--ranking`), or by default with `LEAN_EXPLORE_RANKING`.
+  A requested style that cannot run is an error; a default that cannot run
+  falls back with a warning. See `docs/search-styles.md`.
+- The tree styles rank every candidate of three retrieval channels (name BM25,
+  exact embedding search, and BM25 over names, docstrings and source) with a
+  LightGBM model; the `tree` extra installs LightGBM.
+- `tree+jev` lets the Jev decision model, reached through OpenRouter with zero
+  data retention, reorder the first 20 results, keeping the tree order on any
+  failure, after a two-second timeout, or while its circuit breaker is open.
+- The extraction pipeline builds a text index beside the FAISS and BM25
+  indices.
+- Package filters accept the old names PhysLean and HepLean (now Physlib) and
+  `lean4` (Init, Std and Lean).
+- Search traces record the style and the time spent in each stage.
 - Informalization can send its requests through the OpenRouter API, the Codex
   command-line tool or the Claude Code command-line tool
   (`--informalize-provider`, `--informalize-reasoning-effort`).

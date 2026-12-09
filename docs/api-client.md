@@ -52,6 +52,7 @@ async def search(
     limit: int = 20,
     rerank_top: int | None = None,
     packages: list[str] | None = None,
+    ranking: str | None = None,
 ) -> SearchResponse
 ```
 
@@ -60,6 +61,7 @@ async def search(
 | `query` | *required* | Declaration name or natural-language text. |
 | `limit` | `20` | Maximum results to return. |
 | `rerank_top` | `None` | Ignored by the API backend (reranking is server-side). Accepted for interface parity with the local `Service`. |
+| `ranking` | `None` | [Search style](./search-styles.md) to ask the server for, e.g. `"tree+jev"`. `None` leaves the choice to the server, which may offer only some styles. |
 | `packages` | `None` | Filter by package, e.g., `["Mathlib", "Std"]`. |
 
 Returns a [`SearchResponse`](./data-models.md#searchresponse) with `query`,
