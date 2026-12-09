@@ -78,8 +78,9 @@ def declarations_fingerprint(
 ) -> str:
     """A fingerprint of the declarations an index was built from.
 
-    It covers every declaration's id, name and module and the lengths of its
-    source, description and docstring, so it changes when declarations are
+    It covers every declaration's id, name and module and the lengths in UTF-8
+    bytes of its source, description and docstring, so it changes when
+    declarations are
     added, removed, renamed or moved, and when their text changes length. It
     can be recomputed from the database in about a second without reading it
     into Python (see SearchEngine).
@@ -102,7 +103,11 @@ def declarations_fingerprint(
 
 
 def _length(text: str | None) -> int | None:
-    return None if text is None else len(text)
+    """Length in UTF-8 bytes, as SQL's length of the text cast to a blob.
+
+    Bytes rather than characters: SQLite's character count stops at a NUL.
+    """
+    return None if text is None else len(text.encode("utf-8", "surrogatepass"))
 
 
 def tokens(text: str) -> list[str]:

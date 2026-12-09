@@ -384,15 +384,18 @@ class TestTextIndex:
     def test_records_which_database_it_fits(self, text_index, search_data):
         """The fingerprint covers ids, names, modules and text lengths."""
 
+        def size(text):
+            return None if text is None else len(text.encode())
+
         def fingerprint(rows):
             return declarations_fingerprint(
                 (
                     r.id,
                     r.name,
                     r.module,
-                    len(r.source_text) if r.source_text is not None else None,
-                    len(r.informalization) if r.informalization is not None else None,
-                    len(r.docstring) if r.docstring is not None else None,
+                    size(r.source_text),
+                    size(r.informalization),
+                    size(r.docstring),
                 )
                 for r in rows
             )
@@ -765,6 +768,50 @@ class TestStyleResolution:
             assert "another database" in engine.unavailable(get_style("tree"))
         finally:
             await engine.engine.dispose()
+
+    async def test_fingerprint_agrees_on_unusual_text(self, tmp_path):
+        """The index and the database agree on NULs, non-ASCII text and NULLs."""
+        from sqlalchemy.ext.asyncio import create_async_engine
+
+        from lean_explore.extract.index import build_text_index as extract_index
+        from lean_explore.models import Base
+
+        database = tmp_path / "lean_explore.db"
+        sync = create_engine(f"sqlite:///{database}")
+        Base.metadata.create_all(sync)
+        with Session(sync) as session:
+            session.add_all(
+                [
+                    Declaration(
+                        id=1,
+                        name="A.nul",
+                        module="A.B",
+                        source_text="theorem A.nul : True := trivial",
+                        source_link="https://example.org/a",
+                        informalization="**Nul.** before\x00after",
+                    ),
+                    Declaration(
+                        id=2,
+                        name="A.unicode",
+                        module="A.B",
+                        source_text="theorem A.unicode : ∀ x : ℕ, x = x := rfl",
+                        source_link="https://example.org/b",
+                        docstring="ℕ ≤ ℝ, 𝔸",
+                        informalization=None,
+                    ),
+                ]
+            )
+            session.commit()
+        sync.dispose()
+        url = f"sqlite+aiosqlite:///{database}"
+        async_engine = create_async_engine(url)
+        await extract_index(async_engine, output_directory=tmp_path)
+        await async_engine.dispose()
+        engine = SearchEngine.__new__(SearchEngine)
+        engine.db_url = url
+
+        recorded = TextIndex(tmp_path / "text_index").fingerprint
+        assert recorded == engine._database_fingerprint()
 
     def _broken(self, tree_files, tmp_path, what) -> dict:
         """Engine options with one of the tree's files unusable."""

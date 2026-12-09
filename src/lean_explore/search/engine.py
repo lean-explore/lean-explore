@@ -27,7 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import LargeBinary, cast, create_engine, func, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
@@ -317,9 +317,9 @@ class SearchEngine:
                         Declaration.id,
                         Declaration.name,
                         Declaration.module,
-                        func.length(Declaration.source_text),
-                        func.length(Declaration.informalization),
-                        func.length(Declaration.docstring),
+                        func.length(cast(Declaration.source_text, LargeBinary)),
+                        func.length(cast(Declaration.informalization, LargeBinary)),
+                        func.length(cast(Declaration.docstring, LargeBinary)),
                     ).order_by(Declaration.id)
                 )
                 return declarations_fingerprint(
@@ -332,7 +332,7 @@ class SearchEngine:
         """Why the text index does not fit the database, or None if it does.
 
         The text index records a fingerprint of the declarations it was built
-        from: their ids, names, modules and text lengths. It is compared with
+        from: their ids, names, modules and text lengths in bytes. It is compared with
         the database's once per engine; that reads a few columns of every
         declaration (about a second for 400,000) and loads no index.
         """
