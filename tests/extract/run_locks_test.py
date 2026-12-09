@@ -119,3 +119,30 @@ async def test_index_build_takes_the_extraction_alone(
     )
 
     assert recorded_steps[0][0] == ("shared" if shared else "alone")
+
+
+@pytest.mark.parametrize("embeddings", [True, False])
+async def test_embedding_runs_hold_the_embeddings(
+    tmp_path, recorded_steps, monkeypatch, embeddings
+):
+    """A run that embeds keeps another from embedding the same extraction."""
+    from lean_explore.extract.lock import ExtractionBusyError, embeddings_lock
+
+    async def informalize_step(engine, settings):
+        try:
+            with embeddings_lock(tmp_path):
+                recorded_steps.append(("free", (), {}))
+        except ExtractionBusyError:
+            recorded_steps.append(("held", (), {}))
+
+    monkeypatch.setattr(pipeline, "_run_informalize_step", informalize_step)
+    await run_pipeline(
+        database_url=database_url_for(tmp_path),
+        extraction_path=tmp_path,
+        parse_docs=False,
+        informalize=True,
+        embeddings=embeddings,
+        index=False,
+    )
+
+    assert recorded_steps[0][0] == ("held" if embeddings else "free")

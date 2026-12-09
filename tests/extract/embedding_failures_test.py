@@ -14,7 +14,17 @@ from tests.extract.builders import (
     FakeEmbeddingClient,
     embed_new_database,
     informalized,
+    make_declaration,
 )
+
+
+async def _wait_until(condition, run: asyncio.Future) -> None:
+    """Wait for a condition to hold while the run goes on; fail if it ends."""
+    while not condition():
+        if run.done():
+            run.result()  # Raises what ended the run.
+            raise AssertionError("The run ended first")
+        await asyncio.sleep(0.01)
 
 
 class TestFailures:
@@ -134,8 +144,7 @@ class TestFailures:
         """No model call is still running once a cancelled run has ended."""
         embedders.delays = [0.3]
         run = asyncio.ensure_future(embed_new_database(tmp_path, informalized("A")))
-        while not (embedders and embedders[0].batches):
-            await asyncio.sleep(0.01)
+        await _wait_until(lambda: embedders and embedders[0].batches, run)
 
         run.cancel()
         await asyncio.sleep(0.01)
@@ -161,3 +170,58 @@ class TestFailures:
                 embed_new_database(tmp_path, informalized(*"ABC"), batch_size=1),
                 timeout=5,
             )
+
+    async def test_a_model_of_no_size_is_refused(
+        self, tmp_path, previous_runs, monkeypatch
+    ):
+        """A faulty server that returns empty embeddings writes nothing."""
+
+        class Empty(FakeEmbeddingClient):
+            async def embedding_dimension(self):
+                return 0
+
+        monkeypatch.setattr(embeddings, "EmbeddingClient", lambda **kwargs: Empty())
+
+        with pytest.raises(ValueError, match="0 values"):
+            await embed_new_database(tmp_path, informalized("A"))
+
+    async def test_regenerating_beyond_the_limit_is_refused(
+        self, tmp_path, previous_runs, embedder
+    ):
+        """A limited run does not regenerate a whole database of another size."""
+        declarations = [
+            make_declaration("Old1", informalization="Old 1.", embedding=[1.0, 2.0]),
+            make_declaration("Old2", informalization="Old 2.", embedding=[1.0, 2.0]),
+            *informalized("New"),
+        ]
+
+        with pytest.raises(ValueError, match="limit of 1"):
+            await embed_new_database(tmp_path, declarations, limit=1)
+
+        assert embedder.batches == []
+
+    async def test_cancelling_while_the_size_is_read_waits_for_it(
+        self, tmp_path, previous_runs, monkeypatch
+    ):
+        """The request for the model's size is not left running."""
+        client = FakeEmbeddingClient()
+        reading: list[str] = []
+
+        async def embedding_dimension():
+            reading.append("started")
+            await asyncio.sleep(0.2)
+            reading.append("ended")
+            return 4
+
+        client.embedding_dimension = embedding_dimension
+        monkeypatch.setattr(embeddings, "EmbeddingClient", lambda **kwargs: client)
+        run = asyncio.ensure_future(embed_new_database(tmp_path, informalized("A")))
+        await _wait_until(lambda: reading, run)
+
+        run.cancel()
+        await asyncio.sleep(0.01)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+
+        assert reading == ["started", "ended"]

@@ -22,7 +22,11 @@ async def finish_if_cancelled(call: Awaitable[T]) -> T:
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        await asyncio.wait({task})
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                pass  # Cancelled again: the call still has to end.
         if not task.cancelled():
             task.exception()  # Retrieved, so that asyncio does not report it.
         raise

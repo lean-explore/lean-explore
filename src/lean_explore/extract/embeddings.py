@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Protocol, cast
 
 import numpy as np
-from sqlalchemy import LargeBinary, Table, bindparam, func, select, update
+from sqlalchemy import LargeBinary, Table, bindparam, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from lean_explore.extract._cache import (
@@ -31,6 +31,12 @@ from lean_explore.extract._cache import (
     discover_database_files,
     load_cache_from_databases,
     split_cache_hits,
+)
+from lean_explore.extract._stored_embeddings import (
+    PendingRow,
+    clear_unembeddable,
+    rows_of_another_size,
+    stored_sizes,
 )
 from lean_explore.extract._tasks import cancel_and_wait, finish_if_cancelled, supervise
 from lean_explore.extract.progress import RateColumn, create_progress
@@ -41,9 +47,6 @@ from lean_explore.util.device import cuda_devices
 __all__ = ["EmbeddingCaches", "RateColumn", "generate_embeddings"]
 
 logger = logging.getLogger(__name__)
-
-PendingRow = tuple[int, str]
-"""A declaration's id and the informalization to embed."""
 
 CACHE_WRITE_ROWS = 10_000
 """Cached embeddings written per transaction."""
@@ -168,26 +171,6 @@ async def _rows_needing_embeddings(
         statement = statement.limit(limit)
     result = await session.execute(statement)
     return [(row_id, text) for row_id, text in result if text]
-
-
-async def _stored_sizes(session: AsyncSession) -> set[int]:
-    """Return the sizes, in bytes, of the embeddings already stored."""
-    column = _DECLARATIONS.c.informalization_embedding
-    result = await session.execute(
-        select(func.length(column)).where(column.isnot(None)).distinct()
-    )
-    return set(result.scalars())
-
-
-async def _rows_of_another_size(session: AsyncSession, size: int) -> list[PendingRow]:
-    """Read the declarations whose stored embedding is not ``size`` bytes long."""
-    column = _DECLARATIONS.c.informalization_embedding
-    statement = select(_DECLARATIONS.c.id, _DECLARATIONS.c.informalization).where(
-        _DECLARATIONS.c.informalization.isnot(None),
-        column.isnot(None),
-        func.length(column) != size,
-    )
-    return [(row_id, text) for row_id, text in await session.execute(statement) if text]
 
 
 async def _write_embeddings(
@@ -373,24 +356,42 @@ def _check_settings(
         raise ValueError(f"The batch size must be at least 1, not {batch_size}")
 
 
-async def _split_by_size(
-    session: AsyncSession, hits: list[CacheHit], dimension: int
-) -> tuple[list[CacheHit], list[PendingRow]]:
-    """Find the embeddings that are not of the model's size.
+async def _store_usable_cache_hits(
+    session: AsyncSession,
+    hits: list[CacheHit],
+    remaining: list[PendingRow],
+    encoder: _Encoder,
+    limit: int | None,
+) -> tuple[list[PendingRow], int]:
+    """Store the cache hits of the model's size; return what must be generated.
 
     Args:
         session: Async database session
         hits: Embeddings found in the cache.
-        dimension: Number of values in each of the model's embeddings.
+        remaining: Declarations without an embedding in the cache.
+        encoder: A client for the model, asked for its embedding size.
+        limit: Maximum number of declarations to embed (None for all).
 
     Returns:
-        The cache hits of the model's size, and the declarations to embed
-        again: those whose cached or stored embedding has another size.
+        The declarations to embed, which include those whose cached or stored
+        embedding is of another size, and the model's embedding size.
+
+    Raises:
+        ValueError: If the model reports no size, or the embeddings to
+            generate again would exceed the limit.
     """
+    dimension = await finish_if_cancelled(encoder.embedding_dimension())
+    if dimension < 1:
+        raise ValueError(f"The model reports embeddings of {dimension} values")
     size = 4 * dimension  # float32 values
     usable = [hit for hit in hits if len(hit[1]) == size]
     resized = [row for row, data in hits if len(data) != size]
-    resized += await _rows_of_another_size(session, size)
+    resized += await rows_of_another_size(session, size)
+    if limit and len(remaining) + len(resized) > limit:
+        raise ValueError(
+            f"{len(resized)} embeddings are not of the model's size and must be "
+            f"generated again, which exceeds the limit of {limit}; run without one"
+        )
     if resized:
         logger.warning(
             "%d embeddings are not of the model's size (%d values) "
@@ -398,7 +399,10 @@ async def _split_by_size(
             len(resized),
             dimension,
         )
-    return usable, resized
+    await clear_unembeddable(session, size)
+    await _write_cache_hits(session, usable)
+    logger.info("Applied %d embeddings from the cache", len(usable))
+    return [*remaining, *resized], dimension
 
 
 async def generate_embeddings(
@@ -428,8 +432,9 @@ async def generate_embeddings(
             device. By default one device is selected automatically.
 
     Raises:
-        ValueError: If devices are given together with a server URL, or a
-            client returns the wrong number of embeddings.
+        ValueError: If the settings are invalid, the model reports no size or
+            returns the wrong number or size of embeddings, or embeddings of
+            another size would have to be generated beyond ``limit``.
     """
     _check_settings(embedding_server_url, devices, batch_size)
     logger.info("Discovering existing databases for embedding cache...")
@@ -445,8 +450,9 @@ async def generate_embeddings(
             len(rows),
             len(hits),
         )
-        sizes = {len(data) for _, data in hits} | await _stored_sizes(session)
-        if not remaining and len(sizes) <= 1:
+        sizes = {len(data) for _, data in hits} | await stored_sizes(session)
+        readable = all(size > 0 and size % 4 == 0 for size in sizes)
+        if not remaining and len(sizes) <= 1 and readable:
             # Nothing to generate, and the sizes agree: no model is needed.
             await _write_cache_hits(session, hits)
             logger.info("No embeddings to generate")
@@ -455,14 +461,11 @@ async def generate_embeddings(
         encoders = _create_encoders(
             model_name, max_seq_length, embedding_server_url, devices
         )
-        dimension = await encoders[0].embedding_dimension()
-        usable, resized = await _split_by_size(session, hits, dimension)
-        await _write_cache_hits(session, usable)
-        remaining += resized
+        remaining, dimension = await _store_usable_cache_hits(
+            session, hits, remaining, encoders[0], limit
+        )
         logger.info(
-            "Applied %d embeddings from the cache; generating %d with %s on %d "
-            "device(s)",
-            len(usable),
+            "Generating %d embeddings with %s on %d device(s)",
             len(remaining),
             encoders[0].model_name,
             len(encoders),

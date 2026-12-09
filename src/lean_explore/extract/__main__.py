@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from lean_explore.extract.lock import (
     ExtractionBusyError,
+    embeddings_lock,
     extraction_lock,
     sources_lock,
 )
@@ -321,6 +322,8 @@ async def run_pipeline(
     try:
         alone = update or index
         lock.enter_context(extraction_lock(extraction_path, exclusive=alone))
+        if embeddings:
+            lock.enter_context(embeddings_lock(extraction_path))
         await _create_database_schema(engine)
         await _run_source_steps(engine, extraction_path, steps, run_doc_gen4, fresh)
         await _run_steps(

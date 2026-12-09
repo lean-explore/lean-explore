@@ -13,12 +13,15 @@ import pytest
 from lean_explore.extract import embeddings
 from lean_explore.extract.embeddings import (
     _load_embedding_caches,
+    generate_embeddings,
 )
 from tests.extract.builders import (
     FakeEmbeddingClient,
+    create_database,
     embed_new_database,
     fake_vector,
     informalized,
+    load_by_name,
     make_declaration,
     write_database,
 )
@@ -287,6 +290,43 @@ class TestSizes:
             fake_vector("Done.")
         )
         assert stored["Kept"].informalization_embedding == pytest.approx(CACHED_VECTOR)
+
+    async def test_unreadable_stored_embedding_is_regenerated(
+        self, tmp_path, previous_runs, embedder
+    ):
+        """Stored data that is not float32 values is replaced, even alone."""
+        path = tmp_path / "run" / "lean_explore.db"
+        engine = await create_database(path, informalized("Done"))
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute(
+                "UPDATE declarations SET informalization_embedding = ?", (b"abc",)
+            )
+            connection.commit()
+
+        await generate_embeddings(engine, model_name="test-model")
+        stored = await load_by_name(engine)
+        await engine.dispose()
+
+        assert embedder.batches == [["About Done."]]
+        assert stored["Done"].informalization_embedding == pytest.approx(
+            fake_vector("About Done.")
+        )
+
+    async def test_embedding_without_text_of_another_size_is_removed(
+        self, tmp_path, previous_runs, embedder
+    ):
+        """It cannot be generated again, and the index would read it."""
+        declarations = [
+            make_declaration("Bare", embedding=[7.0, 8.0]),
+            *informalized("New"),
+        ]
+
+        stored = await embed_new_database(tmp_path, declarations)
+
+        assert stored["Bare"].informalization_embedding is None
+        assert stored["New"].informalization_embedding == pytest.approx(
+            fake_vector("About New.")
+        )
 
 
 class TestDevices:
