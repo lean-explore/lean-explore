@@ -68,6 +68,20 @@ class TestPackageConfig:
         for config in PACKAGE_REGISTRY.values():
             assert set(config.depends_on) <= set(PACKAGE_REGISTRY)
 
+    def test_module_prefixes_do_not_overlap(self):
+        """No module could belong to two packages."""
+        owners = [
+            (prefix, name)
+            for name, config in PACKAGE_REGISTRY.items()
+            for prefix in config.module_prefixes
+        ]
+        for prefix, name in owners:
+            for other_prefix, other in owners:
+                if other != name:
+                    assert not PackageConfig(
+                        name=other, git_url="u", module_prefixes=[other_prefix]
+                    ).should_include_module(prefix), (prefix, other_prefix)
+
     def test_physlean_uses_upstream_module_roots(self):
         """PhysLean filters on the upstream module roots, without its scripts."""
         assert PACKAGE_REGISTRY["physlean"].module_prefixes == [

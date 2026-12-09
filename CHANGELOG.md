@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Nine more packages are extracted: Aesop, Qq and Plausible; Iris; Foundation;
+  QECLean; and CompPoly, VCVio and ArkLib.
 - Informalization can send its requests through the OpenRouter API, the Codex
   command-line tool or the Claude Code command-line tool
   (`--informalize-provider`, `--informalize-reasoning-effort`).

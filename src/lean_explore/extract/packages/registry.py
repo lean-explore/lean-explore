@@ -86,6 +86,83 @@ PACKAGE_REGISTRY: dict[str, PackageConfig] = {
         depends_on=["mathlib"],
         extraction=ExtractionMethod.SOURCE,
     ),
+    "aesop": PackageConfig(
+        name="aesop",
+        git_url="https://github.com/leanprover-community/aesop",
+        module_prefixes=["Aesop"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["batteries"],
+        extraction=ExtractionMethod.SOURCE,
+    ),
+    "qq": PackageConfig(
+        name="qq",
+        git_url="https://github.com/leanprover-community/quote4",
+        module_prefixes=["Qq"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["lean"],
+        extraction=ExtractionMethod.SOURCE,
+    ),
+    "plausible": PackageConfig(
+        name="plausible",
+        git_url="https://github.com/leanprover-community/plausible",
+        module_prefixes=["Plausible"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["lean"],
+        extraction=ExtractionMethod.SOURCE,
+    ),
+    # The repository holds several Lake projects; Iris itself is in Iris/.
+    "iris": PackageConfig(
+        name="iris",
+        git_url="https://github.com/leanprover-community/iris-lean",
+        module_prefixes=["Iris"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["qq", "batteries"],
+        extraction=ExtractionMethod.SOURCE,
+        source_subdirectory="Iris",
+    ),
+    "foundation": PackageConfig(
+        name="foundation",
+        git_url="https://github.com/FormalizedFormalLogic/Foundation",
+        module_prefixes=["Foundation"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["mathlib"],
+        extraction=ExtractionMethod.SOURCE,
+    ),
+    "qeclean": PackageConfig(
+        name="qeclean",
+        git_url="https://github.com/QECLean/QECLean",
+        module_prefixes=["QEC"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["mathlib"],
+        extraction=ExtractionMethod.SOURCE,
+    ),
+    "comppoly": PackageConfig(
+        name="comppoly",
+        git_url="https://github.com/Verified-zkEVM/CompPoly",
+        module_prefixes=["CompPoly"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["mathlib"],
+        extraction=ExtractionMethod.SOURCE,
+    ),
+    # Its libraries for lattice and hash-based schemes, and its additions to
+    # Mathlib, are separate module roots. PolyFun and QuantumFoundations,
+    # which it also requires, are not registered.
+    "vcvio": PackageConfig(
+        name="vcvio",
+        git_url="https://github.com/Verified-zkEVM/VCVio",
+        module_prefixes=["VCVio", "HashSig", "LatticeCrypto", "ToMathlib"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["mathlib"],
+        extraction=ExtractionMethod.SOURCE,
+    ),
+    "arklib": PackageConfig(
+        name="arklib",
+        git_url="https://github.com/Verified-zkEVM/ArkLib",
+        module_prefixes=["ArkLib"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["mathlib", "vcvio", "comppoly"],
+        extraction=ExtractionMethod.SOURCE,
+    ),
 }
 
 
