@@ -339,6 +339,15 @@ class TestTextIndex:
         assert text_index.static[position, 5] == pytest.approx(math.log1p(4))
         assert text_index.packages[text_index.package_codes[position]] == "Init"
 
+    def test_records_which_database_it_fits(self, text_index, search_data):
+        """The index stores a digest of its declaration ids."""
+        from lean_explore.search.text_index import ids_digest
+
+        ids = [row.id for row in _rows(search_data)]
+        assert text_index.ids_digest == ids_digest(ids)
+        assert ids_digest(reversed(ids)) == ids_digest(ids)
+        assert ids_digest(ids[:-1]) != ids_digest(ids)
+
     def test_rejects_other_formats(self, tree_files, tmp_path):
         """An index written by another version is refused."""
         import shutil
@@ -566,6 +575,21 @@ class TestStyleResolution:
         engine = _engine(search_data, tree_model_path=tmp_path / "missing.txt")
         try:
             with pytest.raises(SearchStyleError, match="cannot run"):
+                await engine.search("Nat.add", bm25_k=20, ranking="tree")
+        finally:
+            await engine.engine.dispose()
+
+    async def test_text_index_of_another_database(
+        self, search_data, tree_files, tmp_path
+    ):
+        """A text index built from other declarations cannot run the tree."""
+        build_text_index(_rows(search_data)[:-1], tmp_path / "text_index")
+        engine = _engine(
+            search_data, tree_files, text_index_path=tmp_path / "text_index"
+        )
+        try:
+            assert "another database" in engine.unavailable(get_style("tree"))
+            with pytest.raises(SearchStyleError, match="another database"):
                 await engine.search("Nat.add", bm25_k=20, ranking="tree")
         finally:
             await engine.engine.dispose()

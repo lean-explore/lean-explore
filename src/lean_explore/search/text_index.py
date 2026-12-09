@@ -16,6 +16,7 @@ The tokenization and the BM25 constants are those the tree ranker was trained
 with; changing them needs a retrained ranker.
 """
 
+import hashlib
 import json
 import logging
 import math
@@ -68,6 +69,12 @@ STATIC_COLUMNS = (
     "kind",
     "log_dependents",
 )
+
+
+def ids_digest(declaration_ids: Iterable[int]) -> str:
+    """A digest of a set of declaration ids, to tell which database an index fits."""
+    ids = np.unique(np.fromiter(declaration_ids, dtype=np.int64))
+    return hashlib.sha256(ids.tobytes()).hexdigest()
 
 
 def tokens(text: str) -> list[str]:
@@ -260,6 +267,7 @@ def build_text_index(rows: Sequence[DeclarationText], output: Path) -> None:
                 "b": B,
                 "name_weight": NAME_WEIGHT,
                 "source_chars": SOURCE_CHARS,
+                "declaration_ids_digest": ids_digest(r.id for r in rows),
             }
         )
     )
@@ -291,6 +299,7 @@ class TextIndex:
                 f"this version of lean-explore reads format {FORMAT_VERSION}."
             )
         self.directory = directory
+        self.ids_digest: str | None = meta.get("declaration_ids_digest")
         self.declaration_ids = np.load(directory / "declaration_ids.npy")
         self.position_of_id = {
             int(declaration_id): position
