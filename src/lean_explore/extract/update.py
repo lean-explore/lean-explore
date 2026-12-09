@@ -74,6 +74,7 @@ INDEX_FILES = (
     "bm25_ids_map.json",
     "bm25_name_raw",
     "bm25_name_spaced",
+    "text_index",
 )
 """The search indices of an extraction, which refer to declarations by id."""
 
