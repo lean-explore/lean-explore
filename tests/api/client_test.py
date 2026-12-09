@@ -110,6 +110,13 @@ class TestApiClientSearch:
         params = dict(api["requests"][0].url.params)
         assert params == {"q": "q", "limit": "5", "packages": "Mathlib,Batteries"}
 
+    async def test_search_sends_search_style(self, api):
+        """A search style is sent as the ranking parameter."""
+        api["handler"] = lambda request: httpx.Response(200, json={"results": []})
+        await ApiClient().search("q", ranking="tree+jev")
+
+        assert api["requests"][0].url.params["ranking"] == "tree+jev"
+
     async def test_search_empty_packages_omitted(self, api):
         """An empty package list sends no packages parameter."""
         api["handler"] = lambda request: httpx.Response(200, json={"results": []})

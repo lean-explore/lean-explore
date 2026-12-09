@@ -3,6 +3,7 @@
 This module creates:
 1. FAISS IVF index for semantic search from embeddings
 2. BM25 indices for lexical search on declaration names
+3. The text index (BM25 over declaration text, and what the tree ranker reads)
 
 IVF (Inverted File) uses k-means clustering for efficient approximate
 nearest neighbor search with controllable recall.
@@ -330,3 +331,61 @@ async def build_bm25_indices(
     _write_ids_map(ids_map_path, declaration_ids)
     logger.info("Saved BM25 ID mapping to %s", ids_map_path)
     logger.info("All BM25 indices built successfully")
+
+
+# --- Text index ---
+
+
+async def build_text_index(
+    engine: AsyncEngine,
+    output_directory: Path | None = None,
+) -> None:
+    """Build the text index that the tree search styles read.
+
+    BM25 over declaration names, docstrings and source, plus the token sets
+    and attributes of every declaration (see lean_explore.search.text_index).
+
+    Args:
+        engine: Async database engine (URL extracted for sync access).
+        output_directory: Directory to save the index in. Defaults to the
+            active data path.
+    """
+    from lean_explore.search.text_index import (
+        TEXT_INDEX_DIRNAME,
+        DeclarationText,
+    )
+    from lean_explore.search.text_index import (
+        build_text_index as write_text_index,
+    )
+
+    output_directory = _resolve_output_directory(output_directory)
+    sync_engine = _create_sync_engine(engine)
+    with Session(sync_engine) as session:
+        rows = [
+            DeclarationText(
+                id=row.id,
+                name=row.name or "",
+                module=row.module,
+                docstring=row.docstring,
+                source_text=row.source_text,
+                informalization=row.informalization,
+                dependencies=row.dependencies,
+            )
+            for row in session.execute(
+                select(
+                    Declaration.id,
+                    Declaration.name,
+                    Declaration.module,
+                    Declaration.docstring,
+                    Declaration.source_text,
+                    Declaration.informalization,
+                    Declaration.dependencies,
+                ).order_by(Declaration.id)
+            ).all()
+        ]
+    sync_engine.dispose()
+    if not rows:
+        logger.warning("No declarations found for the text index")
+        return
+    write_text_index(rows, output_directory / TEXT_INDEX_DIRNAME)
+    logger.info("Saved the text index to %s", output_directory / TEXT_INDEX_DIRNAME)

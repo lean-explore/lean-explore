@@ -473,15 +473,17 @@ class TestSteps:
             "embedding_server_url": "http://s",
         }
 
-    async def test_index_step_builds_faiss_then_bm25(self, monkeypatch, tmp_path):
-        """Both indices are written into the extraction directory."""
+    async def test_index_step_builds_faiss_bm25_and_text(self, monkeypatch, tmp_path):
+        """Every index is written into the extraction directory."""
         from lean_explore.extract import index
 
         calls: list = []
         monkeypatch.setattr(index, "build_faiss_indices", _recorder(calls, "faiss"))
         monkeypatch.setattr(index, "build_bm25_indices", _recorder(calls, "bm25"))
+        monkeypatch.setattr(index, "build_text_index", _recorder(calls, "text"))
         await pipeline._run_index_step("engine", tmp_path)
         assert calls == [
             ("faiss", ("engine",), {"output_directory": tmp_path}),
             ("bm25", ("engine",), {"output_directory": tmp_path}),
+            ("text", ("engine",), {"output_directory": tmp_path}),
         ]

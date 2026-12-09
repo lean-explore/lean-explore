@@ -184,7 +184,7 @@ async def test_id_of_a_deleted_declaration_is_not_given_out_again(
 
 def _write_indices(directory) -> None:
     for name in update.INDEX_FILES:
-        if name.startswith("bm25_name"):
+        if name.startswith("bm25_name") or name == "text_index":
             (directory / name).mkdir()
             (directory / name / "data.npy").write_text("x")
         else:

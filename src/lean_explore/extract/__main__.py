@@ -144,17 +144,22 @@ async def _run_embeddings_step(
 
 
 async def _run_index_step(engine: AsyncEngine, extraction_path: Path) -> None:
-    """Build search indices (FAISS and BM25).
+    """Build search indices (FAISS, BM25 over names, and the text index).
 
     Args:
         engine: SQLAlchemy async engine instance.
         extraction_path: Directory to save indices (same as database location).
     """
-    from lean_explore.extract.index import build_bm25_indices, build_faiss_indices
+    from lean_explore.extract.index import (
+        build_bm25_indices,
+        build_faiss_indices,
+        build_text_index,
+    )
 
     logger.info("Step 4: Building search indices...")
     await build_faiss_indices(engine, output_directory=extraction_path)
     await build_bm25_indices(engine, output_directory=extraction_path)
+    await build_text_index(engine, output_directory=extraction_path)
     logger.info("Index building complete")
 
 
