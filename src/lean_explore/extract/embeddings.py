@@ -3,17 +3,27 @@
 Reads declarations from the database and generates informalization embeddings
 for semantic search. Embeddings from previous extraction databases are reused
 first (keyed by informalization text); only the misses are generated.
+
+Only each declaration's id and informalization are read, and embeddings are
+written in bulk as the float32 bytes the model produced. While one batch is
+written, the next is being embedded, on every device given at once.
+
+All embeddings in a database must have one size for the index to be built.
+When they would not, the model's size decides, and embeddings of another size,
+cached or stored by an earlier run, are generated again.
 """
 
+import asyncio
 import logging
 import sqlite3
-import struct
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol, cast
 
-from sqlalchemy import select
+import numpy as np
+from sqlalchemy import LargeBinary, Table, bindparam, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from lean_explore.extract._cache import (
@@ -22,13 +32,50 @@ from lean_explore.extract._cache import (
     load_cache_from_databases,
     split_cache_hits,
 )
+from lean_explore.extract._stored_embeddings import (
+    PendingRow,
+    clear_unembeddable,
+    rows_of_another_size,
+    stored_sizes,
+)
+from lean_explore.extract._tasks import cancel_and_wait, finish_if_cancelled, supervise
 from lean_explore.extract.progress import RateColumn, create_progress
 from lean_explore.models import Declaration
 from lean_explore.util import EmbeddingClient
+from lean_explore.util.device import cuda_devices
 
 __all__ = ["EmbeddingCaches", "RateColumn", "generate_embeddings"]
 
 logger = logging.getLogger(__name__)
+
+CACHE_WRITE_ROWS = 10_000
+"""Cached embeddings written per transaction."""
+
+_DECLARATIONS = cast(Table, Declaration.__table__)
+
+_WRITE_EMBEDDING = (
+    update(_DECLARATIONS)
+    .where(_DECLARATIONS.c.id == bindparam("row_id"))
+    .values(
+        # Raw float32 bytes, the same as BinaryEmbedding stores, so that they
+        # need not be turned into lists of floats and back.
+        informalization_embedding=bindparam("embedding", type_=LargeBinary)
+    )
+)
+
+
+class _Encoder(Protocol):
+    """An embedding client that returns float32 arrays."""
+
+    model_name: str
+
+    async def embed_array(self, texts: list[str]) -> np.ndarray:
+        """Embed texts as documents, one row per text."""
+        ...
+
+    async def embedding_dimension(self) -> int:
+        """Return the number of values in each embedding."""
+        ...
 
 
 # --- Data Classes ---
@@ -38,24 +85,11 @@ logger = logging.getLogger(__name__)
 class EmbeddingCaches:
     """Container for embedding caches.
 
-    Stores embeddings as raw bytes for efficiency. Use _deserialize_embedding()
-    to convert to list[float] when actually needed.
+    Stores embeddings as the raw float32 bytes found in the databases, which
+    are written back unchanged.
     """
 
     by_informalization: dict[str, bytes]
-
-
-def _deserialize_embedding(data: bytes) -> list[float]:
-    """Convert raw binary embedding to list[float].
-
-    Args:
-        data: Binary embedding data (float32 packed)
-
-    Returns:
-        List of float values
-    """
-    num_floats = len(data) // 4
-    return list(struct.unpack(f"{num_floats}f", data))
 
 
 # --- Cross-Database Cache Loading ---
@@ -82,8 +116,17 @@ def _read_cached_embeddings(db_path: Path) -> Iterator[tuple[str, bytes]]:
             """
         )
         for informalization, informalization_embedding in cursor:
-            if informalization is not None:
+            if informalization is not None and _is_float32(informalization_embedding):
                 yield informalization, informalization_embedding
+
+
+def _is_float32(data: object) -> bool:
+    """Whether stored data can be float32 values.
+
+    Anything else is left out of the cache, so the embedding is generated again
+    rather than copied, as reading it later would fail.
+    """
+    return isinstance(data, bytes) and len(data) > 0 and len(data) % 4 == 0
 
 
 def _load_embedding_caches(database_files: list[Path]) -> EmbeddingCaches:
@@ -102,149 +145,264 @@ def _load_embedding_caches(database_files: list[Path]) -> EmbeddingCaches:
     )
 
 
-async def _get_declarations_needing_embeddings(
-    session: AsyncSession, limit: int | None
-) -> list[Declaration]:
-    """Get declarations that need informalization embeddings.
+# --- Reading and Writing ---
 
-    Only returns declarations that have an informalization but no embedding yet.
+
+async def _rows_needing_embeddings(
+    session: AsyncSession, limit: int | None
+) -> list[PendingRow]:
+    """Read the declarations that have an informalization but no embedding.
+
+    Declarations whose informalization is empty are left out: they are never
+    embedded.
 
     Args:
         session: Async database session
-        limit: Maximum number of declarations to retrieve (None for all)
+        limit: Maximum number of declarations to read (None for all)
 
     Returns:
-        List of declarations needing embeddings
+        The id and informalization of each declaration needing an embedding.
     """
-    stmt = select(Declaration).where(
-        Declaration.informalization.isnot(None),
-        Declaration.informalization_embedding.is_(None),
+    statement = select(_DECLARATIONS.c.id, _DECLARATIONS.c.informalization).where(
+        _DECLARATIONS.c.informalization.isnot(None),
+        _DECLARATIONS.c.informalization_embedding.is_(None),
     )
     if limit:
-        stmt = stmt.limit(limit)
-    result = await session.execute(stmt)
-    return list(result.scalars().all())
+        statement = statement.limit(limit)
+    result = await session.execute(statement)
+    return [(row_id, text) for row_id, text in result if text]
 
 
-async def _apply_cache_to_declarations(
-    session: AsyncSession,
-    declarations: list[Declaration],
-    caches: EmbeddingCaches,
-    commit_batch_size: int = 1000,
-) -> tuple[int, list[Declaration]]:
-    """Apply cached embeddings to declarations.
-
-    This is a fast first pass that applies all cache hits before generating
-    new embeddings, allowing the user to see exactly how many need generation.
-    Declarations with an empty informalization are skipped entirely.
+async def _write_embeddings(
+    session: AsyncSession, embeddings: Iterable[tuple[int, bytes]]
+) -> None:
+    """Store embeddings, given as raw float32 bytes, in one transaction.
 
     Args:
         session: Async database session
-        declarations: List of declarations to check against cache
-        caches: Embedding caches from cross-database loading
-        commit_batch_size: Number of updates to batch before committing
-
-    Returns:
-        Tuple of (cache_hits_count, list of declarations still needing generation)
+        embeddings: Pairs of declaration id and embedding bytes.
     """
-    hits, remaining = split_cache_hits(
-        declarations,
-        caches.by_informalization,
-        key=lambda declaration: declaration.informalization or None,
-    )
-    for batch in chunked(hits, commit_batch_size):
-        for declaration, raw_embedding in batch:
-            declaration.informalization_embedding = _deserialize_embedding(
-                raw_embedding
-            )
-        await session.commit()
+    parameters = [{"row_id": row_id, "embedding": data} for row_id, data in embeddings]
+    if parameters:
+        await session.execute(_WRITE_EMBEDDING, parameters)
+    await session.commit()
 
-    return len(hits), remaining
+
+def _as_bytes(vectors: np.ndarray) -> list[bytes]:
+    """Encode each row of an array as float32 bytes in native byte order.
+
+    This is the encoding BinaryEmbedding uses (``struct.pack("...f")``).
+    """
+    contiguous = np.ascontiguousarray(vectors, dtype=np.float32)
+    return [row.tobytes() for row in contiguous]
+
+
+CacheHit = tuple[PendingRow, bytes]
+"""A declaration and the embedding found for its text in an earlier database."""
+
+
+async def _write_cache_hits(session: AsyncSession, hits: list[CacheHit]) -> None:
+    """Store the embeddings found in earlier databases, unchanged."""
+    for batch in chunked(hits, CACHE_WRITE_ROWS):
+        await _write_embeddings(session, ((row[0], data) for row, data in batch))
 
 
 # --- Generation ---
 
 
-async def _process_batch(
-    session: AsyncSession,
-    declarations: Sequence[Declaration],
-    client: EmbeddingClient,
-) -> int:
-    """Process a batch of declarations and generate informalization embeddings.
+def _resolve_devices(devices: Sequence[str]) -> list[str | None]:
+    """Turn the requested devices into one entry per model to load.
 
     Args:
-        session: Async database session
-        declarations: List of declarations to process (already filtered, no cache)
-        client: Embedding client for generating embeddings
+        devices: Device names, ``("all",)`` for every visible CUDA device, or
+            nothing for one automatically selected device.
 
     Returns:
-        Number of embeddings generated
+        Device names, where None lets the client choose (CUDA, MPS or CPU).
     """
-    declarations_to_embed = [
-        declaration
-        for declaration in declarations
-        if declaration.informalization and declaration.informalization_embedding is None
-    ]
-
-    if declarations_to_embed:
-        response = await client.embed(
-            [declaration.informalization for declaration in declarations_to_embed]
-        )
-        for declaration, embedding in zip(declarations_to_embed, response.embeddings):
-            declaration.informalization_embedding = embedding
-
-    await session.commit()
-
-    return len(declarations_to_embed)
+    if not devices:
+        return [None]
+    if list(devices) == ["all"]:
+        return list(cuda_devices()) or [None]
+    return list(devices)
 
 
-def _create_embedding_client(
-    model_name: str, max_seq_length: int, embedding_server_url: str | None
-) -> EmbeddingClient:
-    """Create a local or remote embedding client.
+def _create_encoders(
+    model_name: str,
+    max_seq_length: int,
+    embedding_server_url: str | None,
+    devices: Sequence[str],
+) -> list[_Encoder]:
+    """Create a remote client, or one local client per device.
 
     Args:
         model_name: Name of the sentence transformer model for local generation.
         max_seq_length: Maximum sequence length for local tokenization.
         embedding_server_url: URL of a backend server to delegate to, if any.
+        devices: Devices to load the model on (see ``_resolve_devices``).
 
     Returns:
-        RemoteEmbeddingClient when a server URL is given, else EmbeddingClient.
+        The clients to share the work between.
     """
     if embedding_server_url:
         from lean_explore.util.remote_embedding_client import RemoteEmbeddingClient
 
-        return RemoteEmbeddingClient(server_url=embedding_server_url)
-    return EmbeddingClient(model_name=model_name, max_length=max_seq_length)
+        return [RemoteEmbeddingClient(server_url=embedding_server_url)]
+    return [
+        EmbeddingClient(model_name=model_name, max_length=max_seq_length, device=device)
+        for device in _resolve_devices(devices)
+    ]
 
 
-async def _generate_in_batches(
+def _check_vectors(vectors: np.ndarray, count: int, dimension: int) -> None:
+    """Raise unless there is one embedding of the model's size per text.
+
+    A short or ragged reply, as from a faulty server, would otherwise leave
+    declarations without embeddings, put embeddings on the wrong ones, or
+    store embeddings of mixed sizes.
+    """
+    if vectors.shape != (count, dimension):
+        raise ValueError(
+            f"Expected {count} embeddings of {dimension} values, "
+            f"got shape {vectors.shape}"
+        )
+
+
+async def _embed_and_write(
     session: AsyncSession,
-    declarations: list[Declaration],
-    client: EmbeddingClient,
+    rows: list[PendingRow],
+    encoders: list[_Encoder],
     batch_size: int,
-) -> int:
-    """Generate embeddings batch by batch with a progress bar.
+    dimension: int,
+    on_written: Callable[[int], None],
+) -> None:
+    """Embed rows on every encoder at once, writing each batch as it is done.
+
+    Each encoder takes the next batch when it finishes one, so faster devices
+    do more. Batches are written as they arrive and each is committed, so an
+    interrupted run keeps what it wrote. The first failure stops everything,
+    after the model calls already running have ended.
+    """
+    results: asyncio.Queue[tuple[list[int], np.ndarray] | None] = asyncio.Queue(
+        maxsize=2 * len(encoders)
+    )
+    batches = chunked(rows, batch_size)
+
+    async def produce(encoder: _Encoder) -> None:
+        for batch in batches:
+            call = encoder.embed_array([text for _, text in batch])
+            vectors = await finish_if_cancelled(call)
+            _check_vectors(vectors, len(batch), dimension)
+            await results.put(([row_id for row_id, _ in batch], vectors))
+
+    producers = [asyncio.ensure_future(produce(encoder)) for encoder in encoders]
+
+    async def finish() -> None:
+        await asyncio.gather(*producers)
+        await results.put(None)
+
+    async def consume() -> None:
+        while (item := await results.get()) is not None:
+            ids, vectors = item
+            await _write_embeddings(session, zip(ids, _as_bytes(vectors)))
+            on_written(len(ids))
+
+    tasks = [*producers, asyncio.ensure_future(finish())]
+    tasks.append(asyncio.ensure_future(consume()))
+    try:
+        await supervise(tasks)
+    finally:
+        await cancel_and_wait(tasks)
+
+
+async def _generate(
+    session: AsyncSession,
+    rows: list[PendingRow],
+    encoders: list[_Encoder],
+    batch_size: int,
+    dimension: int,
+) -> None:
+    """Generate and store embeddings with a progress bar.
 
     Args:
         session: Async database session
-        declarations: Declarations still needing embeddings
-        client: Embedding client for generating embeddings
+        rows: Declarations still needing embeddings
+        encoders: Clients to share the work between
         batch_size: Number of declarations per embedding request
-
-    Returns:
-        Number of embeddings generated
+        dimension: Number of values in each of the model's embeddings
     """
-    total_embeddings = 0
     rate_column = RateColumn(window_seconds=60)
     with create_progress(rate_column) as progress:
-        task = progress.add_task("Generating embeddings", total=len(declarations))
-        for batch in chunked(declarations, batch_size):
-            count = await _process_batch(session, batch, client)
-            total_embeddings += count
+        task = progress.add_task("Generating embeddings", total=len(rows))
+
+        def on_written(count: int) -> None:
             rate_column.add_count(count)
-            progress.update(task, advance=len(batch))
-    return total_embeddings
+            progress.update(task, advance=count)
+
+        await _embed_and_write(
+            session, rows, encoders, batch_size, dimension, on_written
+        )
+
+
+def _check_settings(
+    embedding_server_url: str | None, devices: Sequence[str], batch_size: int
+) -> None:
+    """Raise ValueError for settings that cannot be used together or at all."""
+    if embedding_server_url and devices:
+        raise ValueError(
+            "Embedding devices cannot be chosen when a server does the embedding."
+        )
+    if batch_size < 1:
+        raise ValueError(f"The batch size must be at least 1, not {batch_size}")
+
+
+async def _store_usable_cache_hits(
+    session: AsyncSession,
+    hits: list[CacheHit],
+    remaining: list[PendingRow],
+    encoder: _Encoder,
+    limit: int | None,
+) -> tuple[list[PendingRow], int]:
+    """Store the cache hits of the model's size; return what must be generated.
+
+    Args:
+        session: Async database session
+        hits: Embeddings found in the cache.
+        remaining: Declarations without an embedding in the cache.
+        encoder: A client for the model, asked for its embedding size.
+        limit: Maximum number of declarations to embed (None for all).
+
+    Returns:
+        The declarations to embed, which include those whose cached or stored
+        embedding is of another size, and the model's embedding size.
+
+    Raises:
+        ValueError: If the model reports no size, or the embeddings to
+            generate again would exceed the limit.
+    """
+    dimension = await finish_if_cancelled(encoder.embedding_dimension())
+    if dimension < 1:
+        raise ValueError(f"The model reports embeddings of {dimension} values")
+    size = 4 * dimension  # float32 values
+    usable = [hit for hit in hits if len(hit[1]) == size]
+    resized = [row for row, data in hits if len(data) != size]
+    resized += await rows_of_another_size(session, size)
+    if limit and len(remaining) + len(resized) > limit:
+        raise ValueError(
+            f"{len(resized)} embeddings are not of the model's size and must be "
+            f"generated again, which exceeds the limit of {limit}; run without one"
+        )
+    if resized:
+        logger.warning(
+            "%d embeddings are not of the model's size (%d values) "
+            "and will be generated again",
+            len(resized),
+            dimension,
+        )
+    await clear_unembeddable(session, size)
+    await _write_cache_hits(session, usable)
+    logger.info("Applied %d embeddings from the cache", len(usable))
+    return [*remaining, *resized], dimension
 
 
 async def generate_embeddings(
@@ -254,6 +412,7 @@ async def generate_embeddings(
     limit: int | None = None,
     max_seq_length: int = 512,
     embedding_server_url: str | None = None,
+    devices: Sequence[str] = (),
 ) -> None:
     """Generate embeddings for all declarations.
 
@@ -268,42 +427,49 @@ async def generate_embeddings(
             embedding generation to. When set, uses RemoteEmbeddingClient
             instead of loading the model locally, avoiding GPU memory
             conflicts with a co-located backend process.
+        devices: Devices to load the model on, each taking batches in turn:
+            names such as ``"cuda:0"``, or ``("all",)`` for every visible CUDA
+            device. By default one device is selected automatically.
+
+    Raises:
+        ValueError: If the settings are invalid, the model reports no size or
+            returns the wrong number or size of embeddings, or embeddings of
+            another size would have to be generated beyond ``limit``.
     """
+    _check_settings(embedding_server_url, devices, batch_size)
     logger.info("Discovering existing databases for embedding cache...")
     caches = _load_embedding_caches(discover_database_files())
 
     async with AsyncSession(engine, expire_on_commit=False) as session:
-        declarations = await _get_declarations_needing_embeddings(session, limit)
-        logger.info("Found %d declarations needing embeddings", len(declarations))
-        if not declarations:
-            logger.info("No declarations to process")
-            return
-
-        logger.info("Phase 1: Applying cached embeddings...")
-        cache_hits, remaining = await _apply_cache_to_declarations(
-            session, declarations, caches
+        rows = await _rows_needing_embeddings(session, limit)
+        hits, remaining = split_cache_hits(
+            rows, caches.by_informalization, key=lambda row: row[1]
         )
         logger.info(
-            "Applied %d embeddings from cache, %d remaining need generation",
-            cache_hits,
+            "Found %d declarations needing embeddings, %d of them in the cache",
+            len(rows),
+            len(hits),
+        )
+        sizes = {len(data) for _, data in hits} | await stored_sizes(session)
+        readable = all(size > 0 and size % 4 == 0 for size in sizes)
+        if not remaining and len(sizes) <= 1 and readable:
+            # Nothing to generate, and the sizes agree: no model is needed.
+            await _write_cache_hits(session, hits)
+            logger.info("No embeddings to generate")
+            return
+
+        encoders = _create_encoders(
+            model_name, max_seq_length, embedding_server_url, devices
+        )
+        remaining, dimension = await _store_usable_cache_hits(
+            session, hits, remaining, encoders[0], limit
+        )
+        logger.info(
+            "Generating %d embeddings with %s on %d device(s)",
             len(remaining),
+            encoders[0].model_name,
+            len(encoders),
         )
-        if not remaining:
-            logger.info("All embeddings served from cache, no generation needed")
-            return
-
-        logger.info("Phase 2: Generating embeddings for remaining declarations...")
-        client = _create_embedding_client(
-            model_name, max_seq_length, embedding_server_url
-        )
-        logger.info("Using %s", client.model_name)
-        total_embeddings = await _generate_in_batches(
-            session, remaining, client, batch_size
-        )
-
-        logger.info(
-            "Generated %d new embeddings (%d from cache, %d generated)",
-            total_embeddings,
-            cache_hits,
-            total_embeddings,
-        )
+        if remaining:
+            await _generate(session, remaining, encoders, batch_size, dimension)
+        logger.info("Generated %d new embeddings", len(remaining))

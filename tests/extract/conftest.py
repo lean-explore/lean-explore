@@ -1,4 +1,8 @@
-"""Fixtures for extraction pipeline tests."""
+"""Fixtures for extraction pipeline tests.
+
+The embedding fixtures import the embeddings module only when used: it needs
+sentence-transformers, which a run of the parser tests alone may not have.
+"""
 
 from pathlib import Path
 
@@ -6,6 +10,7 @@ import pytest
 
 from lean_explore.config import Config
 from lean_explore.extract import update as update_module
+from tests.extract.builders import FakeEmbeddingClient
 from tests.extract.update_builders import VERSIONS
 
 
@@ -41,3 +46,65 @@ def sources(monkeypatch):
         update_module, "current_versions", lambda root: found["versions"]
     )
     return found
+
+
+class _Created(list):
+    """The fake clients created, with settings for the next ones by position."""
+
+    delays: list[float] = []
+    failing: list[bool] = []
+
+
+class _FailingEmbeddingClient(FakeEmbeddingClient):
+    async def embed_array(self, texts):
+        raise RuntimeError("out of memory")
+
+
+@pytest.fixture
+def embedders(monkeypatch) -> _Created:
+    """Install fake local embedding clients, one per device; return them.
+
+    Set ``delays`` or ``failing`` on the result to slow down or fail the
+    client created at each position.
+    """
+    from lean_explore.extract import embeddings
+
+    created = _Created()
+
+    def create(**kwargs):
+        index = len(created)
+        fails = index < len(created.failing) and created.failing[index]
+        delay = created.delays[index] if index < len(created.delays) else 0
+        client = (_FailingEmbeddingClient if fails else FakeEmbeddingClient)(delay)
+        client.init_kwargs = kwargs
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(embeddings, "EmbeddingClient", create)
+    return created
+
+
+@pytest.fixture
+def embedder(monkeypatch) -> FakeEmbeddingClient:
+    """Install a fake local embedding client and record its constructor args."""
+    from lean_explore.extract import embeddings
+
+    client = FakeEmbeddingClient()
+
+    def create(**kwargs):
+        client.init_kwargs = kwargs
+        return client
+
+    monkeypatch.setattr(embeddings, "EmbeddingClient", create)
+    return client
+
+
+@pytest.fixture
+def no_embedder(monkeypatch):
+    """Fail the test if an embedding client is created."""
+    from lean_explore.extract import embeddings
+
+    def fail(**kwargs):
+        raise AssertionError("EmbeddingClient should not be created")
+
+    monkeypatch.setattr(embeddings, "EmbeddingClient", fail)

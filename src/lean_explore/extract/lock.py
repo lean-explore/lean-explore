@@ -1,6 +1,6 @@
 """Keep two runs from changing the same things at the same time.
 
-Two things are locked, each on a file in its directory, and each lock is
+Three things are locked, each on a file in its directory, and each lock is
 advisory:
 
 - An extraction directory, for the whole run. A run that updates the
@@ -9,6 +9,8 @@ advisory:
   share it with each other.
 - The package sources, while they are fetched or read. A run that parses
   must not have another run check out a different commit under it.
+- The embeddings of an extraction, while they are generated. Two runs, each
+  with its own model, would otherwise store embeddings of two sizes.
 """
 
 import logging
@@ -21,13 +23,18 @@ logger = logging.getLogger(__name__)
 LOCK_FILENAME = ".lock"
 """Name of the lock file in a locked directory."""
 
+EMBEDDINGS_LOCK_FILENAME = ".embeddings.lock"
+"""Name of the file locked while an extraction's embeddings are generated."""
+
 
 class ExtractionBusyError(RuntimeError):
     """Another run holds what this run needs."""
 
 
 @contextmanager
-def _directory_lock(directory: Path, exclusive: bool, busy: str) -> Iterator[None]:
+def _directory_lock(
+    directory: Path, exclusive: bool, busy: str, filename: str = LOCK_FILENAME
+) -> Iterator[None]:
     """Hold a lock on a file in a directory; fail at once if it is taken."""
     try:
         import fcntl
@@ -36,7 +43,7 @@ def _directory_lock(directory: Path, exclusive: bool, busy: str) -> Iterator[Non
         yield
         return
     mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-    with open(directory / LOCK_FILENAME, "a") as handle:
+    with open(directory / filename, "a") as handle:
         try:
             fcntl.flock(handle, mode | fcntl.LOCK_NB)
         except BlockingIOError as error:
@@ -66,6 +73,27 @@ def extraction_lock(extraction_path: Path, *, exclusive: bool) -> Iterator[None]
         "wait for it to finish or stop it first"
     )
     with _directory_lock(extraction_path, exclusive, busy):
+        yield
+
+
+@contextmanager
+def embeddings_lock(extraction_path: Path) -> Iterator[None]:
+    """Hold an extraction's embeddings while they are generated.
+
+    Args:
+        extraction_path: Directory of the extraction.
+
+    Yields:
+        Nothing; the lock is held inside the ``with`` block.
+
+    Raises:
+        ExtractionBusyError: If another run is generating its embeddings.
+    """
+    busy = (
+        f"Another run is generating the embeddings of {extraction_path}; "
+        "wait for it to finish or stop it first"
+    )
+    with _directory_lock(extraction_path, True, busy, EMBEDDINGS_LOCK_FILENAME):
         yield
 
 

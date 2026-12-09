@@ -35,7 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first request for each group of declarations in that order.
 - An extraction directory is locked while a run uses it, so an update or an
   index build cannot run beside another run, and the package sources are
-  locked while a run fetches or parses them.
+  locked while a run fetches or parses them. Only one run at a time
+  generates an extraction's embeddings.
 - The API client no longer lets the SDK repeat a request on top of its own
   attempts, waits as long as a `Retry-After` header asks (up to two minutes),
   and cuts an attempt off after five minutes however the answer is arriving.
@@ -59,6 +60,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed request no longer ends the run. A rejected credential or model
   does, and so does a provider that answers none of the first requests.
 - The cache scan of earlier extraction databases no longer loads embeddings.
+- The embeddings step reads only each declaration's id and informalization,
+  writes each request's embeddings in one statement as the float32 bytes the
+  model produced, and embeds the next request while the last is written.
+  `--embedding-devices` shares the work between several devices (a list, or
+  `all` for every visible CUDA device); by default one device is used, as
+  before. A reply with the wrong number or size of embeddings stops the
+  run, and a cached embedding that is not float32 data is generated again
+  instead of copied. When embeddings would be of mixed sizes, as with a
+  cache from another model or a run that failed partway, those not of the
+  model's size are generated again, so that the index can be built; with
+  `--embedding-limit`, a run that would have to regenerate more than the
+  limit stops before writing anything. `--embedding-batch-size` must be at
+  least 1. `RemoteEmbeddingClient` no longer blocks the event loop while it
+  waits for the server.
 
 ## [1.3.0] - 2026-08-02
 
