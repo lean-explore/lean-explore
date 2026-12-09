@@ -1313,6 +1313,95 @@ class TestOpenRouterDecider:
         assert state["cancelled"] and time.monotonic() - started < 1.0
         assert decision.scores is None
 
+    async def test_cancelling_the_caller_after_close_still_cancels(
+        self, jev, monkeypatch
+    ):
+        """A caller's own cancellation is never taken for shutdown.
+
+        Also once the decider is closed, and without asking the task whether
+        it is being cancelled, which only Python 3.11 and later can answer
+        (the built-in Task cannot be made to forget it, so the source is
+        checked instead).
+        """
+        import inspect
+
+        from lean_explore.search import deciders
+
+        assert ".cancelling" not in inspect.getsource(deciders)
+        assert '"cancelling"' not in inspect.getsource(deciders)
+
+        async def slow(request):
+            await asyncio.sleep(5)
+
+        decider = jev(slow, timeout_s=3.0)
+        task = asyncio.ensure_future(decider.decide("q", [_declaration(1)]))
+        await asyncio.sleep(0.05)
+        decider._http._closed = True  # As close() sets it, before it cancels.
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert task.cancelled()
+
+        decider._http._closed = False
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(decider.decide("q", [_declaration(1)]), 0.05)
+
+    async def test_close_is_an_error_not_a_cancellation(self, jev, monkeypatch):
+        """A request that close() ends reports a failure, and its task ends."""
+
+        async def slow(request):
+            await asyncio.sleep(5)
+
+        decider = jev(slow, timeout_s=3.0)
+        task = asyncio.ensure_future(decider.decide("q", [_declaration(1)]))
+        await asyncio.sleep(0.05)
+        await decider.aclose()
+
+        decision = await task
+        assert decision.status == "error" and decision.scores is None
+
+    def test_requests_racing_close_are_drained_or_refused(self):
+        """No request slips past close(): one client, closed, no thread left."""
+        from lean_explore.search.deciders import DeciderClosed, _HttpLoop
+
+        class Slow(CountingTransport):
+            async def handle_async_request(self, request):
+                self.requests += 1
+                await asyncio.sleep(5)
+
+        before = threading.active_count()
+        for _ in range(25):
+            transport = Slow()
+            http = _HttpLoop(transport)
+            outcomes: list[str] = []
+            barrier = threading.Barrier(9)
+
+            async def call(http=http):
+                try:
+                    await http.post("https://example.invalid/", {}, {}, 3.0)
+                except DeciderClosed:
+                    return "closed"
+                return "answered"
+
+            def caller(barrier=barrier, outcomes=outcomes, call=call):
+                barrier.wait()
+                outcomes.append(asyncio.run(call()))
+
+            threads = [threading.Thread(target=caller) for _ in range(8)]
+            for thread in threads:
+                thread.start()
+            barrier.wait()
+            started = time.monotonic()
+            http.close()
+            for thread in threads:
+                thread.join(4)
+
+            assert outcomes == ["closed"] * 8
+            assert time.monotonic() - started < 2.0
+            assert transport.closes == (1 if transport.requests else 0)
+            assert http._client is None
+        assert threading.active_count() == before
+
     async def test_never_used_decider_closes_quietly(self, monkeypatch):
         """Closing a decider that made no request starts nothing."""
         before = threading.active_count()
@@ -1872,6 +1961,42 @@ class TestClosing:
         )
         with pytest.raises(RuntimeError, match="closed"):
             await engine.search("Nat.add", bm25_k=20)
+
+    async def test_first_searches_share_one_decider(
+        self, search_data, tree_files, monkeypatch
+    ):
+        """Concurrent first uses build one decider, and close() closes it."""
+        from lean_explore.search import engine as engine_module
+
+        built: list[FakeDecider] = []
+
+        class Closable(FakeDecider):
+            closed = 0
+
+            async def aclose(self):
+                self.closed += 1
+
+        def make(name):
+            time.sleep(0.05)  # Long enough for every thread to get here.
+            built.append(Closable())
+            return built[-1]
+
+        monkeypatch.setattr(engine_module, "make_decider", make)
+        engine = _engine(search_data, tree_files)
+        barrier = threading.Barrier(8)
+
+        def first_use():
+            barrier.wait()
+            return engine.decider("jev")
+
+        got = await asyncio.gather(*(asyncio.to_thread(first_use) for _ in range(8)))
+        await engine.close()
+
+        assert len(built) == 1 and all(decider is built[0] for decider in got)
+        assert built[0].closed == 1
+        with pytest.raises(RuntimeError, match="closed"):
+            engine.decider("other")
+        assert len(built) == 1
 
     async def test_context_manager(self, search_data):
         """An engine used with ``async with`` is closed on the way out."""

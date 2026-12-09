@@ -219,7 +219,9 @@ class SearchEngine:
         self._tree_load_problem: str | None = None
         self._worker_count = _env_int("LEAN_EXPLORE_SEARCH_WORKERS") or SEARCH_WORKERS
         self._workers: ThreadPoolExecutor | None = None
-        self._workers_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
+        """Guards the closed flag and what close() owns: the worker pool and
+        the deciders. Held for an instant, never while working."""
         self._closed = False
 
     @property
@@ -291,9 +293,12 @@ class SearchEngine:
 
     def decider(self, name: str) -> Decider:
         """The decision model with this name, created on first use."""
-        if name not in self._deciders:
-            self._deciders[name] = make_decider(name)
-        return self._deciders[name]
+        with self._lifecycle_lock:  # One decider per name, all owned by close.
+            if name not in self._deciders:
+                if self._closed:
+                    raise RuntimeError("The search engine is closed")
+                self._deciders[name] = make_decider(name)
+            return self._deciders[name]
 
     async def _in_worker(self, function: Callable[..., T], *arguments) -> T:
         """Run blocking work in the engine's own bounded thread pool.
@@ -304,7 +309,7 @@ class SearchEngine:
         Raises:
             RuntimeError: If the engine is closed.
         """
-        with self._workers_lock:  # Held for an instant; never while working.
+        with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("The search engine is closed")
             if self._workers is None:
@@ -322,15 +327,15 @@ class SearchEngine:
         that is running finishes first, without blocking the event loop.
         Closing twice is harmless.
         """
-        with self._workers_lock:
+        with self._lifecycle_lock:
             self._closed = True
             workers, self._workers = self._workers, None
+            deciders, self._deciders = list(self._deciders.values()), {}
         if workers is not None:
             workers.shutdown(wait=False, cancel_futures=True)
             await asyncio.get_running_loop().run_in_executor(
                 None, partial(workers.shutdown, wait=True)
             )
-        deciders, self._deciders = list(self._deciders.values()), {}
         for decider in deciders:
             aclose = getattr(decider, "aclose", None)
             if aclose is None:
