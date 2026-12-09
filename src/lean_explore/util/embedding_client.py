@@ -3,7 +3,9 @@
 import asyncio
 import logging
 import os
+from typing import Any
 
+import numpy as np
 from pydantic import BaseModel
 from sentence_transformers import SentenceTransformer
 
@@ -67,6 +69,35 @@ class EmbeddingClient:
         """Select best available device (CUDA, then MPS, then CPU)."""
         return select_device(allow_mps=True)
 
+    def _encode(self, texts: list[str], is_query: bool) -> np.ndarray:
+        """Run the model on texts; called in a worker thread."""
+        # Use query prompt for search queries, no prompt for documents
+        encode_kwargs: dict[str, Any] = {
+            "show_progress_bar": False,
+            "convert_to_numpy": True,
+            "batch_size": self.batch_size,
+        }
+        if is_query:
+            encode_kwargs["prompt_name"] = "query"
+        return np.asarray(self.model.encode(texts, **encode_kwargs))
+
+    async def embed_array(self, texts: list[str], is_query: bool = False) -> np.ndarray:
+        """Generate embeddings as one float32 array, one row per text.
+
+        Unlike ``embed``, the embeddings are not turned into lists of floats,
+        which is costly for many texts.
+
+        Args:
+            texts: List of text strings to embed
+            is_query: If True, encode as search queries (see ``embed``).
+
+        Returns:
+            Array of shape (len(texts), dimension) and dtype float32.
+        """
+        loop = asyncio.get_running_loop()
+        vectors = await loop.run_in_executor(None, self._encode, texts, is_query)
+        return np.asarray(vectors, dtype=np.float32)
+
     async def embed(
         self, texts: list[str], is_query: bool = False
     ) -> EmbeddingResponse:
@@ -82,22 +113,9 @@ class EmbeddingClient:
         Returns:
             EmbeddingResponse with texts, embeddings, and model info
         """
-        loop = asyncio.get_running_loop()
-
-        def _encode():
-            # Use query prompt for search queries, no prompt for documents
-            encode_kwargs = {
-                "show_progress_bar": False,
-                "convert_to_numpy": True,
-                "batch_size": self.batch_size,
-            }
-            if is_query:
-                encode_kwargs["prompt_name"] = "query"
-            return self.model.encode(texts, **encode_kwargs)
-
-        embeddings = await loop.run_in_executor(None, _encode)
+        vectors = await self.embed_array(texts, is_query)
         return EmbeddingResponse(
             texts=texts,
-            embeddings=[emb.tolist() for emb in embeddings],
+            embeddings=vectors.tolist(),
             model=self.model_name,
         )

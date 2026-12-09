@@ -30,7 +30,15 @@ Four stages, run in order:
    [Informalization](#informalization) below for what the model is shown and
    which providers can be used.
 4. **Embed** (`--embeddings`): runs each informalization through the
-   sentence-transformer to produce vector embeddings.
+   sentence-transformer to produce vector embeddings. Embeddings of the same
+   text in earlier extractions are copied rather than recomputed. By default
+   the model runs on one device, chosen automatically (CUDA, then Apple's MPS,
+   then CPU). `--embedding-devices cuda:0,cuda:1` loads it on each device
+   named, or `all` on every CUDA device that `CUDA_VISIBLE_DEVICES` leaves
+   visible, and they take requests in turn while finished ones are written.
+   `--embedding-batch-size` is the number of declarations per request; the
+   model works through a request `LEAN_EXPLORE_EMBEDDING_BATCH_SIZE` texts at
+   a time (default 8), which a large GPU can raise to a few hundred.
 5. **Index** (`--index`): builds the FAISS semantic index and the two BM25
    indices over the declaration names.
 
@@ -63,7 +71,7 @@ package from GitHub.
 | `OPENROUTER_API_KEY` | informalize stage with `--informalize-provider openrouter` (the default) | Requests go through [OpenRouter](https://openrouter.ai). The `codex` and `claude` providers use those tools' own sign-in. |
 | `LEAN_EXPLORE_DATA_DIR` | optional | Where extractions are written. Default: `<repo-root>/data`. |
 | `LEAN_EXPLORE_PACKAGES_ROOT` | optional | Root for per-package Lean workspaces. Default: `<repo-root>/lean`. |
-| `LEAN_EXPLORE_EMBEDDING_BATCH_SIZE` | optional | Overrides the embedding batch size. |
+| `LEAN_EXPLORE_EMBEDDING_BATCH_SIZE` | optional | Texts the embedding model runs at once (default 8). Raise it on a GPU with more memory. |
 
 See [Configuration](./configuration.md) for the full list.
 

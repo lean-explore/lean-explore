@@ -59,6 +59,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed request no longer ends the run. A rejected credential or model
   does, and so does a provider that answers none of the first requests.
 - The cache scan of earlier extraction databases no longer loads embeddings.
+- The embeddings step reads only each declaration's id and informalization,
+  writes each request's embeddings in one statement as the float32 bytes the
+  model produced, and embeds the next request while the last is written.
+  `--embedding-devices` shares the work between several devices (a list, or
+  `all` for every visible CUDA device); by default one device is used, as
+  before. `RemoteEmbeddingClient` no longer blocks the event loop while it
+  waits for the server.
 
 ## [1.3.0] - 2026-08-02
 

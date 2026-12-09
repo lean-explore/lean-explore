@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import Session
@@ -164,15 +165,26 @@ def fake_vector(text: str) -> list[float]:
 
 
 class FakeEmbeddingClient:
-    """Fake embedding client recording each embed() batch."""
+    """Fake embedding client recording each batch it is asked to embed."""
 
     model_name = "fake-embedding-model"
 
     def __init__(self):
         """Initialize with no recorded batches."""
         self.batches: list[list[str]] = []
+        self.init_kwargs: dict = {}
 
     async def embed(self, texts: list[str]) -> SimpleNamespace:
         """Return fake_vector() for each text."""
         self.batches.append(list(texts))
         return SimpleNamespace(embeddings=[fake_vector(t) for t in texts])
+
+    async def embed_array(self, texts: list[str]) -> np.ndarray:
+        """Return fake_vector() for each text as a float32 array.
+
+        Yields to the event loop first, as a real client does while the model
+        runs, so that several clients take turns.
+        """
+        await asyncio.sleep(0)
+        self.batches.append(list(texts))
+        return np.array([fake_vector(t) for t in texts], dtype=np.float32)

@@ -24,6 +24,11 @@ from lean_explore.extract.lock import (
     extraction_lock,
     sources_lock,
 )
+from lean_explore.extract.options import (
+    embedding_devices_for,
+    embedding_options,
+    split_names,
+)
 from lean_explore.extract.resolve import (
     database_url_for,
     require_openrouter_key,
@@ -139,6 +144,7 @@ async def _run_embeddings_step(
         limit=settings.limit,
         max_seq_length=settings.max_seq_length,
         embedding_server_url=settings.server_url,
+        devices=settings.devices,
     )
     logger.info("Embedding generation complete")
 
@@ -237,6 +243,7 @@ async def run_pipeline(
     informalize_group_size: int = 8,
     informalize_packages: Sequence[str] = (),
     update: bool = False,
+    embedding_devices: Sequence[str] = (),
 ) -> None:
     """Run the Lean declaration extraction and enrichment pipeline.
 
@@ -272,6 +279,8 @@ async def run_pipeline(
         informalize_packages: Registry names of the packages to describe, in
             the order to describe them in; empty for every declaration
         update: Bring the extraction's declarations up to date in place
+        embedding_devices: Devices to embed on at once, ``("all",)`` for every
+            visible CUDA device, or empty for one chosen automatically
 
     Raises:
         RuntimeError: If informalization runs through OpenRouter but
@@ -314,6 +323,7 @@ async def run_pipeline(
                 limit=embedding_limit,
                 max_seq_length=embedding_max_seq_length,
                 server_url=embedding_server_url,
+                devices=tuple(embedding_devices),
             ),
         )
     finally:
@@ -397,34 +407,7 @@ async def run_pipeline(
     default=None,
     help="Limit number of declarations to informalize (for testing)",
 )
-@click.option(
-    "--embedding-model",
-    default="Qwen/Qwen3-Embedding-0.6B",
-    help="Sentence transformer model for embeddings",
-)
-@click.option(
-    "--embedding-batch-size",
-    type=int,
-    default=250,
-    help="Batch size for embedding generation (lower = less memory, default 250)",
-)
-@click.option(
-    "--embedding-limit",
-    type=int,
-    default=None,
-    help="Limit number of declarations for embeddings (for testing)",
-)
-@click.option(
-    "--embedding-max-seq-length",
-    type=int,
-    default=512,
-    help="Max sequence length for embeddings (lower = less memory, default 512)",
-)
-@click.option(
-    "--embedding-server-url",
-    default=None,
-    help="URL of a running backend server to use for embedding generation (e.g. http://localhost:5001)",
-)
+@embedding_options
 @click.option("--verbose", is_flag=True, help="Enable verbose logging")
 def main(
     run_doc_gen4: bool,
@@ -446,6 +429,7 @@ def main(
     embedding_limit: int | None,
     embedding_max_seq_length: int,
     embedding_server_url: str | None,
+    embedding_devices: str,
     verbose: bool,
 ) -> None:
     """Run the Lean declaration extraction and enrichment pipeline.
@@ -458,10 +442,10 @@ def main(
         steps = resolve_steps(
             run_doc_gen4, parse_docs, informalize, embeddings, index, update
         )
+        devices = embedding_devices_for(embedding_devices, embedding_server_url)
     except ValueError as error:
         raise click.UsageError(str(error)) from error
     extraction_path = resolve_extraction_path(create_new=steps.parse_docs)
-    packages = [name.strip() for name in informalize_packages.split(",")]
     try:
         asyncio.run(
             run_pipeline(
@@ -479,13 +463,14 @@ def main(
                 informalize_reasoning_effort=informalize_reasoning_effort,
                 informalize_group_size=informalize_group_size,
                 informalize_max_concurrent=informalize_max_concurrent,
-                informalize_packages=[name for name in packages if name],
+                informalize_packages=split_names(informalize_packages),
                 informalize_limit=informalize_limit,
                 embedding_model=embedding_model,
                 embedding_batch_size=embedding_batch_size,
                 embedding_limit=embedding_limit,
                 embedding_max_seq_length=embedding_max_seq_length,
                 embedding_server_url=embedding_server_url,
+                embedding_devices=devices,
                 verbose=verbose,
             )
         )

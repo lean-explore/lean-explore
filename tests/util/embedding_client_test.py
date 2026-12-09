@@ -134,6 +134,15 @@ class TestEmbeddingClientEmbed:
         assert response.texts == []
         assert response.embeddings == []
 
+    async def test_embed_array_returns_float32_rows(self, client):
+        """embed_array returns the model's vectors as one float32 array."""
+        vectors = await client.embed_array(["hi", "world"])
+
+        assert vectors.dtype == np.float32
+        assert vectors.tolist() == [[2.0, 0.0, 0.5], [5.0, 1.0, 0.5]]
+        _, kwargs = client.model.encode_calls[0]
+        assert "prompt_name" not in kwargs
+
     async def test_encode_errors_propagate(self, client):
         """Errors raised by the model reach the caller."""
         client.model.error = RuntimeError("CUDA out of memory")

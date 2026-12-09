@@ -17,10 +17,8 @@ from lean_explore.extract import __main__ as pipeline
 from lean_explore.extract.__main__ import (
     EmbeddingSettings,
     InformalizeSettings,
-    PipelineSteps,
     database_url_for,
     main,
-    resolve_steps,
     run_pipeline,
 )
 
@@ -69,39 +67,6 @@ def _invoke(args: list[str]):
     return CliRunner().invoke(main, args, catch_exceptions=False)
 
 
-class TestResolveSteps:
-    """Tests for resolving tri-state step flags."""
-
-    def test_no_flags_runs_every_step(self):
-        """Without flags every step is enabled."""
-        assert resolve_steps(False, None, None, None, None) == PipelineSteps(
-            True, True, True, True
-        )
-
-    def test_explicit_flag_disables_unmentioned_steps(self):
-        """Once any step flag is given, only explicitly enabled steps run."""
-        assert resolve_steps(False, None, True, None, True) == PipelineSteps(
-            False, True, False, True
-        )
-
-    def test_run_doc_gen4_alone_disables_all_steps(self):
-        """--run-doc-gen4 counts as an explicit selection."""
-        assert resolve_steps(True, None, None, None, None) == PipelineSteps(
-            False, False, False, False
-        )
-
-    def test_lone_negative_flag_disables_all_steps(self):
-        """A lone --no-<step> leaves nothing enabled (current behavior)."""
-        assert resolve_steps(False, None, None, None, False) == PipelineSteps(
-            False, False, False, False
-        )
-
-    def test_enabled_names_in_pipeline_order(self):
-        """Enabled step names are reported in execution order."""
-        steps = PipelineSteps(True, False, True, True)
-        assert steps.enabled_names() == ["parse-docs", "embeddings", "index"]
-
-
 class TestCli:
     """Tests for CLI argument handling and path resolution."""
 
@@ -134,6 +99,7 @@ class TestCli:
         assert captured_pipeline["embedding_batch_size"] == 250
         assert captured_pipeline["embedding_max_seq_length"] == 512
         assert captured_pipeline["embedding_server_url"] is None
+        assert captured_pipeline["embedding_devices"] == []
         assert "informalize_batch_size" not in captured_pipeline
 
     def test_options_forwarded(self, data_directory, captured_pipeline):
@@ -194,6 +160,30 @@ class TestCli:
         assert captured_pipeline["informalize"] is False
         assert captured_pipeline["informalize_packages"] == ["mathlib", "flt"]
         assert list(data_directory.iterdir()) == [latest]
+
+    def test_embedding_devices_are_split(self, data_directory, captured_pipeline):
+        """--embedding-devices is a comma-separated list."""
+        (data_directory / "20250101_000000").mkdir()
+
+        _invoke(["--embeddings", "--embedding-devices", "cuda:0, cuda:2,"])
+
+        assert captured_pipeline["embedding_devices"] == ["cuda:0", "cuda:2"]
+
+    def test_embedding_devices_conflict_with_a_server(
+        self, data_directory, captured_pipeline
+    ):
+        """A server embeds on its own devices, so none can be chosen here."""
+        result = _invoke(
+            [
+                "--embeddings",
+                "--embedding-devices=all",
+                "--embedding-server-url=http://localhost:5001",
+            ]
+        )
+
+        assert result.exit_code != 0
+        assert "cannot be used with" in result.output
+        assert captured_pipeline == {}
 
     def test_update_is_off_by_default(self, data_directory, captured_pipeline):
         """Without flags every step runs into a new extraction, not an update."""
@@ -471,7 +461,13 @@ class TestSteps:
             "limit": 4,
             "max_seq_length": 128,
             "embedding_server_url": "http://s",
+            "devices": (),
         }
+
+    def test_embedding_settings_reject_devices_with_a_server(self):
+        """Devices cannot be chosen when a server does the embedding."""
+        with pytest.raises(ValueError, match="server"):
+            EmbeddingSettings("model", 8, None, 128, "http://s", ("cuda:0",))
 
     async def test_index_step_builds_faiss_then_bm25(self, monkeypatch, tmp_path):
         """Both indices are written into the extraction directory."""

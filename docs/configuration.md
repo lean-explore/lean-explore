@@ -24,7 +24,7 @@ credentials. `LEANEXPLORE_API_KEY` is deprecated and ignored when present.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LEAN_EXPLORE_EMBEDDING_BATCH_SIZE` | `8` | Batch size used when embedding the query with the sentence-transformer. Raise on GPUs with more VRAM. |
+| `LEAN_EXPLORE_EMBEDDING_BATCH_SIZE` | `8` | Texts the sentence-transformer embeds at once, for search queries and for the extraction's embeddings step. Raise on GPUs with more VRAM. |
 | `LEAN_EXPLORE_RERANKER_BATCH_SIZE` | `16` on CUDA, `32` on CPU | Batch size for the cross-encoder reranker. |
 | `LEAN_EXPLORE_FAISS_NPROBE` | `64` | Inverted lists searched per query in the FAISS index. `0` searches all of them, which is an exact search. |
 | `LEAN_EXPLORE_RRF_CONSTANT` | `0` | Constant added to every rank when the name and semantic rankings are fused. |

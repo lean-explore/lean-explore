@@ -7,6 +7,7 @@ real without any network access.
 
 import json
 
+import numpy as np
 import pytest
 import requests
 
@@ -106,3 +107,14 @@ class TestRemoteEmbeddingClient:
         )
         with pytest.raises(requests.ConnectionError):
             await RemoteEmbeddingClient("http://x").embed(["t"])
+
+
+async def test_embed_array_returns_float32_rows(server):
+    """embed_array returns the server's embeddings as one float32 array."""
+    client = RemoteEmbeddingClient(server_url="http://gpu:8001")
+
+    vectors = await client.embed_array(["a", "bcd"])
+
+    assert vectors.dtype == np.float32
+    assert vectors.tolist() == [[1.0, 1.0], [3.0, 1.0]]
+    assert server["calls"][0]["json"] == {"texts": ["a", "bcd"]}
