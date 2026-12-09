@@ -220,7 +220,7 @@ async def tree_engine(search_data, tree_files) -> AsyncIterator[SearchEngine]:
     """An engine that can run every style, with a fake decider."""
     engine = _engine(search_data, tree_files, FakeDecider())
     yield engine
-    await engine.engine.dispose()
+    await engine.close()
 
 
 async def _names(engine: SearchEngine, query: str, **options) -> list[str]:
@@ -382,10 +382,7 @@ class TestTextIndex:
         assert text_index.packages[text_index.package_codes[position]] == "Init"
 
     def test_records_which_database_it_fits(self, text_index, search_data):
-        """The fingerprint covers ids, names, modules and text lengths."""
-
-        def size(text):
-            return None if text is None else len(text.encode())
+        """The fingerprint covers all the text the index was built from."""
 
         def fingerprint(rows):
             return declarations_fingerprint(
@@ -393,20 +390,36 @@ class TestTextIndex:
                     r.id,
                     r.name,
                     r.module,
-                    size(r.source_text),
-                    size(r.informalization),
-                    size(r.docstring),
+                    r.docstring,
+                    r.source_text,
+                    r.informalization,
+                    r.dependencies,
                 )
                 for r in rows
             )
 
         rows = _rows(search_data)
+        last = rows[-1]
         assert text_index.fingerprint == fingerprint(rows)
         assert fingerprint(rows[:-1]) != fingerprint(rows)
-        renamed = [*rows[:-1], _replace(rows[-1], name=rows[-1].name + "'")]
-        moved = [*rows[:-1], _replace(rows[-1], module="Elsewhere.Module")]
-        longer = [*rows[:-1], _replace(rows[-1], source_text="theorem t : True")]
-        assert len({fingerprint(r) for r in (rows, renamed, moved, longer)}) == 4
+        swapped = "".join(reversed(last.source_text))  # Same length, other text.
+        variants = [
+            _replace(last, name=last.name + "'"),
+            _replace(last, module="Elsewhere.Module"),
+            _replace(last, source_text=swapped),
+            _replace(last, informalization=(last.informalization or "") + "."),
+            _replace(last, docstring="cat" if last.docstring != "cat" else "dog"),
+            _replace(last, dependencies='["Some.other.declaration"]'),
+        ]
+        prints = {fingerprint([*rows[:-1], variant]) for variant in variants}
+        assert len(prints | {fingerprint(rows)}) == len(variants) + 1
+        # Values cannot run into one another.
+        assert declarations_fingerprint([(1, "ab", "c")]) != declarations_fingerprint(
+            [(1, "a", "bc")]
+        )
+        assert declarations_fingerprint([(1, None, "")]) != declarations_fingerprint(
+            [(1, "", None)]
+        )
 
     def test_rejects_other_formats(self, tree_files, tmp_path):
         """An index written by another version is refused."""
@@ -530,7 +543,7 @@ class TestTreeStyles:
             found = await _names(engine, "Nat add", ranking="tree", packages=["Std"])
             everything = await _names(engine, "Nat add", ranking="tree")
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
         assert any(not name.startswith("Std.") for name in everything)
         assert all(name.startswith("Std.") for name in found)
@@ -573,7 +586,7 @@ class TestTreeStyles:
             assert engine.preload("tree").name == "tree"
             assert engine._text_index is not None and engine._tree_model is not None
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
 
 class TestDeciderStage:
@@ -588,7 +601,7 @@ class TestDeciderStage:
             with capture_search_trace() as trace:
                 decided = await _names(engine, "Nat", ranking="tree+jev", limit=6)
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
         assert decider.calls == [("Nat", tree[:3])]
         assert decided == tree[:3][::-1] + tree[3:]
@@ -602,7 +615,7 @@ class TestDeciderStage:
             tree = await _names(engine, "Nat", ranking="tree", limit=6)
             decided = await _names(engine, "Nat", ranking="tree+jev", limit=6)
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
         assert decided == tree
 
@@ -615,7 +628,7 @@ class TestDeciderStage:
             with capture_search_trace() as trace:
                 decided = await _names(engine, "Nat", ranking="tree+jev", limit=6)
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
         assert decided == tree
         assert trace.decision_status == status
@@ -630,7 +643,7 @@ class TestDeciderStage:
             with caplog.at_level(logging.WARNING), capture_search_trace() as trace:
                 decided = await _names(engine, "Nat", ranking="tree+jev", limit=6)
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
         assert decided == tree and trace.decision_status == "error"
         assert "AttributeError" in caplog.text and "has no attribute" not in caplog.text
@@ -648,7 +661,7 @@ class TestDeciderStage:
             with capture_search_trace() as trace:
                 decided = await _names(engine, "Nat", ranking="tree+jev", limit=6)
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
         assert decided == tree and trace.decision_status == "error"
 
@@ -669,7 +682,7 @@ class TestDeciderStage:
             with pytest.raises(asyncio.CancelledError):
                 await task
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
     async def test_decider_sees_top_n_even_with_small_limit(
         self, search_data, tree_files
@@ -680,7 +693,7 @@ class TestDeciderStage:
         try:
             await _names(engine, "Nat", ranking="tree+jev", limit=2)
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
         assert len(decider.calls[0][1]) == 5
 
@@ -710,7 +723,7 @@ class TestStyleResolution:
             assert trace.ranking == "reranker"
             assert trace.score_kind == "reranker_combined"
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
     async def test_unknown_style(self, search_data):
         """An unknown style is an error naming the choices."""
@@ -719,7 +732,7 @@ class TestStyleResolution:
             with pytest.raises(SearchStyleError, match="tree\\+jev"):
                 await engine.search("Nat.add", bm25_k=20, ranking="best")
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
     async def test_requested_style_must_run(self, search_data, tmp_path):
         """A requested tree style without its files is an error."""
@@ -728,7 +741,7 @@ class TestStyleResolution:
             with pytest.raises(SearchStyleError, match="cannot run"):
                 await engine.search("Nat.add", bm25_k=20, ranking="tree")
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
     async def test_text_index_of_another_database(
         self, search_data, tree_files, tmp_path
@@ -743,7 +756,7 @@ class TestStyleResolution:
             with pytest.raises(SearchStyleError, match="another database"):
                 await engine.search("Nat.add", bm25_k=20, ranking="tree")
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
     @pytest.mark.parametrize(
         "change",
@@ -752,6 +765,10 @@ class TestStyleResolution:
             {"module": "Std.Moved"},
             {"source_text": "theorem changed : True := trivial"},
             {"informalization": "**Changed.** Another description."},
+            {"same length": "source_text"},
+            {"same length": "informalization"},
+            {"dependencies": '["Nat.succ", "Some.other.declaration"]'},
+            {"docstring": "A docstring nobody had written."},
         ],
     )
     async def test_text_index_of_a_changed_database(
@@ -759,6 +776,11 @@ class TestStyleResolution:
     ):
         """Same ids but another name, module or text: still another database."""
         rows = _rows(search_data)
+        if field := change.get("same length"):
+            text = getattr(rows[0], field)
+            swapped = text[:-3] + ("dog" if text[-3:] != "dog" else "cat")
+            assert len(swapped) == len(text) and swapped != text
+            change = {field: swapped}
         rows[0] = _replace(rows[0], **change)
         build_text_index(rows, tmp_path / "text_index")
         engine = _engine(
@@ -767,7 +789,7 @@ class TestStyleResolution:
         try:
             assert "another database" in engine.unavailable(get_style("tree"))
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
     async def test_fingerprint_agrees_on_unusual_text(self, tmp_path):
         """The index and the database agree on NULs, non-ASCII text and NULLs."""
@@ -849,7 +871,7 @@ class TestStyleResolution:
                 await engine.search("Nat.add", bm25_k=20)
             reason = engine.unavailable(get_style("tree"))
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
         assert first and trace.ranking == "reranker" and again.ranking == "reranker"
         assert "using reranker" in caplog.text
@@ -868,7 +890,7 @@ class TestStyleResolution:
                 engine.preload("tree")
             assert await engine.search("Nat.add", bm25_k=20)  # The default works.
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
     async def test_lightgbm_that_cannot_be_loaded(
         self, search_data, tree_files, monkeypatch
@@ -885,7 +907,7 @@ class TestStyleResolution:
             with capture_search_trace() as trace:
                 await engine.search("Nat.add", bm25_k=20)
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
         assert trace.ranking == "reranker"
 
@@ -896,7 +918,7 @@ class TestStyleResolution:
             with pytest.raises(SearchStyleError, match="JEV_OPENROUTER_API_KEY"):
                 await engine.search("Nat.add", bm25_k=20, ranking="tree+jev")
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
     async def test_default_falls_back_to_tree(self, search_data, tree_files, caplog):
         """A server default of tree+jev without a key runs tree, with a warning."""
@@ -910,7 +932,7 @@ class TestStyleResolution:
             with caplog.at_level(logging.WARNING), capture_search_trace() as trace:
                 await engine.search("Nat.add", bm25_k=20)
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
         assert trace.ranking == "tree"
         assert "using tree" in caplog.text
@@ -924,7 +946,7 @@ class TestStyleResolution:
             with capture_search_trace() as trace:
                 await engine.search("Nat.add", bm25_k=20)
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
         assert trace.ranking == "reranker"
 
@@ -937,7 +959,7 @@ class TestStyleResolution:
             with capture_search_trace() as trace:
                 await engine.search("Nat.add", bm25_k=20)
         finally:
-            await engine.engine.dispose()
+            await engine.close()
 
         assert trace.ranking == "fusion"
         assert engine._reranker_client.calls == []
@@ -1001,6 +1023,7 @@ def jev(monkeypatch):
     """Build an OpenRouterDecider whose HTTP calls go to a handler."""
     monkeypatch.setenv("JEV_OPENROUTER_API_KEY", "test-key")
     requests: list[httpx.Request] = []
+    built: list[OpenRouterDecider] = []
 
     def build(handler, **settings) -> OpenRouterDecider:
         async def record(request):
@@ -1012,9 +1035,33 @@ def jev(monkeypatch):
             DeciderSettings(**settings), transport=httpx.MockTransport(record)
         )
         decider.requests = requests
+        built.append(decider)
         return decider
 
-    return build
+    yield build
+    for decider in built:
+        decider.close()
+
+
+class CountingTransport(httpx.AsyncBaseTransport):
+    """A transport that answers every request and counts what happens to it."""
+
+    def __init__(self):
+        """Nothing has happened yet."""
+        self.requests = 0
+        self.closes = 0
+        self.threads: set[str] = set()
+
+    async def handle_async_request(self, request):
+        """Answer as Jev would."""
+        self.requests += 1
+        self.threads.add(threading.current_thread().name)
+        response = _answer(request)
+        return httpx.Response(200, content=response.content)
+
+    async def aclose(self):
+        """Count the close."""
+        self.closes += 1
 
 
 def _answer(request: httpx.Request, cost: float = 0.0002) -> httpx.Response:
@@ -1088,7 +1135,7 @@ class TestOpenRouterDecider:
         assert time.monotonic() - started < 0.45
 
     async def test_timeout_stops_the_request(self, jev):
-        """At the deadline the request itself is cancelled; no thread is left."""
+        """At the deadline the request itself is cancelled, not just left."""
         state = {"cancelled": False, "finished": False}
 
         async def slow(request):
@@ -1100,13 +1147,12 @@ class TestOpenRouterDecider:
             state["finished"] = True
             return _answer(request)
 
-        threads = threading.active_count()
         decider = jev(slow, timeout_s=0.1)
         decision = await decider.decide("q", [_declaration(1)])
+        await asyncio.sleep(0.05)
 
         assert decision.status == "timeout"
         assert state == {"cancelled": True, "finished": False}
-        assert threading.active_count() == threads
         await asyncio.sleep(0.6)
         assert not state["finished"]
 
@@ -1158,7 +1204,8 @@ class TestOpenRouterDecider:
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        assert state["cancelled"] and decider.breaker.allow()
+        await asyncio.sleep(0.05)
+        assert state["cancelled"] and decider.breaker.admit() is not None
 
     @pytest.mark.parametrize(
         "payload",
@@ -1213,6 +1260,68 @@ class TestOpenRouterDecider:
         assert decision.status == "error" and decision.scores is None
         assert "RuntimeError" in caplog.text and "secret" not in caplog.text
 
+    def test_event_loops_come_and_go_with_one_client(self, monkeypatch):
+        """Many asyncio.run lifecycles share one client, closed exactly once."""
+        monkeypatch.setenv("JEV_OPENROUTER_API_KEY", "test-key")
+        transport = CountingTransport()
+        decider = OpenRouterDecider(DeciderSettings(), transport=transport)
+        before = threading.active_count()
+
+        statuses = [
+            asyncio.run(decider.decide("q", [_declaration(1)])).status for _ in range(5)
+        ]
+
+        assert statuses == ["ok"] * 5 and transport.requests == 5
+        assert transport.threads == {"lean-explore-decider"}
+        assert threading.active_count() == before + 1 and transport.closes == 0
+        decider.close()
+        assert transport.closes == 1 and threading.active_count() == before
+        decider.close()
+        assert transport.closes == 1
+
+    async def test_aclose_closes_the_client_and_ends_decisions(self, monkeypatch):
+        """After aclose the client is closed and decisions keep the order."""
+        monkeypatch.setenv("JEV_OPENROUTER_API_KEY", "test-key")
+        transport = CountingTransport()
+        decider = OpenRouterDecider(DeciderSettings(), transport=transport)
+        assert (await decider.decide("q", [_declaration(1)])).status == "ok"
+
+        await decider.aclose()
+        after = await decider.decide("q", [_declaration(1)])
+
+        assert transport.closes == 1 and transport.requests == 1
+        assert after.status == "error" and after.scores is None
+
+    async def test_close_cancels_requests_in_flight(self, jev):
+        """Closing while a request is out cancels it and returns promptly."""
+        state = {"cancelled": False}
+
+        async def slow(request):
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                state["cancelled"] = True
+                raise
+
+        decider = jev(slow, timeout_s=3.0)
+        task = asyncio.ensure_future(decider.decide("q", [_declaration(1)]))
+        await asyncio.sleep(0.05)
+        started = time.monotonic()
+        await decider.aclose()
+        decision = await task
+
+        assert state["cancelled"] and time.monotonic() - started < 1.0
+        assert decision.scores is None
+
+    async def test_never_used_decider_closes_quietly(self, monkeypatch):
+        """Closing a decider that made no request starts nothing."""
+        before = threading.active_count()
+        decider = OpenRouterDecider(DeciderSettings(), transport=CountingTransport())
+
+        await decider.aclose()
+
+        assert threading.active_count() == before
+
     async def test_one_decider_serves_several_event_loops(self, monkeypatch):
         """Each event loop gets its own connection pool."""
         monkeypatch.setenv("JEV_OPENROUTER_API_KEY", "test-key")
@@ -1226,6 +1335,7 @@ class TestOpenRouterDecider:
         first = await asyncio.to_thread(run)
         second = await asyncio.to_thread(run)
         here = await decider.decide("q", [_declaration(1)])
+        await decider.aclose()
 
         assert (first, second, here.status) == ("ok", "ok", "ok")
 
@@ -1339,19 +1449,21 @@ class TestCircuitBreaker:
     def test_opens_and_recovers(self):
         """It opens, lets a call through after the cooldown, then closes."""
         breaker = CircuitBreaker(failures=2, cooldown_s=0.05)
-        breaker.record(False)
-        assert breaker.allow()
-        breaker.record(False)
-        assert not breaker.allow()
+        breaker.record(breaker.admit(), False)
+        token = breaker.admit()
+        assert token is not None
+        breaker.record(token, False)
+        assert breaker.admit() is None
         time.sleep(0.06)
-        assert breaker.allow()
-        breaker.record(True)
-        assert breaker.allow()
+        probe = breaker.admit()
+        assert probe is not None
+        breaker.record(probe, True)
+        assert breaker.admit() is not None and breaker.admit() is not None
 
     def test_half_open_admits_one_probe(self):
         """After the cooldown only one caller gets through until it reports."""
         breaker = CircuitBreaker(failures=1, cooldown_s=0.05)
-        breaker.record(False)
+        breaker.record(breaker.admit(), False)
         time.sleep(0.06)
 
         barrier = threading.Barrier(16)
@@ -1359,7 +1471,7 @@ class TestCircuitBreaker:
 
         def caller():
             barrier.wait()
-            admitted.append(breaker.allow())
+            admitted.append(breaker.admit())
 
         threads = [threading.Thread(target=caller) for _ in range(16)]
         for thread in threads:
@@ -1367,62 +1479,107 @@ class TestCircuitBreaker:
         for thread in threads:
             thread.join()
 
-        assert admitted.count(True) == 1
-        assert not breaker.allow()
+        assert sum(token is not None for token in admitted) == 1
+        assert breaker.admit() is None
 
     def test_failed_probe_reopens_at_once(self):
         """One failed probe opens the circuit for a whole new cooldown."""
         breaker = CircuitBreaker(failures=3, cooldown_s=0.05)
         for _ in range(3):
-            breaker.record(False)
+            breaker.record(breaker.admit(), False)
         time.sleep(0.06)
-        assert breaker.allow()
-        breaker.record(False)
+        probe = breaker.admit()
+        breaker.record(probe, False)
 
-        assert not breaker.allow()
+        assert breaker.admit() is None
         time.sleep(0.06)
-        assert breaker.allow()
-        breaker.record(True)
-        assert breaker.allow() and breaker.allow()
+        probe = breaker.admit()
+        assert probe is not None
+        breaker.record(probe, True)
+        assert breaker.admit() is not None
 
     def test_abandoned_probe_frees_the_slot(self):
         """A probe that ends without an outcome lets the next caller probe."""
         breaker = CircuitBreaker(failures=1, cooldown_s=0.05)
-        breaker.record(False)
+        breaker.record(breaker.admit(), False)
         time.sleep(0.06)
-        assert breaker.allow() and not breaker.allow()
-        breaker.abandon()
+        probe = breaker.admit()
+        assert probe is not None and breaker.admit() is None
+        breaker.abandon(probe)
 
-        assert breaker.allow()
+        assert breaker.admit() is not None
 
-    def test_lost_probe_expires(self):
-        """A probe that never reports is given up after probe_s."""
-        breaker = CircuitBreaker(failures=1, cooldown_s=0.02, probe_s=0.05)
-        breaker.record(False)
+    def test_probe_keeps_its_slot_for_its_lease(self):
+        """A probe with a long deadline is not doubled while it is running."""
+        breaker = CircuitBreaker(failures=1, cooldown_s=0.02)
+        breaker.record(breaker.admit(), False)
         time.sleep(0.03)
-        assert breaker.allow() and not breaker.allow()
+        probe = breaker.admit(lease_s=60.0)
+        time.sleep(0.1)
+
+        assert probe is not None and breaker.admit(lease_s=60.0) is None
+        breaker.record(probe, True)
+        assert breaker.admit() is not None
+
+    @pytest.mark.parametrize("late", ["abandon", "failure", "success"])
+    def test_expired_probe_cannot_touch_its_successor(self, late):
+        """What a replaced probe reports later changes nothing."""
+        breaker = CircuitBreaker(failures=1, cooldown_s=0.02)
+        breaker.record(breaker.admit(), False)
+        time.sleep(0.03)
+        first = breaker.admit(lease_s=0.05)
         time.sleep(0.06)
+        second = breaker.admit(lease_s=60.0)
+        assert first is not None and second is not None and first != second
 
-        assert breaker.allow()
+        if late == "abandon":
+            breaker.abandon(first)
+        else:
+            breaker.record(first, late == "success")
 
-    def test_late_failure_does_not_extend_an_open_circuit(self):
-        """A call admitted before the circuit opened cannot reopen it later."""
-        breaker = CircuitBreaker(failures=1, cooldown_s=0.05)
-        breaker.record(False)
+        # The second probe still holds the slot, and the circuit is still open.
+        assert breaker.admit(lease_s=60.0) is None
+        breaker.record(second, True)
+        assert breaker.admit() is not None
+
+    def test_expired_probe_still_counts_if_nobody_replaced_it(self):
+        """A slow probe's own result is its result until another takes over."""
+        breaker = CircuitBreaker(failures=1, cooldown_s=0.02)
+        breaker.record(breaker.admit(), False)
         time.sleep(0.03)
-        breaker.record(False)  # A slow call from before the circuit opened.
+        probe = breaker.admit(lease_s=0.01)
         time.sleep(0.03)
+        breaker.record(probe, True)
 
-        assert breaker.allow()
+        assert breaker.admit() is not None and breaker.admit() is not None
+
+    def test_calls_from_before_it_opened_do_not_count_later(self):
+        """Outcomes of calls admitted before the circuit opened are dropped."""
+        breaker = CircuitBreaker(failures=2, cooldown_s=0.03)
+        slow, other = breaker.admit(), breaker.admit()
+        breaker.record(breaker.admit(), False)
+        breaker.record(other, False)  # Opens.
+        time.sleep(0.02)
+        breaker.record(slow, False)  # Does not restart the cooldown.
+        time.sleep(0.02)
+        probe = breaker.admit()
+        assert probe is not None
+        breaker.record(slow, True)  # Does not close it either.
+        assert breaker.admit() is None
+        breaker.record(probe, True)
+        # Closed again: an old failure does not count towards opening it.
+        breaker.record(slow, False)
+        breaker.record(other, False)
+        assert breaker.admit() is not None
 
     def test_success_resets_the_count(self):
         """Failures separated by a success do not open it."""
         breaker = CircuitBreaker(failures=2, cooldown_s=60)
-        breaker.record(False)
-        breaker.record(True)
-        breaker.record(False)
+        breaker.record(breaker.admit(), False)
+        breaker.record(breaker.admit(), True)
+        breaker.record(breaker.admit(), False)
 
-        assert breaker.allow()
+        assert breaker.admit() is not None
 
 
 class TestQueryForms:
@@ -1544,7 +1701,7 @@ async def test_first_tree_search_loads_off_the_event_loop(
     try:
         pause = await _longest_pause(_names(engine, "Nat.add", ranking="tree"))
     finally:
-        await engine.engine.dispose()
+        await engine.close()
 
     assert len(loaded_in) == 2
     assert all(name.startswith("lean-explore-search") for name in loaded_in)
@@ -1572,7 +1729,7 @@ async def test_concurrent_first_searches_load_once(
             *(_names(engine, "Nat.add", ranking="tree") for _ in range(6))
         )
     finally:
-        await engine.engine.dispose()
+        await engine.close()
 
     assert len(loads) == 1
     assert all(found == results[0] and found for found in results)
@@ -1615,3 +1772,140 @@ def test_ivf_search_does_not_change_the_shared_index(search_data: SearchData):
         assert set(everything) == set(truth[0].tolist())
         assert set(approximate) <= set(range(400))
     assert any(set(a) != set(e) for a, e in results)
+
+
+async def test_searches_during_the_first_load_leave_the_loop_free(
+    search_data, tree_files, monkeypatch
+):
+    """While one search loads the tree's files, others never stall the loop.
+
+    The second and third searches arrive while the first holds the load:
+    they wait for it in worker threads, not on the event loop.
+    """
+    from lean_explore.search import engine as engine_module
+
+    class SlowTextIndex(TextIndex):
+        def __init__(self, directory):
+            time.sleep(0.35)
+            super().__init__(directory)
+
+    monkeypatch.setattr(engine_module, "TextIndex", SlowTextIndex)
+    engine = _engine(search_data, tree_files, default_ranking="tree")
+    fingerprint = engine._database_fingerprint
+
+    def slow_fingerprint():
+        time.sleep(0.2)
+        return fingerprint()
+
+    monkeypatch.setattr(engine, "_database_fingerprint", slow_fingerprint)
+
+    async def staggered():
+        first = asyncio.ensure_future(_names(engine, "Nat.add", ranking="tree"))
+        await asyncio.sleep(0.1)  # The first search is checking or loading now.
+        return await asyncio.gather(
+            first,
+            _names(engine, "Nat.add", ranking="tree"),
+            _names(engine, "Nat.add"),  # The default, resolved by fallback rules.
+            _names(engine, "Nat.add", ranking="fusion"),
+        )
+
+    try:
+        pause = await _longest_pause(staggered())
+    finally:
+        await engine.close()
+
+    assert pause < 0.15
+
+
+async def test_fusion_search_leaves_the_event_loop_free(search_data, monkeypatch):
+    """The default styles' index searches run in worker threads too."""
+    engine = _engine(search_data)
+    names, semantic = engine.indexes.name_candidates, engine.indexes.semantic_candidates
+    threads: set[str] = set()
+
+    def slow_names(*arguments):
+        threads.add(threading.current_thread().name)
+        time.sleep(0.25)
+        return names(*arguments)
+
+    def slow_semantic(*arguments, **options):
+        threads.add(threading.current_thread().name)
+        time.sleep(0.25)
+        return semantic(*arguments, **options)
+
+    monkeypatch.setattr(engine.indexes, "name_candidates", slow_names)
+    monkeypatch.setattr(engine.indexes, "semantic_candidates", slow_semantic)
+    try:
+        pause = await _longest_pause(_names(engine, "Nat.add"))
+    finally:
+        await engine.close()
+
+    assert threads and all(t.startswith("lean-explore-search") for t in threads)
+    assert pause < 0.15
+
+
+class TestClosing:
+    """Closing an engine releases what it started."""
+
+    async def test_close_stops_threads_and_deciders(self, search_data, tree_files):
+        """The worker threads end, the decider is closed, searches fail."""
+
+        class Closable(FakeDecider):
+            closed = 0
+
+            async def aclose(self):
+                self.closed += 1
+
+        decider = Closable()
+        engine = _engine(search_data, tree_files, decider)
+        assert await _names(engine, "Nat.add", ranking="tree+jev")
+        assert any(
+            t.name.startswith("lean-explore-search") for t in threading.enumerate()
+        )
+
+        await engine.close()
+        await engine.close()
+
+        assert decider.closed == 1
+        assert not any(
+            t.name.startswith("lean-explore-search") for t in threading.enumerate()
+        )
+        with pytest.raises(RuntimeError, match="closed"):
+            await engine.search("Nat.add", bm25_k=20)
+
+    async def test_context_manager(self, search_data):
+        """An engine used with ``async with`` is closed on the way out."""
+        async with _engine(search_data) as engine:
+            assert await _names(engine, "Nat.add")
+        with pytest.raises(RuntimeError, match="closed"):
+            await engine.search("Nat.add", bm25_k=20)
+
+    async def test_close_waits_off_the_loop_and_cancels_queued_work(self, search_data):
+        """Running work finishes, queued work is cancelled, the loop stays free."""
+        engine = _engine(search_data)
+        engine._worker_count = 1
+        release = threading.Event()
+        ran: list[int] = []
+
+        def job(i):
+            release.wait(0.3)
+            ran.append(i)
+
+        tasks = [asyncio.ensure_future(engine._in_worker(job, i)) for i in range(4)]
+        await asyncio.sleep(0.05)
+
+        pause = await _longest_pause(engine.close())
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        assert ran == [0] and results[0] is None
+        assert all(isinstance(r, asyncio.CancelledError) for r in results[1:])
+        assert pause < 0.15
+
+    async def test_service_closes_its_engine(self, search_data):
+        """Service.close and its context manager close the engine."""
+        from lean_explore.search.service import Service
+
+        async with Service(engine=_engine(search_data)) as service:
+            assert await service.get_by_id(1) is not None
+        with pytest.raises(RuntimeError, match="closed"):
+            await service.search("Nat.add")

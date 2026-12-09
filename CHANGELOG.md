@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Package filters given the old names PhysLean and HepLean also match Physlib,
   and `lean4` matches Init, Std and Lean; the name given still matches itself.
 - Search traces record the style and the time spent in each stage.
+- `SearchEngine.close()` and `Service.close()` (both also async context
+  managers) stop the engine's worker threads and close its connections; the
+  MCP server closes its local engine on exit.
+- `extract --update` removes the text index when a declaration's source,
+  docstring, module or dependencies changed, even if the other indices are
+  still valid.
 - Informalization can send its requests through the OpenRouter API, the Codex
   command-line tool or the Claude Code command-line tool
   (`--informalize-provider`, `--informalize-reasoning-effort`).

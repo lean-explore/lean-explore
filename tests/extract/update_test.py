@@ -217,6 +217,34 @@ async def test_indices_are_removed_when_they_no_longer_match(
     await engine.dispose()
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"docstring": "Another docstring."},
+        {"dependencies": ["B"]},
+        {"source_text": "theorem A : True := by trivial"},
+    ],
+)
+async def test_text_index_is_removed_when_only_its_inputs_changed(
+    tmp_path, previous_runs, sources, fields
+):
+    """A change that keeps the description still outdates the text index."""
+    engine = await described_database(tmp_path, [stored("A")], previous_runs)
+    directory = tmp_path / "run"
+    _write_indices(directory)
+    sources["declarations"] = [parsed("A", **fields)]
+
+    summary = await update_declarations(engine, index_directory=directory)
+
+    left = [name for name in update.INDEX_FILES if (directory / name).exists()]
+    if summary.stale:
+        assert left == []
+    else:
+        assert summary.reindexed == 1
+        assert left == [name for name in update.INDEX_FILES if name != "text_index"]
+    await engine.dispose()
+
+
 async def test_nothing_is_parsed_when_no_package_moved(
     tmp_path, previous_runs, sources
 ):

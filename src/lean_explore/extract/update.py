@@ -78,6 +78,9 @@ INDEX_FILES = (
 )
 """The search indices of an extraction, which refer to declarations by id."""
 
+TEXT_INDEX = "text_index"
+"""The index that also reads sources, docstrings, modules and dependencies."""
+
 _DECLARATIONS = cast(Table, DBDeclaration.__table__)
 _CONTEXTS = cast(Table, StatementContext.__table__)
 _FINGERPRINTS = cast(Table, InformalizationInput.__table__)
@@ -105,6 +108,8 @@ class UpdateSummary:
         skipped: Nothing was parsed, as every package is at its recorded commit.
         added: Declarations inserted.
         changed: Declarations whose extracted columns were replaced.
+        reindexed: Those of them whose module, docstring, source or
+            dependencies changed, which the text index reads.
         removed: Declarations deleted.
         stale: Descriptions cleared because their inputs changed.
     """
@@ -112,6 +117,7 @@ class UpdateSummary:
     skipped: bool = False
     added: int = 0
     changed: int = 0
+    reindexed: int = 0
     removed: int = 0
     stale: int = 0
 
@@ -120,6 +126,16 @@ class UpdateSummary:
         """Whether the search indices no longer match the database."""
         return bool(self.added or self.removed or self.stale)
 
+    @property
+    def outdates_text_index(self) -> bool:
+        """Whether the text index no longer matches the database.
+
+        It reads each declaration's source, docstring, module and
+        dependencies, so it is outdated by a change that leaves the other
+        indices valid, such as a new proof under an unchanged statement.
+        """
+        return self.outdates_indices or bool(self.reindexed)
+
 
 @dataclass
 class _Changes:
@@ -127,6 +143,8 @@ class _Changes:
 
     added: list[Declaration] = field(default_factory=list)
     changed: list[dict[str, Any]] = field(default_factory=list)
+    reindexed: int = 0
+    """Changed rows that differ in more than their source link."""
     removed: list[str] = field(default_factory=list)
     rebound: set[str] = field(default_factory=set)
     """Names whose statement now refers to other declarations than before."""
@@ -181,8 +199,13 @@ async def _compare(
                 changes.removed.append(name)
             continue
         values = declaration_values(parsed[name])
-        if [values[column.key] for column in _EXTRACTED_COLUMNS] != stored:
+        new = [values[column.key] for column in _EXTRACTED_COLUMNS]
+        if new != stored:
             changes.changed.append({"row_id": identifier, **values})
+            changes.reindexed += any(
+                column is not DBDeclaration.source_link and value != old
+                for column, value, old in zip(_EXTRACTED_COLUMNS, new, stored)
+            )
             if _references(values["dependencies"]) != _references(stored[-1]):
                 changes.rebound.add(name)
     changes.added = [
@@ -301,6 +324,20 @@ def remove_search_indices(directory: Path) -> None:
     logger.info("Removed the search indices of %s; run --index to rebuild", directory)
 
 
+def remove_text_index(directory: Path) -> None:
+    """Remove an extraction's text index, leaving its other indices.
+
+    The tree search styles then fall back until it is built again.
+
+    Args:
+        directory: Directory of the extraction.
+    """
+    path = directory / TEXT_INDEX
+    if path.is_dir():
+        shutil.rmtree(path)
+        logger.info("Removed the text index of %s; run --index to rebuild", directory)
+
+
 class UpdateRefusedError(RuntimeError):
     """The fetched sources cannot be what the database should be made to match."""
 
@@ -377,6 +414,7 @@ async def _apply(
     return UpdateSummary(
         added=len(changes.added),
         changed=len(changes.changed),
+        reindexed=changes.reindexed,
         removed=len(changes.removed),
         stale=stale,
     )
@@ -445,8 +483,11 @@ async def update_declarations(
             summary = await _apply_prompt_change(session, versions, state)
         else:
             summary = await _apply(session, parsed, versions, state)
-        if index_directory is not None and summary.outdates_indices:
-            remove_search_indices(index_directory)
+        if index_directory is not None:
+            if summary.outdates_indices:
+                remove_search_indices(index_directory)
+            elif summary.outdates_text_index:
+                remove_text_index(index_directory)
     logger.info(
         "Update: %d added, %d changed, %d removed, %d descriptions cleared",
         summary.added,

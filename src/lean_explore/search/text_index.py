@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 TEXT_INDEX_DIRNAME = "text_index"
 """Directory of the text index inside a data directory."""
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 K1, B, NAME_WEIGHT, SOURCE_CHARS = 1.2, 0.75, 3, 1500
 
 _WORD = re.compile(r"[A-Za-z][a-z]*|[A-Z]+(?![a-z])|\d+|[^\sA-Za-z\d_.()\[\]{},:]")
@@ -71,43 +71,33 @@ STATIC_COLUMNS = (
 )
 
 
-def declarations_fingerprint(
-    rows: Iterable[
-        tuple[int, str | None, str | None, int | None, int | None, int | None]
-    ],
-) -> str:
-    """A fingerprint of the declarations an index was built from.
+def declarations_fingerprint(rows: Iterable[Sequence[object]]) -> str:
+    """A digest of everything the text index is built from.
 
-    It covers every declaration's id, name and module and the lengths in UTF-8
-    bytes of its source, description and docstring, so it changes when
-    declarations are
-    added, removed, renamed or moved, and when their text changes length. It
-    can be recomputed from the database in about a second without reading it
-    into Python (see SearchEngine).
+    It covers each declaration's id, name, module, docstring, source,
+    description and dependencies, in full, so any change to what the index
+    read gives another fingerprint. SearchEngine recomputes it from the
+    database to tell whether an index still fits (a few seconds for 400,000
+    declarations, once, off the event loop).
 
     Args:
-        rows: ``(id, name, module, source length, description length,
-            docstring length)`` per declaration, in ascending id order; a
-            length is None where the text is missing.
+        rows: ``(id, name, module, docstring, source, description,
+            dependencies)`` per declaration, in ascending id order.
 
     Returns:
         A hex digest.
     """
-    digest = hashlib.sha256()
+    digest = hashlib.blake2b(digest_size=32)
     for row in rows:
-        digest.update(
-            "\t".join("" if value is None else str(value) for value in row).encode()
-        )
+        for value in row:
+            if value is None:
+                digest.update(b"\x00")
+            else:
+                data = str(value).encode("utf-8", "surrogatepass")
+                digest.update(b"\x01%d:" % len(data))
+                digest.update(data)
         digest.update(b"\n")
     return digest.hexdigest()
-
-
-def _length(text: str | None) -> int | None:
-    """Length in UTF-8 bytes, as SQL's length of the text cast to a blob.
-
-    Bytes rather than characters: SQLite's character count stops at a NUL.
-    """
-    return None if text is None else len(text.encode("utf-8", "surrogatepass"))
 
 
 def tokens(text: str) -> list[str]:
@@ -305,9 +295,10 @@ def build_text_index(rows: Sequence[DeclarationText], output: Path) -> None:
                         r.id,
                         r.name,
                         r.module,
-                        _length(r.source_text),
-                        _length(r.informalization),
-                        _length(r.docstring),
+                        r.docstring,
+                        r.source_text,
+                        r.informalization,
+                        r.dependencies,
                     )
                     for r in rows
                 ),

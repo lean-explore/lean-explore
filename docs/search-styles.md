@@ -56,8 +56,14 @@ scores them with a LightGBM ranking model. The features are those the model was
 trained with; `lean_explore.search.tree_ranker.FEATURES` lists them, and a
 model that names any other feature is refused. Retrieval, features and scoring
 run in the engine's own worker threads (`LEAN_EXPLORE_SEARCH_WORKERS`, default
-4), not on the event loop; the first tree search also checks and loads the
-tree's files there.
+4), not on the event loop, in every style; the first tree search also checks
+and loads the tree's files there, and searches that arrive meanwhile wait for
+it in a worker, never on the event loop.
+
+An engine owns threads and connections: close it with `await engine.close()`
+or use it as `async with SearchEngine() as engine:` (`Service` has the same
+two). Closing cancels queued work, waits for running work off the event loop
+and closes the decision models' connections; searches afterwards fail.
 
 **Reranker.** The cross-encoder scores the first `rerank_top` candidates and
 its score is combined with lexical and structural signals
@@ -81,7 +87,11 @@ wrong shape or anything a decider raises, the order is kept.
   so nothing keeps running after it;
 - after three failures in a row the circuit opens for five minutes; then one
   search at a time probes the model, and the circuit closes when a probe
-  succeeds and opens for another five minutes when it fails;
+  succeeds and opens for another five minutes when it fails; a probe holds
+  its place for as long as its request can last, and an answer that arrives
+  after it was replaced is ignored;
+- requests go out from one background thread with one connection pool,
+  whichever event loop the search runs on, and `aclose()` closes it;
 - each call logs its status, latency and cost, never the query.
 
 `JEV_OPENROUTER_API_KEY` (or `OPENROUTER_API_KEY`) holds the key;
@@ -114,9 +124,13 @@ The extraction pipeline builds the text index with the other indices
 (`lean_explore.extract.index.build_text_index`). It holds BM25 weights over
 declaration text and, for every declaration, the token sets and attributes the
 features read. A text index is only valid for the database it was built from:
-it records a fingerprint of that database (every declaration's id, name and
-module, and the lengths of its source, description and docstring), and the
-engine compares it with the database once, in about a second. Files that are
+it records a digest of everything it read (every declaration's id, name,
+module, docstring, source, description and dependencies, in full), and the
+engine computes the same digest from the database once, in a worker thread
+(about four seconds for 400,000 declarations). An index built before a
+change to any of those, however small, is refused. `extract --update`
+removes the text index whenever one of them changed, also when the other
+indices stay valid (a new proof under an unchanged statement). Files that are
 present but cannot be loaded (another format, a damaged file, a model LightGBM
 rejects) make the tree styles unavailable like missing ones: a requested style
 is an error and a default falls back.

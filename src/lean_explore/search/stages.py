@@ -106,7 +106,10 @@ class FusionStage:
         engine = self.engine
         trace = current_search_trace()
         started = time.perf_counter()
-        name_scores = engine.indexes.name_candidates(query, bm25_k)
+        # Both searches run in the engine's worker threads, off the event loop.
+        name_scores = await engine._in_worker(
+            engine.indexes.name_candidates, query, bm25_k
+        )
         semantic_scores = await engine._semantic_candidates(query, faiss_k)
         fused = fuse_candidates(
             name_scores, semantic_scores, engine.fusion, DEPENDENCY_BOOST_POOL_SIZE

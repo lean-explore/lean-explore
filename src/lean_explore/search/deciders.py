@@ -16,7 +16,6 @@ import math
 import os
 import threading
 import time
-import weakref
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
@@ -95,74 +94,207 @@ class CircuitBreaker:
     ``cooldown_s`` seconds. It is then half-open: exactly one call, the probe,
     is let through while every other caller is still refused. The probe's
     success closes the circuit; its failure opens it again at once for another
-    cooldown. A probe that never reports back (its caller was cancelled and
-    did not call ``abandon``) is given up after ``probe_s`` seconds.
+    cooldown.
+
+    Every admission gets a token, and an outcome only counts if its token is
+    still the current one: a call admitted before the circuit last changed
+    state, or a probe that has since been replaced, reports into the void. A
+    probe holds its slot for the lease the caller asks for, which should
+    cover the call's own deadline; a probe that has not reported by then is
+    replaced by the next caller.
     """
 
-    def __init__(
-        self, failures: int = 3, cooldown_s: float = 300.0, probe_s: float = 30.0
-    ):
+    def __init__(self, failures: int = 3, cooldown_s: float = 300.0):
         """Initialize a closed circuit."""
         self.failures = failures
         self.cooldown_s = cooldown_s
-        self.probe_s = probe_s
         self._consecutive = 0
         self._open = False
         self._open_until = 0.0
-        self._probe_started: float | None = None
+        self._generation = 0
+        """Changes whenever the circuit opens, closes or admits a probe."""
+        self._probe: int | None = None
+        self._probe_until = 0.0
         self._lock = threading.Lock()
 
-    def allow(self) -> bool:
-        """Whether a call may go through now.
+    def admit(self, lease_s: float = 30.0) -> int | None:
+        """A token if a call may go through now, else None.
 
-        A caller that gets True must report with ``record`` or ``abandon``.
+        The caller reports the call's outcome with ``record``, or ``abandon``
+        if it ended without one, passing the token back.
+
+        Args:
+            lease_s: How long a probe may take before another is admitted;
+                at least the call's own deadline.
         """
         with self._lock:
             if not self._open:
-                return True
+                return self._generation
             now = time.monotonic()
             if now < self._open_until:
-                return False
-            probing = self._probe_started is not None
-            if probing and now - self._probe_started < self.probe_s:
-                return False
-            self._probe_started = now
-            return True
+                return None
+            if self._probe is not None and now < self._probe_until:
+                return None
+            self._generation += 1
+            self._probe = self._generation
+            self._probe_until = now + lease_s
+            return self._probe
 
-    def record(self, success: bool) -> None:
-        """Record the outcome of a call that ``allow`` let through."""
+    def record(self, token: int, success: bool) -> None:
+        """Record the outcome of the call admitted with this token."""
         with self._lock:
-            if success:
-                self._consecutive = 0
-                self._open = False
-                self._open_until = 0.0
-                self._probe_started = None
-                return
             if self._open:
-                # A failed probe reopens the circuit at once. A late failure
-                # of a call admitted before the circuit opened changes nothing.
-                if self._probe_started is not None:
-                    self._probe_started = None
+                if self._probe is None or token != self._probe:
+                    return  # Not the current probe: too late to matter.
+                self._probe = None
+                self._generation += 1
+                if success:
+                    self._open = False
+                    self._consecutive = 0
+                else:
                     self._open_until = time.monotonic() + self.cooldown_s
                     logger.warning(
                         "Decider probe failed; circuit open for another %.0f s",
                         self.cooldown_s,
                     )
                 return
+            if token != self._generation:
+                return  # Admitted before the circuit last opened.
+            if success:
+                self._consecutive = 0
+                return
             self._consecutive += 1
             if self._consecutive >= self.failures:
                 self._open = True
                 self._open_until = time.monotonic() + self.cooldown_s
                 self._consecutive = 0
+                self._generation += 1
                 logger.warning(
                     "Decider circuit opened for %.0f s after repeated failures",
                     self.cooldown_s,
                 )
 
-    def abandon(self) -> None:
-        """Give back a call that ended without an outcome (it was cancelled)."""
+    def abandon(self, token: int) -> None:
+        """Give back an admission that ended without an outcome (cancelled)."""
         with self._lock:
-            self._probe_started = None
+            if self._open and self._probe is not None and token == self._probe:
+                self._probe = None
+
+
+class _HttpLoop:
+    """One event loop in a daemon thread, owning one HTTP connection pool.
+
+    Searches may run on many event loops (a server that starts a loop per
+    request, tests, ``asyncio.run``), and an async client belongs to one. So
+    requests are sent from this loop whichever loop asks: connections are
+    reused across callers, cancelling the caller cancels the request, and
+    there is exactly one client to close.
+    """
+
+    def __init__(self, transport: httpx.AsyncBaseTransport | None = None):
+        """Nothing is started until the first request."""
+        self._transport = transport
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._client: httpx.AsyncClient | None = None
+        self._pid: int | None = None
+        self._closed = False
+
+    def _running_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("The decider is closed")
+            if self._loop is None or self._pid != os.getpid():
+                # First use, or a forked child: the parent's thread is not here.
+                loop = asyncio.new_event_loop()
+                thread = threading.Thread(
+                    target=loop.run_forever, name="lean-explore-decider", daemon=True
+                )
+                thread.start()
+                self._loop, self._thread = loop, thread
+                self._client, self._pid = None, os.getpid()
+            return self._loop
+
+    async def _send(
+        self, url: str, body: dict, headers: dict[str, str], timeout: float
+    ) -> object:
+        """One request, on this loop, cancelled after ``timeout`` seconds."""
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                http2=False,
+                limits=httpx.Limits(max_keepalive_connections=8),
+                transport=self._transport,
+            )
+        client = self._client
+
+        async def request() -> object:
+            response = await client.post(
+                url, json=body, headers=headers, timeout=httpx.Timeout(timeout)
+            )
+            response.raise_for_status()
+            return response.json()
+
+        return await asyncio.wait_for(request(), timeout)
+
+    async def post(
+        self, url: str, body: dict, headers: dict[str, str], timeout: float
+    ) -> object:
+        """Send a request from the caller's loop; cancellation carries over."""
+        loop = self._running_loop()  # Raises once closed.
+        future = asyncio.run_coroutine_threadsafe(
+            self._send(url, body, headers, timeout), loop
+        )
+        try:
+            # A little slack so the request's own deadline reports first.
+            return await asyncio.wait_for(asyncio.wrap_future(future), timeout + 0.25)
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            # Task.cancelling is Python 3.11; before it, trust the flag.
+            cancelling = getattr(task, "cancelling", lambda: 0)()
+            if future.cancelled() and self._closed and not cancelling:
+                # Cancelled by close(), not by the caller: a failure, so the
+                # search goes on in its own order.
+                raise RuntimeError("The decider was closed") from None
+            raise
+
+    @property
+    def started(self) -> bool:
+        """Whether there is a thread to stop."""
+        return self._loop is not None
+
+    def _take(self):
+        with self._lock:
+            self._closed = True
+            taken = (self._loop, self._thread) if self._pid == os.getpid() else None
+            self._loop = self._thread = None
+            return taken
+
+    async def _shutdown(self) -> None:
+        """Cancel what is in flight and close the client (on this loop)."""
+        current = asyncio.current_task()
+        tasks = [task for task in asyncio.all_tasks() if task is not current]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Cancel requests, close the client and stop the thread (blocking)."""
+        taken = self._take()
+        if taken is None or taken[0] is None:
+            return
+        loop, thread = taken
+        try:
+            asyncio.run_coroutine_threadsafe(self._shutdown(), loop).result(timeout)
+        except Exception as error:
+            logger.warning("Closing the decider's client: %s", type(error).__name__)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout)
+        if not loop.is_running():
+            loop.close()
 
 
 def _env(name: str, default: str) -> str:
@@ -211,8 +343,9 @@ class OpenRouterDecider:
 
     Each candidate gets one yes/no ("noul") question; the score is the model's
     probability of yes. Requests force zero data retention, share one HTTP
-    connection pool per event loop, and are cancelled at the settings' total
-    timeout, with at most one quick retry.
+    connection pool whatever event loop the search runs on, and are cancelled
+    at the settings' total timeout, with at most one quick retry. Call
+    ``aclose`` (or ``close``) when done; SearchEngine.close does.
     """
 
     def __init__(
@@ -234,9 +367,7 @@ class OpenRouterDecider:
         self.breaker = CircuitBreaker(
             self.settings.breaker_failures, self.settings.breaker_cooldown_s
         )
-        self._transport = transport
-        # An async client belongs to the event loop that created it.
-        self._clients: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+        self._http = _HttpLoop(transport)
 
     def available(self) -> str | None:
         """None if an API key is set, else why the decider cannot run."""
@@ -246,18 +377,19 @@ class OpenRouterDecider:
             )
         return None
 
-    def _http(self) -> httpx.AsyncClient:
-        """The connection pool of the running event loop."""
-        loop = asyncio.get_running_loop()
-        client = self._clients.get(loop)
-        if client is None:
-            client = httpx.AsyncClient(
-                http2=False,
-                limits=httpx.Limits(max_keepalive_connections=8),
-                transport=self._transport,
-            )
-            self._clients[loop] = client
-        return client
+    def close(self) -> None:
+        """Cancel requests in flight and close the connection pool (blocking).
+
+        Afterwards every decision fails and the search keeps its order.
+        """
+        self._http.close()
+
+    async def aclose(self) -> None:
+        """As ``close``, without blocking the event loop."""
+        if not self._http.started:
+            self._http.close()  # Nothing to wait for.
+            return
+        await asyncio.get_running_loop().run_in_executor(None, self._http.close)
 
     def _body(
         self, query: str, candidates: list[Declaration]
@@ -291,22 +423,16 @@ class OpenRouterDecider:
         after it. A read timeout alone would not do: it bounds the wait for
         each chunk, not the whole answer.
         """
-
-        async def request() -> object:
-            response = await self._http().post(
-                self.settings.endpoint,
-                json=body,
-                headers={
-                    "Authorization": f"Bearer {key}",
-                    "Content-Type": "application/json",
-                    **self.settings.extra_headers,
-                },
-                timeout=httpx.Timeout(timeout),
-            )
-            response.raise_for_status()
-            return response.json()
-
-        return await asyncio.wait_for(request(), timeout)
+        return await self._http.post(
+            self.settings.endpoint,
+            body,
+            {
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                **self.settings.extra_headers,
+            },
+            timeout,
+        )
 
     @staticmethod
     def _parse(answer: object, keys: list[str]) -> tuple[list[float], float | None]:
@@ -361,7 +487,9 @@ class OpenRouterDecider:
         key = self.settings.api_key()
         if key is None:
             return finish("no_key")
-        if not self.breaker.allow():
+        # A probe keeps its slot for as long as this call can last.
+        token = self.breaker.admit(lease_s=self.settings.timeout_s + 1.0)
+        if token is None:
             return finish("circuit_open")
         reported = False
         try:
@@ -392,14 +520,14 @@ class OpenRouterDecider:
                     status = "error"
                 else:
                     reported = True
-                    self.breaker.record(True)
+                    self.breaker.record(token, True)
                     return finish("ok", scores, cost)
             reported = True
-            self.breaker.record(False)
+            self.breaker.record(token, False)
             return finish(status)
         finally:
             if not reported:  # Cancelled before the call had an outcome.
-                self.breaker.abandon()
+                self.breaker.abandon(token)
 
 
 def make_decider(name: str) -> Decider:

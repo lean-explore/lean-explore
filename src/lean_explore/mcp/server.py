@@ -10,6 +10,7 @@ Command-line arguments:
 """
 
 import argparse
+import asyncio
 import logging
 import sys
 
@@ -152,7 +153,8 @@ def run_server(backend: str, log_level: str = "ERROR") -> None:
     logger.info("Starting Lean Explore MCP Server with backend: %s", backend)
 
     try:
-        attach_backend(mcp_app, build_backend(backend))
+        service = build_backend(backend)
+        attach_backend(mcp_app, service)
     except BackendInitializationError as error:
         _get_error_console().print(f"Error: {error}", markup=False)
         sys.exit(1)
@@ -163,6 +165,12 @@ def run_server(backend: str, log_level: str = "ERROR") -> None:
         logger.critical("MCP server exited with an unexpected error.", exc_info=True)
         sys.exit(1)
     finally:
+        close = getattr(service, "close", None)
+        if close is not None:
+            try:
+                asyncio.run(close())
+            except Exception:
+                logger.warning("Closing the search backend failed.", exc_info=True)
         logger.info("MCP server has shut down.")
 
 

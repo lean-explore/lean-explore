@@ -20,6 +20,18 @@ class Service:
         """
         self.engine = engine or SearchEngine()
 
+    async def close(self) -> None:
+        """Close the engine: its threads, connections and decision models."""
+        await self.engine.close()
+
+    async def __aenter__(self) -> "Service":
+        """Use the service as an async context manager."""
+        return self
+
+    async def __aexit__(self, *exception) -> None:
+        """Close the service."""
+        await self.close()
+
     async def search(
         self,
         query: str,

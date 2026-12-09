@@ -28,7 +28,7 @@ async def engine(search_data: SearchData) -> AsyncIterator[SearchEngine]:
         data_directory=search_data.directory,
     )
     yield search_engine
-    await search_engine.engine.dispose()
+    await search_engine.close()
 
 
 async def names(engine: SearchEngine, query: str, **options) -> list[str]:
@@ -264,7 +264,7 @@ class TestConstruction:
         try:
             results = await search_engine.search("prime number", bm25_k=20)
         finally:
-            await search_engine.engine.dispose()
+            await search_engine.close()
 
         assert results
 

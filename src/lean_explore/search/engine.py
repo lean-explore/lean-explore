@@ -27,7 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
-from sqlalchemy import LargeBinary, cast, create_engine, func, select
+from sqlalchemy import create_engine, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
@@ -213,10 +213,14 @@ class SearchEngine:
         self._text_index_problem: str | None = None
         self._text_index_checked = False
         self._tree_lock = threading.RLock()
+        """Guards the text index check and the tree's loads; these block, so
+        it is only taken off the event loop."""
         self._tree_loaded = False
         self._tree_load_problem: str | None = None
         self._worker_count = _env_int("LEAN_EXPLORE_SEARCH_WORKERS") or SEARCH_WORKERS
         self._workers: ThreadPoolExecutor | None = None
+        self._workers_lock = threading.Lock()
+        self._closed = False
 
     @property
     def embedding_client(self) -> "EmbeddingClient":
@@ -255,7 +259,9 @@ class SearchEngine:
     async def _semantic_candidates(self, query: str, k: int) -> dict[int, float]:
         """Embed the query, then retrieve candidates from the FAISS index."""
         response = await self.embedding_client.embed([query], is_query=True)
-        return self.indexes.semantic_candidates(response.embeddings[0], k)
+        return await self._in_worker(
+            self.indexes.semantic_candidates, response.embeddings[0], k
+        )
 
     async def _load_declarations(self, ids: list[int]) -> dict[int, Declaration]:
         """Load declarations by id, keyed by id; missing ids are omitted."""
@@ -294,32 +300,77 @@ class SearchEngine:
 
         The pool is separate from asyncio's default one, which the embedding
         and reranker clients use, so neither can starve the other.
+
+        Raises:
+            RuntimeError: If the engine is closed.
         """
-        if self._workers is None:
-            with self._tree_lock:
-                if self._workers is None:
-                    self._workers = ThreadPoolExecutor(
-                        max_workers=self._worker_count,
-                        thread_name_prefix="lean-explore-search",
-                    )
-        return await asyncio.get_running_loop().run_in_executor(
-            self._workers, partial(function, *arguments)
-        )
+        with self._workers_lock:  # Held for an instant; never while working.
+            if self._closed:
+                raise RuntimeError("The search engine is closed")
+            if self._workers is None:
+                self._workers = ThreadPoolExecutor(
+                    max_workers=self._worker_count,
+                    thread_name_prefix="lean-explore-search",
+                )
+            future = self._workers.submit(partial(function, *arguments))
+        return await asyncio.wrap_future(future)
+
+    async def close(self) -> None:
+        """Release the engine's threads, connections and decision models.
+
+        Searches after this fail; work still queued is cancelled, and work
+        that is running finishes first, without blocking the event loop.
+        Closing twice is harmless.
+        """
+        with self._workers_lock:
+            self._closed = True
+            workers, self._workers = self._workers, None
+        if workers is not None:
+            workers.shutdown(wait=False, cancel_futures=True)
+            await asyncio.get_running_loop().run_in_executor(
+                None, partial(workers.shutdown, wait=True)
+            )
+        deciders, self._deciders = list(self._deciders.values()), {}
+        for decider in deciders:
+            aclose = getattr(decider, "aclose", None)
+            if aclose is None:
+                continue
+            try:
+                await aclose()
+            except Exception as error:
+                logger.warning("Closing a decider failed: %s", type(error).__name__)
+        try:
+            await self.engine.dispose()
+        except Exception as error:  # Connections of loops that are gone.
+            logger.warning("Closing the database failed: %s", type(error).__name__)
+
+    async def __aenter__(self) -> "SearchEngine":
+        """Use the engine as an async context manager."""
+        return self
+
+    async def __aexit__(self, *exception) -> None:
+        """Close the engine."""
+        await self.close()
 
     def _database_fingerprint(self) -> str:
-        """The fingerprint of the database's declarations (see text_index)."""
+        """The fingerprint of the database's declarations (see text_index).
+
+        Reads every declaration's text, a page at a time: a few seconds for
+        400,000 declarations. Blocking, so never called on the event loop.
+        """
         url = make_url(self.db_url)
         sync_engine = create_engine(url.set(drivername=url.get_backend_name()))
         try:
             with sync_engine.connect() as connection:
-                rows = connection.execute(
+                rows = connection.execution_options(yield_per=2000).execute(
                     select(
                         Declaration.id,
                         Declaration.name,
                         Declaration.module,
-                        func.length(cast(Declaration.source_text, LargeBinary)),
-                        func.length(cast(Declaration.informalization, LargeBinary)),
-                        func.length(cast(Declaration.docstring, LargeBinary)),
+                        Declaration.docstring,
+                        Declaration.source_text,
+                        Declaration.informalization,
+                        Declaration.dependencies,
                     ).order_by(Declaration.id)
                 )
                 return declarations_fingerprint(
@@ -331,11 +382,14 @@ class SearchEngine:
     def _check_text_index(self) -> str | None:
         """Why the text index does not fit the database, or None if it does.
 
-        The text index records a fingerprint of the declarations it was built
-        from: their ids, names, modules and text lengths in bytes. It is compared with
-        the database's once per engine; that reads a few columns of every
-        declaration (about a second for 400,000) and loads no index.
+        The text index records a digest of everything it was built from. It
+        is compared with the database's once per engine. The first call
+        blocks for seconds, so on the event loop it is only ever made after a
+        worker has done it (see _runnable_style); later calls read the
+        answer without taking the lock.
         """
+        if self._text_index_checked:
+            return self._text_index_problem
         with self._tree_lock:
             if not self._text_index_checked:
                 try:
@@ -459,9 +513,7 @@ class SearchEngine:
         Raises:
             SearchStyleError: If the requested style is unknown or cannot run.
         """
-        style = self.resolve_style(ranking)
-        while style.first_stage == "tree" and self._load_tree():
-            style = self.resolve_style(ranking)  # Falls back, or raises.
+        style = self._resolve_and_load(ranking)
         _ = self.embedding_client
         _ = self.indexes.faiss_index
         self.indexes.name_candidates("warm up", 1)
@@ -469,13 +521,23 @@ class SearchEngine:
             _ = self.reranker_client
         return style
 
+    def _resolve_and_load(self, ranking: str | None) -> SearchStyle:
+        """Resolve a style and load the tree's files if it needs them (blocking)."""
+        style = self.resolve_style(ranking)
+        while style.first_stage == "tree" and self._load_tree():
+            style = self.resolve_style(ranking)  # Falls back, or raises.
+        return style
+
     async def _runnable_style(self, ranking: str | None) -> SearchStyle:
         """The style a search runs, with its files loaded.
 
         Checking the text index against the database and loading the tree's
-        files block, so the first search that needs them does both in a
-        worker thread. A failure makes the style unavailable: a requested
-        style raises and the default falls back, as in resolve_style.
+        files block for seconds and are guarded by a lock. Until they are
+        done, a search that may run a tree style resolves its style in a
+        worker thread, where waiting for another search's load is harmless;
+        the event loop never checks, loads or takes that lock. A failure
+        makes the style unavailable: a requested style raises and the
+        default falls back, as in resolve_style.
         """
         name = ranking if ranking is not None and ranking.strip() else None
         try:
@@ -483,13 +545,9 @@ class SearchEngine:
         except SearchStyleError:
             wanted = None  # resolve_style raises the error below.
         if wanted is not None and wanted.first_stage == "tree":
-            if not self._text_index_checked and self.text_index_path.exists():
-                await self._in_worker(self._check_text_index)
-        style = self.resolve_style(ranking)
-        while style.first_stage == "tree" and not self._tree_loaded:
-            if await self._in_worker(self._load_tree):
-                style = self.resolve_style(ranking)  # Falls back, or raises.
-        return style
+            if not self._tree_loaded:
+                return await self._in_worker(self._resolve_and_load, ranking)
+        return self.resolve_style(ranking)
 
     async def _decide(self, decider: Decider, query: str, ranked: Ranked) -> Ranked:
         """Let the decider reorder the first results; keep the order otherwise.
@@ -557,6 +615,8 @@ class SearchEngine:
             SearchStyleError: If the requested style is unknown or cannot run.
         """
         trace = current_search_trace()
+        if self._closed:
+            raise RuntimeError("The search engine is closed")
         style = await self._runnable_style(ranking)
         if trace is not None:
             trace.ranking = style.name
