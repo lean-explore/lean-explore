@@ -14,6 +14,7 @@ loads torch first).
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -104,6 +105,9 @@ class SearchIndexes:
         self._bm25_raw: bm25s.BM25 | None = None
         self._bm25_id_map: list[int] = []
         self._faiss_position_of_id: dict[int, int] | None = None
+        # Searches may run in worker threads: loading happens once, and
+        # nothing shared is changed per query.
+        self._lock = threading.RLock()
 
         self._validate_paths()
 
@@ -126,11 +130,14 @@ class SearchIndexes:
     def faiss_index(self) -> "faiss.Index":
         """The FAISS informalization index, loaded on first use."""
         if self._faiss_index is None:
-            import faiss
+            with self._lock:
+                if self._faiss_index is None:
+                    import faiss
 
-            logger.info("Loading FAISS index from %s", self.faiss_index_path)
-            self._faiss_index = faiss.read_index(str(self.faiss_index_path))
-            self._faiss_id_map = json.loads(self.faiss_ids_map_path.read_text())
+                    logger.info("Loading FAISS index from %s", self.faiss_index_path)
+                    id_map = json.loads(self.faiss_ids_map_path.read_text())
+                    self._faiss_id_map = id_map
+                    self._faiss_index = faiss.read_index(str(self.faiss_index_path))
         return self._faiss_index
 
     @property
@@ -142,11 +149,18 @@ class SearchIndexes:
     def _load_bm25(self) -> tuple[bm25s.BM25, bm25s.BM25]:
         """Return the spaced and raw BM25 indices, loading them on first use."""
         if self._bm25_spaced is None or self._bm25_raw is None:
-            logger.info("Loading BM25 indices from %s", self.bm25_spaced_path.parent)
-            self._bm25_spaced = bm25s.BM25.load(str(self.bm25_spaced_path))
-            self._bm25_raw = bm25s.BM25.load(str(self.bm25_raw_path))
-            self._bm25_id_map = json.loads(self.bm25_ids_map_path.read_text())
-            logger.info("BM25 indices loaded (%d declarations)", len(self._bm25_id_map))
+            with self._lock:
+                if self._bm25_spaced is None or self._bm25_raw is None:
+                    logger.info(
+                        "Loading BM25 indices from %s", self.bm25_spaced_path.parent
+                    )
+                    self._bm25_id_map = json.loads(self.bm25_ids_map_path.read_text())
+                    raw = bm25s.BM25.load(str(self.bm25_raw_path))
+                    self._bm25_spaced = bm25s.BM25.load(str(self.bm25_spaced_path))
+                    self._bm25_raw = raw
+                    logger.info(
+                        "BM25 indices loaded (%d declarations)", len(self._bm25_id_map)
+                    )
         return self._bm25_spaced, self._bm25_raw
 
     def name_candidates(self, query: str, k: int) -> dict[int, float]:
@@ -200,10 +214,20 @@ class SearchIndexes:
         faiss.normalize_L2(query_vector)
 
         index = self.faiss_index
-        if hasattr(index, "nprobe"):
-            probe = self.faiss_nprobe if nprobe is None else nprobe
-            index.nprobe = probe or getattr(index, "nlist")
-        similarities, positions = index.search(query_vector, k)
+        probe = self.faiss_nprobe if nprobe is None else nprobe
+        if isinstance(index, faiss.IndexIVF) and hasattr(faiss, "SearchParametersIVF"):
+            # Per-query parameters: concurrent searches with different probe
+            # counts never change the shared index.
+            parameters = faiss.SearchParametersIVF(nprobe=probe or index.nlist)
+            similarities, positions = index.search(query_vector, k, params=parameters)
+        elif hasattr(index, "nprobe"):
+            # An index that only takes nprobe as an attribute: set and search
+            # under the lock, so a concurrent search cannot change it between.
+            with self._lock:
+                index.nprobe = probe or getattr(index, "nlist")
+                similarities, positions = index.search(query_vector, k)
+        else:
+            similarities, positions = index.search(query_vector, k)
 
         id_map = self.faiss_id_map
         scores_by_id: dict[int, float] = {}
@@ -233,13 +257,15 @@ class SearchIndexes:
 
         index = self.faiss_index
         if self._faiss_position_of_id is None:
-            position_of_id: dict[int, int] = {}
-            for position, declaration_id in enumerate(self.faiss_id_map):
-                position_of_id.setdefault(declaration_id, position)
-            self._faiss_position_of_id = position_of_id
-            ivf = faiss.try_extract_index_ivf(index)
-            if ivf is not None:
-                ivf.make_direct_map()
+            with self._lock:
+                if self._faiss_position_of_id is None:
+                    position_of_id: dict[int, int] = {}
+                    for position, declaration_id in enumerate(self.faiss_id_map):
+                        position_of_id.setdefault(declaration_id, position)
+                    ivf = faiss.try_extract_index_ivf(index)
+                    if ivf is not None:
+                        ivf.make_direct_map()
+                    self._faiss_position_of_id = position_of_id
         positions = np.array(
             [self._faiss_position_of_id.get(i, -1) for i in declaration_ids],
             dtype=np.int64,

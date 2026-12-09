@@ -11,6 +11,7 @@ them in the column order the ranker's model files name.
 """
 
 import logging
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -276,6 +277,7 @@ class TreeModel:
             )
         self.columns = np.array([FEATURES.index(name) for name in names])
         self.num_threads = num_threads
+        self._lock = threading.Lock()
         logger.info(
             "Loaded tree model %s (%d trees, %d features) in %.1f s",
             path.name,
@@ -288,8 +290,9 @@ class TreeModel:
         """Score each candidate; higher is better."""
         if len(features) == 0:
             return np.zeros(0)
-        return np.asarray(
-            self.booster.predict(
-                features[:, self.columns], num_threads=self.num_threads
+        with self._lock:  # One prediction at a time on a shared booster.
+            return np.asarray(
+                self.booster.predict(
+                    features[:, self.columns], num_threads=self.num_threads
+                )
             )
-        )

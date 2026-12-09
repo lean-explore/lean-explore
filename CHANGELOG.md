@@ -22,8 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failure, after a two-second timeout, or while its circuit breaker is open.
 - The extraction pipeline builds a text index beside the FAISS and BM25
   indices.
-- Package filters accept the old names PhysLean and HepLean (now Physlib) and
-  `lean4` (Init, Std and Lean).
+- Package filters given the old names PhysLean and HepLean also match Physlib,
+  and `lean4` matches Init, Std and Lean; the name given still matches itself.
 - Search traces record the style and the time spent in each stage.
 - Informalization can send its requests through the OpenRouter API, the Codex
   command-line tool or the Claude Code command-line tool

@@ -12,9 +12,11 @@ search text is sent only to endpoints that keep nothing.
 
 import asyncio
 import logging
+import math
 import os
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
@@ -90,38 +92,77 @@ class CircuitBreaker:
     """Stops calling a failing service for a while.
 
     After ``failures`` consecutive failures the circuit opens for
-    ``cooldown_s`` seconds; then one call is let through, and its success
-    closes the circuit again.
+    ``cooldown_s`` seconds. It is then half-open: exactly one call, the probe,
+    is let through while every other caller is still refused. The probe's
+    success closes the circuit; its failure opens it again at once for another
+    cooldown. A probe that never reports back (its caller was cancelled and
+    did not call ``abandon``) is given up after ``probe_s`` seconds.
     """
 
-    def __init__(self, failures: int = 3, cooldown_s: float = 300.0):
+    def __init__(
+        self, failures: int = 3, cooldown_s: float = 300.0, probe_s: float = 30.0
+    ):
         """Initialize a closed circuit."""
         self.failures = failures
         self.cooldown_s = cooldown_s
+        self.probe_s = probe_s
         self._consecutive = 0
+        self._open = False
         self._open_until = 0.0
+        self._probe_started: float | None = None
         self._lock = threading.Lock()
 
     def allow(self) -> bool:
-        """Whether a call may go through now."""
+        """Whether a call may go through now.
+
+        A caller that gets True must report with ``record`` or ``abandon``.
+        """
         with self._lock:
-            return time.monotonic() >= self._open_until
+            if not self._open:
+                return True
+            now = time.monotonic()
+            if now < self._open_until:
+                return False
+            probing = self._probe_started is not None
+            if probing and now - self._probe_started < self.probe_s:
+                return False
+            self._probe_started = now
+            return True
 
     def record(self, success: bool) -> None:
-        """Record the outcome of a call."""
+        """Record the outcome of a call that ``allow`` let through."""
         with self._lock:
             if success:
                 self._consecutive = 0
+                self._open = False
                 self._open_until = 0.0
+                self._probe_started = None
+                return
+            if self._open:
+                # A failed probe reopens the circuit at once. A late failure
+                # of a call admitted before the circuit opened changes nothing.
+                if self._probe_started is not None:
+                    self._probe_started = None
+                    self._open_until = time.monotonic() + self.cooldown_s
+                    logger.warning(
+                        "Decider probe failed; circuit open for another %.0f s",
+                        self.cooldown_s,
+                    )
                 return
             self._consecutive += 1
             if self._consecutive >= self.failures:
+                self._open = True
                 self._open_until = time.monotonic() + self.cooldown_s
                 self._consecutive = 0
                 logger.warning(
                     "Decider circuit opened for %.0f s after repeated failures",
                     self.cooldown_s,
                 )
+
+    def abandon(self) -> None:
+        """Give back a call that ended without an outcome (it was cancelled)."""
+        with self._lock:
+            self._probe_started = None
 
 
 def _env(name: str, default: str) -> str:
@@ -169,21 +210,33 @@ class OpenRouterDecider:
     """A listwise decision model reached through OpenRouter (Jev by default).
 
     Each candidate gets one yes/no ("noul") question; the score is the model's
-    probability of yes. Requests force zero data retention, use one shared
-    HTTP connection pool, and are cut off at the settings' total timeout with
-    at most one quick retry.
+    probability of yes. Requests force zero data retention, share one HTTP
+    connection pool per event loop, and are cancelled at the settings' total
+    timeout, with at most one quick retry.
     """
 
-    def __init__(self, settings: DeciderSettings | None = None, name: str = "jev"):
-        """Create the decider; no request is made until decide()."""
+    def __init__(
+        self,
+        settings: DeciderSettings | None = None,
+        name: str = "jev",
+        transport: httpx.AsyncBaseTransport | None = None,
+    ):
+        """Create the decider; no request is made until decide().
+
+        Args:
+            settings: Model, endpoint, timeout and key settings.
+            name: Name used in logs.
+            transport: HTTP transport, for tests.
+        """
         self.settings = settings or DeciderSettings.from_env()
         self.name = name
         self.top_n = self.settings.top_n
         self.breaker = CircuitBreaker(
             self.settings.breaker_failures, self.settings.breaker_cooldown_s
         )
-        self._client: httpx.Client | None = None
-        self._client_lock = threading.Lock()
+        self._transport = transport
+        # An async client belongs to the event loop that created it.
+        self._clients: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
     def available(self) -> str | None:
         """None if an API key is set, else why the decider cannot run."""
@@ -193,13 +246,18 @@ class OpenRouterDecider:
             )
         return None
 
-    def _http(self) -> httpx.Client:
-        with self._client_lock:
-            if self._client is None:
-                self._client = httpx.Client(
-                    http2=False, limits=httpx.Limits(max_keepalive_connections=8)
-                )
-            return self._client
+    def _http(self) -> httpx.AsyncClient:
+        """The connection pool of the running event loop."""
+        loop = asyncio.get_running_loop()
+        client = self._clients.get(loop)
+        if client is None:
+            client = httpx.AsyncClient(
+                http2=False,
+                limits=httpx.Limits(max_keepalive_connections=8),
+                transport=self._transport,
+            )
+            self._clients[loop] = client
+        return client
 
     def _body(
         self, query: str, candidates: list[Declaration]
@@ -226,19 +284,56 @@ class OpenRouterDecider:
         }
         return body, keys
 
-    def _post(self, body: dict, key: str, timeout: float) -> dict:
-        response = self._http().post(
-            self.settings.endpoint,
-            json=body,
-            headers={
-                "Authorization": f"Bearer {key}",
-                "Content-Type": "application/json",
-                **self.settings.extra_headers,
-            },
-            timeout=httpx.Timeout(timeout),
-        )
-        response.raise_for_status()
-        return response.json()
+    async def _post(self, body: dict, key: str, timeout: float) -> object:
+        """One request, cut off after ``timeout`` seconds in total.
+
+        The deadline cancels the request itself, so nothing keeps running
+        after it. A read timeout alone would not do: it bounds the wait for
+        each chunk, not the whole answer.
+        """
+
+        async def request() -> object:
+            response = await self._http().post(
+                self.settings.endpoint,
+                json=body,
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                    **self.settings.extra_headers,
+                },
+                timeout=httpx.Timeout(timeout),
+            )
+            response.raise_for_status()
+            return response.json()
+
+        return await asyncio.wait_for(request(), timeout)
+
+    @staticmethod
+    def _parse(answer: object, keys: list[str]) -> tuple[list[float], float | None]:
+        """Scores and cost of an answer.
+
+        Raises:
+            ValueError: If a candidate has no finite numeric score.
+        """
+        answers = answer.get("answers") if isinstance(answer, dict) else None
+        if not isinstance(answers, dict):
+            raise ValueError("no answers")
+        scores = []
+        for key in keys:
+            entry = answers.get(key)
+            value = entry.get("noul") if isinstance(entry, dict) else None
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("an answer without a numeric score")
+            if not math.isfinite(value):
+                raise ValueError("a score that is not finite")
+            scores.append(float(value))
+        usage = answer.get("usage")
+        cost = usage.get("cost") if isinstance(usage, dict) else None
+        if isinstance(cost, bool) or not isinstance(cost, (int, float)):
+            cost = None
+        elif not math.isfinite(cost):
+            cost = None
+        return scores, None if cost is None else float(cost)
 
     async def decide(self, query: str, candidates: list[Declaration]) -> Decision:
         """Score the candidates; on any failure return a Decision without scores."""
@@ -268,36 +363,43 @@ class OpenRouterDecider:
             return finish("no_key")
         if not self.breaker.allow():
             return finish("circuit_open")
-        body, keys = self._body(query, candidates)
-        deadline = started + self.settings.timeout_s
-        status = "error"
-        for attempt in range(2):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.05 or (attempt > 0 and remaining < 0.3):
-                status = "timeout" if attempt == 0 else status
-                break
-            try:
-                answer = await asyncio.wait_for(
-                    asyncio.to_thread(self._post, body, key, remaining), remaining
-                )
-                scores = [float(answer["answers"][k]["noul"]) for k in keys]
-                cost = (answer.get("usage") or {}).get("cost")
-                self.breaker.record(True)
-                return finish("ok", scores, cost)
-            except (asyncio.TimeoutError, httpx.TimeoutException):
-                status = "timeout"
-                break
-            except httpx.HTTPStatusError as error:
-                status = f"http_{error.response.status_code}"
-                retryable = error.response.status_code in (408, 429) or (
-                    error.response.status_code >= 500
-                )
-                if not retryable:
+        reported = False
+        try:
+            body, keys = self._body(query, candidates)
+            deadline = started + self.settings.timeout_s
+            status = "error"
+            for attempt in range(2):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.05 or (attempt > 0 and remaining < 0.3):
+                    status = "timeout" if attempt == 0 else status
                     break
-            except (httpx.HTTPError, KeyError, TypeError, ValueError):
-                status = "error"
-        self.breaker.record(False)
-        return finish(status)
+                try:
+                    answer = await self._post(body, key, remaining)
+                    scores, cost = self._parse(answer, keys)
+                except (asyncio.TimeoutError, httpx.TimeoutException):
+                    status = "timeout"
+                    break
+                except httpx.HTTPStatusError as error:
+                    status = f"http_{error.response.status_code}"
+                    retryable = error.response.status_code in (408, 429) or (
+                        error.response.status_code >= 500
+                    )
+                    if not retryable:
+                        break
+                except Exception as error:  # Never fail a search over a decision.
+                    # The type only: a message could quote the request.
+                    logger.warning("decider %s: %s", self.name, type(error).__name__)
+                    status = "error"
+                else:
+                    reported = True
+                    self.breaker.record(True)
+                    return finish("ok", scores, cost)
+            reported = True
+            self.breaker.record(False)
+            return finish(status)
+        finally:
+            if not reported:  # Cancelled before the call had an outcome.
+                self.breaker.abandon()
 
 
 def make_decider(name: str) -> Decider:

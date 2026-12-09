@@ -134,7 +134,12 @@ class FusionStage:
 
 
 class TreeStage:
-    """The tree model over dense, name BM25 and text BM25 candidates."""
+    """The tree model over dense, name BM25 and text BM25 candidates.
+
+    Only the query embedding and the database read are awaited on the event
+    loop. Retrieval, features and scoring are CPU work and run in the engine's
+    worker threads, so a search never holds the loop while it computes.
+    """
 
     name = "tree"
 
@@ -142,13 +147,18 @@ class TreeStage:
         """Use the engine's indices, text index, tree model and database."""
         self.engine = engine
 
-    async def channels(self, query: str, faiss_k: int, bm25_k: int):
-        """Run the three channels; return them with the normalized query vector."""
+    async def _query_vector(self, query: str) -> np.ndarray:
+        """The normalized embedding of the query."""
+        response = await self.engine.embedding_client.embed([query], is_query=True)
+        vector = np.asarray(response.embeddings[0], dtype=np.float32)
+        return vector / max(float(np.linalg.norm(vector)), 1e-12)
+
+    def _channels(
+        self, query: str, query_vector: np.ndarray, faiss_k: int, bm25_k: int
+    ) -> Channels:
+        """Run the three channels (worker thread)."""
         engine = self.engine
         text_index = engine.text_index
-        response = await engine.embedding_client.embed([query], is_query=True)
-        query_vector = np.asarray(response.embeddings[0], dtype=np.float32)
-        query_vector = query_vector / max(float(np.linalg.norm(query_vector)), 1e-12)
         dense_depth = engine.tree_dense_depth or faiss_k
         dense = engine.indexes.semantic_candidates(
             query_vector, dense_depth, nprobe=FAISS_PROBE_ALL
@@ -169,12 +179,19 @@ class TreeStage:
         }
         words = set(tokens(query)) | {part.lower() for part in query.split()}
         text_positions, text_scores = text_index.bm25(words, bm25_k)
-        channels = Channels(
+        return Channels(
             dense_positions=np.array([p for p, _ in dense_pairs], dtype=np.int64),
             dense_scores=np.array([s for _, s in dense_pairs], dtype=np.float32),
             name_scores=name_scores,
             text_positions=text_positions,
             text_scores=text_scores,
+        )
+
+    async def channels(self, query: str, faiss_k: int, bm25_k: int):
+        """Run the three channels; return them with the normalized query vector."""
+        query_vector = await self._query_vector(query)
+        channels = await self.engine._in_worker(
+            self._channels, query, query_vector, faiss_k, bm25_k
         )
         return channels, query_vector
 
@@ -189,6 +206,38 @@ class TreeStage:
             query, channels, positions, similarities, text_index
         )
 
+    def _score(
+        self,
+        query: str,
+        query_vector: np.ndarray,
+        packages: list[str] | None,
+        keep: int,
+        faiss_k: int,
+        bm25_k: int,
+    ) -> tuple[int, list[int], list[float], tuple[float, float, float]]:
+        """Retrieve, featurize and score (worker thread).
+
+        Returns:
+            The number of candidates, the ids and scores of the best ``keep``,
+            and the seconds spent on retrieval, features and the tree.
+        """
+        engine = self.engine
+        started = time.perf_counter()
+        channels = self._channels(query, query_vector, faiss_k, bm25_k)
+        retrieved = time.perf_counter()
+        positions, x = self.features(query, channels, query_vector, packages)
+        featurized = time.perf_counter()
+        scores = engine.tree_model.score(x)
+        order = np.argsort(-scores, kind="stable")[:keep]
+        ids = engine.text_index.declaration_ids[positions[order]].tolist()
+        scored = time.perf_counter()
+        return (
+            len(positions),
+            ids,
+            [float(scores[j]) for j in order],
+            (retrieved - started, featurized - retrieved, scored - featurized),
+        )
+
     async def rank(
         self,
         query: str,
@@ -201,24 +250,32 @@ class TreeStage:
         engine = self.engine
         trace = current_search_trace()
         started = time.perf_counter()
-        channels, query_vector = await self.channels(query, faiss_k, bm25_k)
-        retrieved = time.perf_counter()
-        positions, x = self.features(query, channels, query_vector, packages)
-        featurized = time.perf_counter()
-        scores = engine.tree_model.score(x)
-        order = np.argsort(-scores, kind="stable")[: pool_size + TREE_LOAD_SLACK]
+        query_vector = await self._query_vector(query)
+        embedded = time.perf_counter()
+        count, ids, scores, (retrieval, features, tree) = await engine._in_worker(
+            self._score,
+            query,
+            query_vector,
+            packages,
+            pool_size + TREE_LOAD_SLACK,
+            faiss_k,
+            bm25_k,
+        )
         scored = time.perf_counter()
-        ids = engine.text_index.declaration_ids[positions[order]].tolist()
         declarations = await engine._load_declarations(ids)
+        if packages:
+            # The text index chose by its own record of each package; the
+            # database has the last word on where a declaration is.
+            declarations = _filter_by_packages(declarations, packages)
         if trace is not None:
-            trace.candidate_count = len(positions)
-            trace.retrieval_ms = (retrieved - started) * 1000
-            trace.features_ms = (featurized - retrieved) * 1000
-            trace.tree_ms = (scored - featurized) * 1000
+            trace.candidate_count = count
+            trace.retrieval_ms = (embedded - started + retrieval) * 1000
+            trace.features_ms = features * 1000
+            trace.tree_ms = tree * 1000
             trace.loading_ms = (time.perf_counter() - scored) * 1000
         return [
-            (declarations[i], float(scores[j]))
-            for i, j in zip(ids, order)
+            (declarations[i], score)
+            for i, score in zip(ids, scores)
             if i in declarations
         ]
 

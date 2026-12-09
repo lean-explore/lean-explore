@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 TEXT_INDEX_DIRNAME = "text_index"
 """Directory of the text index inside a data directory."""
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 K1, B, NAME_WEIGHT, SOURCE_CHARS = 1.2, 0.75, 3, 1500
 
 _WORD = re.compile(r"[A-Za-z][a-z]*|[A-Z]+(?![a-z])|\d+|[^\sA-Za-z\d_.()\[\]{},:]")
@@ -71,10 +71,38 @@ STATIC_COLUMNS = (
 )
 
 
-def ids_digest(declaration_ids: Iterable[int]) -> str:
-    """A digest of a set of declaration ids, to tell which database an index fits."""
-    ids = np.unique(np.fromiter(declaration_ids, dtype=np.int64))
-    return hashlib.sha256(ids.tobytes()).hexdigest()
+def declarations_fingerprint(
+    rows: Iterable[
+        tuple[int, str | None, str | None, int | None, int | None, int | None]
+    ],
+) -> str:
+    """A fingerprint of the declarations an index was built from.
+
+    It covers every declaration's id, name and module and the lengths of its
+    source, description and docstring, so it changes when declarations are
+    added, removed, renamed or moved, and when their text changes length. It
+    can be recomputed from the database in about a second without reading it
+    into Python (see SearchEngine).
+
+    Args:
+        rows: ``(id, name, module, source length, description length,
+            docstring length)`` per declaration, in ascending id order; a
+            length is None where the text is missing.
+
+    Returns:
+        A hex digest.
+    """
+    digest = hashlib.sha256()
+    for row in rows:
+        digest.update(
+            "\t".join("" if value is None else str(value) for value in row).encode()
+        )
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def _length(text: str | None) -> int | None:
+    return None if text is None else len(text)
 
 
 def tokens(text: str) -> list[str]:
@@ -267,7 +295,17 @@ def build_text_index(rows: Sequence[DeclarationText], output: Path) -> None:
                 "b": B,
                 "name_weight": NAME_WEIGHT,
                 "source_chars": SOURCE_CHARS,
-                "declaration_ids_digest": ids_digest(r.id for r in rows),
+                "declarations_fingerprint": declarations_fingerprint(
+                    (
+                        r.id,
+                        r.name,
+                        r.module,
+                        _length(r.source_text),
+                        _length(r.informalization),
+                        _length(r.docstring),
+                    )
+                    for r in rows
+                ),
             }
         )
     )
@@ -299,7 +337,7 @@ class TextIndex:
                 f"this version of lean-explore reads format {FORMAT_VERSION}."
             )
         self.directory = directory
-        self.ids_digest: str | None = meta.get("declaration_ids_digest")
+        self.fingerprint: str | None = meta.get("declarations_fingerprint")
         self.declaration_ids = np.load(directory / "declaration_ids.npy")
         self.position_of_id = {
             int(declaration_id): position

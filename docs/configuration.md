@@ -43,6 +43,7 @@ See [Search Styles](./search-styles.md).
 | `LEAN_EXPLORE_TEXT_INDEX` | `<data directory>/text_index` | Text index read by the tree styles. |
 | `LEAN_EXPLORE_TREE_MODEL` | `<data directory>/tree_ranker.txt` | LightGBM model of the tree styles. |
 | `LEAN_EXPLORE_TREE_DENSE_DEPTH` | `faiss_k` (1000) | Embedding-search candidates in the tree styles. |
+| `LEAN_EXPLORE_SEARCH_WORKERS` | `4` | Worker threads for the tree styles' retrieval, features and scoring. |
 | `JEV_OPENROUTER_API_KEY`, `OPENROUTER_API_KEY` | unset | OpenRouter key for `tree+jev`, in that order. |
 | `LEAN_EXPLORE_JEV_MODEL` | `jev-1.14` | Decision model of `tree+jev`. |
 | `LEAN_EXPLORE_JEV_ENDPOINT` | `https://openrouter.ai/api/v1/systemone` | Its endpoint. |

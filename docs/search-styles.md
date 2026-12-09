@@ -54,7 +54,10 @@ between the query and the name, statement, description and docstring, the kind
 of declaration, how many declarations use it, and the form of the query) and
 scores them with a LightGBM ranking model. The features are those the model was
 trained with; `lean_explore.search.tree_ranker.FEATURES` lists them, and a
-model that names any other feature is refused.
+model that names any other feature is refused. Retrieval, features and scoring
+run in the engine's own worker threads (`LEAN_EXPLORE_SEARCH_WORKERS`, default
+4), not on the event loop; the first tree search also checks and loads the
+tree's files there.
 
 **Reranker.** The cross-encoder scores the first `rerank_top` candidates and
 its score is combined with lexical and structural signals
@@ -63,7 +66,8 @@ its score is combined with lexical and structural signals
 **Decider.** A decision model sees the query and the first results and scores
 each one; the results are reordered by that score, with the earlier order
 breaking ties, and the rest are left as they were. A decider never fails a
-search: on an error, a timeout or an open circuit breaker the order is kept.
+search: on an error, a timeout, an open circuit breaker, an answer of the
+wrong shape or anything a decider raises, the order is kept.
 `jev` is Jev, reached through OpenRouter's decision endpoint:
 
 - every request sets `provider.zdr`, so it is routed only to endpoints with
@@ -73,8 +77,11 @@ search: on an error, a timeout or an open circuit breaker the order is kept.
   characters);
 - the whole decision, one retry included, is cut off at
   `LEAN_EXPLORE_JEV_TIMEOUT` seconds (default 2); 408, 429 and 5xx answers are
-  retried once while time remains;
-- after three failures in a row the circuit opens for five minutes;
+  retried once while time remains; the deadline cancels the request itself,
+  so nothing keeps running after it;
+- after three failures in a row the circuit opens for five minutes; then one
+  search at a time probes the model, and the circuit closes when a probe
+  succeeds and opens for another five minutes when it fails;
 - each call logs its status, latency and cost, never the query.
 
 `JEV_OPENROUTER_API_KEY` (or `OPENROUTER_API_KEY`) holds the key;
@@ -88,8 +95,11 @@ protocol in `lean_explore.search.deciders`: pass it as
 ## Package filters
 
 Package filters keep only declarations of the named packages in every style.
-Old names are mapped to current ones: `PhysLean` and `HepLean` to `Physlib`,
-and `lean4` to `Init`, `Std` and `Lean`.
+Old names also match their current ones: `PhysLean` and `HepLean` match
+`Physlib` too, and `lean4` matches `Init`, `Std` and `Lean`. The name given is
+kept, so a dataset from before a rename still answers its old name. The tree
+styles filter by the text index's record of each package and check the result
+against the database.
 
 ## Files
 
@@ -103,7 +113,13 @@ The tree styles read two files beside the FAISS and BM25 indices:
 The extraction pipeline builds the text index with the other indices
 (`lean_explore.extract.index.build_text_index`). It holds BM25 weights over
 declaration text and, for every declaration, the token sets and attributes the
-features read. A text index is only valid for the database it was built from.
+features read. A text index is only valid for the database it was built from:
+it records a fingerprint of that database (every declaration's id, name and
+module, and the lengths of its source, description and docstring), and the
+engine compares it with the database once, in about a second. Files that are
+present but cannot be loaded (another format, a damaged file, a model LightGBM
+rejects) make the tree styles unavailable like missing ones: a requested style
+is an error and a default falls back.
 The tree model is not part of the downloadable data yet, so the tree styles run
 only where a model has been installed. Install LightGBM with
 `pip install 'lean-explore[tree]'`.
