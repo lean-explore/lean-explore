@@ -1402,6 +1402,32 @@ class TestOpenRouterDecider:
             assert http._client is None
         assert threading.active_count() == before
 
+    async def test_closing_from_its_own_loop_is_refused(self, monkeypatch):
+        """close() on the decider's loop raises at once and closes nothing."""
+        monkeypatch.setenv("JEV_OPENROUTER_API_KEY", "test-key")
+        outcome: dict = {}
+        decider = None
+
+        class Reentrant(CountingTransport):
+            async def handle_async_request(self, request):
+                started = time.monotonic()
+                try:
+                    decider.close()
+                except RuntimeError as error:
+                    outcome["error"] = str(error)
+                outcome["seconds"] = time.monotonic() - started
+                return await super().handle_async_request(request)
+
+        transport = Reentrant()
+        decider = OpenRouterDecider(DeciderSettings(), transport=transport)
+        decision = await decider.decide("q", [_declaration(1)])
+
+        assert "own background loop" in outcome["error"]
+        assert outcome["seconds"] < 0.5 and decision.status == "ok"
+        assert transport.closes == 0
+        await decider.aclose()
+        assert transport.closes == 1
+
     async def test_never_used_decider_closes_quietly(self, monkeypatch):
         """Closing a decider that made no request starts nothing."""
         before = threading.active_count()
@@ -1997,6 +2023,81 @@ class TestClosing:
         with pytest.raises(RuntimeError, match="closed"):
             engine.decider("other")
         assert len(built) == 1
+
+    async def test_cancelled_close_still_finishes(self, search_data, monkeypatch):
+        """A close() that times out leaves the one shutdown running.
+
+        The worker is busy, so the first close() cannot finish; once the
+        worker is released, the decider is closed exactly once, with or
+        without another close(), and no thread is left.
+        """
+        monkeypatch.setenv("JEV_OPENROUTER_API_KEY", "test-key")
+        before = set(threading.enumerate())
+        transport = CountingTransport()
+        decider = OpenRouterDecider(DeciderSettings(), transport=transport)
+        assert (await decider.decide("q", [_declaration(1)])).status == "ok"
+        engine = _engine(search_data, decider=decider)
+        release = threading.Event()
+        busy = asyncio.ensure_future(engine._in_worker(release.wait, 5))
+        await asyncio.sleep(0.05)
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(engine.close(), 0.1)
+        assert transport.closes == 0
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(engine.close(), 0.1)
+        release.set()
+        await engine.close()
+        await engine.close()
+        await busy
+
+        assert transport.closes == 1
+        deadline = time.monotonic() + 2
+        while set(threading.enumerate()) - before and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        left = {thread.name for thread in set(threading.enumerate()) - before}
+        assert not {n for n in left if n.startswith("lean-explore")}
+
+    async def test_abandoned_close_finishes_by_itself(self, search_data):
+        """The shutdown ends even if nobody calls close() again."""
+
+        class Closable(FakeDecider):
+            closed = 0
+
+            async def aclose(self):
+                self.closed += 1
+
+        decider = Closable()
+        engine = _engine(search_data, decider=decider)
+        release = threading.Event()
+        busy = asyncio.ensure_future(engine._in_worker(release.wait, 5))
+        await asyncio.sleep(0.05)
+        closing = asyncio.ensure_future(engine.close())
+        await asyncio.sleep(0.05)
+        closing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+
+        release.set()
+        await busy
+        deadline = time.monotonic() + 2
+        while not decider.closed and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert decider.closed == 1
+
+    async def test_closing_from_a_worker_is_refused(self, search_data):
+        """close() in one of the engine's workers raises instead of hanging."""
+        engine = _engine(search_data)
+
+        def close_inside():
+            started = time.monotonic()
+            with pytest.raises(RuntimeError, match="own worker threads"):
+                asyncio.run(engine.close())
+            return time.monotonic() - started
+
+        assert await engine._in_worker(close_inside) < 0.5
+        assert await _names(engine, "Nat.add")  # Still open.
+        await engine.close()
 
     async def test_context_manager(self, search_data):
         """An engine used with ``async with`` is closed on the way out."""

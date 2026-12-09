@@ -22,7 +22,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
@@ -223,6 +223,9 @@ class SearchEngine:
         """Guards the closed flag and what close() owns: the worker pool and
         the deciders. Held for an instant, never while working."""
         self._closed = False
+        self._closing: Future | None = None
+        """Done when the one shutdown, started by the first close(), is."""
+        self._worker_local = threading.local()
 
     @property
     def embedding_client(self) -> "EmbeddingClient":
@@ -316,34 +319,67 @@ class SearchEngine:
                 self._workers = ThreadPoolExecutor(
                     max_workers=self._worker_count,
                     thread_name_prefix="lean-explore-search",
+                    initializer=partial(setattr, self._worker_local, "inside", True),
                 )
             future = self._workers.submit(partial(function, *arguments))
         return await asyncio.wrap_future(future)
+
+    def _release(
+        self, done: Future, workers: ThreadPoolExecutor | None, deciders: list
+    ) -> None:
+        """Stop the workers and close the deciders (blocking; its own thread)."""
+        try:
+            if workers is not None:
+                workers.shutdown(wait=True, cancel_futures=True)
+            for decider in deciders:
+                close = getattr(decider, "close", None) or getattr(
+                    decider, "aclose", None
+                )
+                if close is None:
+                    continue
+                try:
+                    closing = close()
+                    if asyncio.iscoroutine(closing):
+                        asyncio.run(closing)
+                except Exception as error:
+                    logger.warning("Closing a decider failed: %s", type(error).__name__)
+        finally:
+            done.set_result(None)
 
     async def close(self) -> None:
         """Release the engine's threads, connections and decision models.
 
         Searches after this fail; work still queued is cancelled, and work
         that is running finishes first, without blocking the event loop.
-        Closing twice is harmless.
+
+        There is one shutdown, started by the first call and run in a thread
+        of its own, so it finishes whatever happens to the callers: a call
+        that is cancelled or times out leaves it running, and every later
+        call waits for the same one.
+
+        Raises:
+            RuntimeError: If called from one of the engine's worker threads,
+                which the shutdown waits for.
         """
+        if getattr(self._worker_local, "inside", False):
+            raise RuntimeError(
+                "SearchEngine.close() was called from one of the engine's own "
+                "worker threads, which it waits for; call it from elsewhere"
+            )
         with self._lifecycle_lock:
             self._closed = True
-            workers, self._workers = self._workers, None
-            deciders, self._deciders = list(self._deciders.values()), {}
-        if workers is not None:
-            workers.shutdown(wait=False, cancel_futures=True)
-            await asyncio.get_running_loop().run_in_executor(
-                None, partial(workers.shutdown, wait=True)
-            )
-        for decider in deciders:
-            aclose = getattr(decider, "aclose", None)
-            if aclose is None:
-                continue
-            try:
-                await aclose()
-            except Exception as error:
-                logger.warning("Closing a decider failed: %s", type(error).__name__)
+            if self._closing is None:
+                self._closing = Future()
+                self._closing.set_running_or_notify_cancel()  # Not cancellable.
+                workers, self._workers = self._workers, None
+                threading.Thread(
+                    target=self._release,
+                    args=(self._closing, workers, list(self._deciders.values())),
+                    name="lean-explore-close",
+                    daemon=True,
+                ).start()
+            closing = self._closing
+        await asyncio.shield(asyncio.wrap_future(closing))
         try:
             await self.engine.dispose()
         except Exception as error:  # Connections of loops that are gone.

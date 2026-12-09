@@ -312,8 +312,18 @@ class _HttpLoop:
             await client.aclose()
 
     def close(self, timeout: float = 5.0) -> None:
-        """Cancel requests, close the client and stop the thread (blocking)."""
+        """Cancel requests, close the client and stop the thread (blocking).
+
+        Raises:
+            RuntimeError: If called from the loop's own thread, which this
+                waits for. Nothing is closed then.
+        """
         with self._lock:
+            if self._thread is threading.current_thread():
+                raise RuntimeError(
+                    "The decider cannot be closed from its own background "
+                    "loop; call close() or aclose() from another thread or loop"
+                )
             self._closed = True  # Nothing is queued after this.
             mine = self._pid == os.getpid()
             loop, thread = self._loop, self._thread
