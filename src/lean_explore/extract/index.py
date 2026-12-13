@@ -402,6 +402,53 @@ EMBEDDING_VIEW_NAME_ENV = "LEAN_EXPLORE_EMBEDDING_VIEW_NAME"
 EMBEDDING_VIEW_MAX_LENGTH = 512
 
 
+def _fingerprinted_rows(engine: AsyncEngine) -> list:
+    """Every declaration's fingerprinted columns, in id order."""
+    sync_engine = _create_sync_engine(engine)
+    try:
+        with Session(sync_engine) as session:
+            return list(
+                session.execute(
+                    select(
+                        Declaration.id,
+                        Declaration.name,
+                        Declaration.module,
+                        Declaration.docstring,
+                        Declaration.source_text,
+                        Declaration.informalization,
+                        Declaration.dependencies,
+                    ).order_by(Declaration.id)
+                ).all()
+            )
+    finally:
+        sync_engine.dispose()
+
+
+def _embed_view(
+    texts: list[str], model_name: str, view: str, fingerprint: str, directory: Path
+) -> None:
+    """Embed the view texts in half precision and publish the view."""
+    from lean_explore.search.embedding_view import (
+        build_embedding_view as write_embedding_view,
+    )
+    from lean_explore.util import EmbeddingClient
+
+    client = EmbeddingClient(
+        model_name=model_name,
+        max_length=EMBEDDING_VIEW_MAX_LENGTH,
+        half_precision=True,
+    )
+    write_embedding_view(
+        texts,
+        lambda batch: client._encode(batch, False),
+        directory,
+        model=model_name,
+        view=view,
+        max_length=EMBEDDING_VIEW_MAX_LENGTH,
+        fingerprint=fingerprint,
+    )
+
+
 async def build_embedding_view(
     engine: AsyncEngine,
     output_directory: Path | None = None,
@@ -432,9 +479,6 @@ async def build_embedding_view(
         EMBEDDING_VIEW_DIRNAME,
         view_text,
     )
-    from lean_explore.search.embedding_view import (
-        build_embedding_view as write_embedding_view,
-    )
     from lean_explore.search.text_index import declarations_fingerprint
 
     model_name = model_name or os.getenv(EMBEDDING_VIEW_MODEL_ENV)
@@ -442,20 +486,7 @@ async def build_embedding_view(
         return False
     view = view or os.getenv(EMBEDDING_VIEW_NAME_ENV) or "combined"
     output_directory = _resolve_output_directory(output_directory)
-    sync_engine = _create_sync_engine(engine)
-    with Session(sync_engine) as session:
-        rows = session.execute(
-            select(
-                Declaration.id,
-                Declaration.name,
-                Declaration.module,
-                Declaration.docstring,
-                Declaration.source_text,
-                Declaration.informalization,
-                Declaration.dependencies,
-            ).order_by(Declaration.id)
-        ).all()
-    sync_engine.dispose()
+    rows = _fingerprinted_rows(engine)
     if not rows:
         logger.warning("No declarations found for the embedding view")
         return False
@@ -466,22 +497,8 @@ async def build_embedding_view(
         view_text(view, row.name or "", row.source_text, row.informalization)
         for row in rows
     ]
-    from lean_explore.util import EmbeddingClient
-
-    client = EmbeddingClient(
-        model_name=model_name,
-        max_length=EMBEDDING_VIEW_MAX_LENGTH,
-        half_precision=True,
-    )
-    write_embedding_view(
-        texts,
-        lambda batch: client._encode(batch, False),
-        output_directory / EMBEDDING_VIEW_DIRNAME,
-        model=model_name,
-        view=view,
-        max_length=EMBEDDING_VIEW_MAX_LENGTH,
-        fingerprint=fingerprint,
-    )
+    directory = output_directory / EMBEDDING_VIEW_DIRNAME
+    _embed_view(texts, model_name, view, fingerprint, directory)
     logger.info(
         "Saved the %s embedding view of %s to %s",
         view,

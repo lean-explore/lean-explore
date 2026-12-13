@@ -494,8 +494,5 @@ class TestSteps:
         monkeypatch.setattr(index, "build_bm25_indices", _recorder(calls, "bm25"))
         monkeypatch.setattr(index, "build_text_index", _recorder(calls, "text"))
         await pipeline._run_index_step("engine", tmp_path)
-        assert calls == [
-            ("faiss", ("engine",), {"output_directory": tmp_path}),
-            ("bm25", ("engine",), {"output_directory": tmp_path}),
-            ("text", ("engine",), {"output_directory": tmp_path}),
-        ]
+        expected = {"output_directory": tmp_path}
+        assert calls == [(n, ("engine",), expected) for n in ("faiss", "bm25", "text")]

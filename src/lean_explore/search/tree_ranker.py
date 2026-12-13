@@ -374,11 +374,30 @@ class TreeModel:
         """Whether the model reads the additional embedding view's features."""
         self.uses_package = "package" in names
         """Whether the model reads the ``package`` feature."""
-        meta = self._read_meta(path)
-        self.packages: list[str] | None = meta.get("packages")
+        self.packages: list[str] | None = None
         """The package of each ``package`` code in training."""
         self.view: ViewSpec | None = None
         """The embedding view the model was trained with."""
+        self._apply_meta(path)
+        self.num_threads = num_threads
+        self._lock = threading.Lock()
+        logger.info(
+            "Loaded tree model %s (%d trees, %d features) in %.1f s",
+            path.name,
+            self.booster.num_trees(),
+            len(names),
+            time.time() - started,
+        )
+
+    def _apply_meta(self, path: Path) -> None:
+        """Take the model's metadata, requiring what its features need.
+
+        Raises:
+            ValueError: If the model reads the view or the package feature
+                and the metadata does not record what it was trained with.
+        """
+        meta = self._read_meta(path)
+        self.packages = meta.get("packages")
         if meta.get("embedding_view") is not None:
             self.view = ViewSpec(**meta["embedding_view"])
         if self.uses_view and self.view is None:
@@ -392,15 +411,6 @@ class TreeModel:
                 f"{model_meta_path(path).name} does not record the packages "
                 "it was trained with"
             )
-        self.num_threads = num_threads
-        self._lock = threading.Lock()
-        logger.info(
-            "Loaded tree model %s (%d trees, %d features) in %.1f s",
-            path.name,
-            self.booster.num_trees(),
-            len(names),
-            time.time() - started,
-        )
 
     @staticmethod
     def _read_meta(path: Path) -> dict:

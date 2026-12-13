@@ -82,9 +82,6 @@ INDEX_FILES = (
 TEXT_INDEX = "text_index"
 """The index that also reads sources, docstrings, modules and dependencies."""
 
-EMBEDDING_VIEW = "embedding_view"
-"""The optional additional embedding view, outdated whenever the text index is."""
-
 _DECLARATIONS = cast(Table, DBDeclaration.__table__)
 _CONTEXTS = cast(Table, StatementContext.__table__)
 _FINGERPRINTS = cast(Table, InformalizationInput.__table__)
@@ -336,7 +333,7 @@ def remove_text_index(directory: Path) -> None:
     Args:
         directory: Directory of the extraction.
     """
-    for name in (TEXT_INDEX, EMBEDDING_VIEW):
+    for name in (TEXT_INDEX, "embedding_view"):  # The view is outdated with it.
         path = directory / name
         if path.is_dir():
             shutil.rmtree(path)
