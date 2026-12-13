@@ -498,7 +498,7 @@ class OpenRouterDecider:
             if not math.isfinite(value):
                 raise ValueError("a score that is not finite")
             scores.append(float(value))
-        usage = answer.get("usage")
+        usage = answer.get("usage") if isinstance(answer, dict) else None
         cost = usage.get("cost") if isinstance(usage, dict) else None
         if isinstance(cost, bool) or not isinstance(cost, (int, float)):
             cost = None

@@ -218,7 +218,8 @@ class SearchIndexes:
         if isinstance(index, faiss.IndexIVF) and hasattr(faiss, "SearchParametersIVF"):
             # Per-query parameters: concurrent searches with different probe
             # counts never change the shared index.
-            parameters = faiss.SearchParametersIVF(nprobe=probe or index.nlist)
+            parameters = faiss.SearchParametersIVF()
+            parameters.nprobe = probe or index.nlist
             similarities, positions = index.search(query_vector, k, params=parameters)
         elif hasattr(index, "nprobe"):
             # An index that only takes nprobe as an attribute: set and search

@@ -28,6 +28,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
+import numpy as np
 from sqlalchemy import create_engine, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
@@ -773,7 +774,7 @@ class SearchEngine:
             _ = self.view_embedding_client
             if self.view_depth > 0:  # Copies the vectors into memory once.
                 view = self.embedding_view
-                view.nearest([0.0] * view.dimension, 1)
+                view.nearest(np.zeros(view.dimension, dtype=np.float32), 1)
         if style.reranker:
             _ = self.reranker_client
         return style
