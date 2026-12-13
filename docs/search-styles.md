@@ -104,6 +104,12 @@ protocol in `lean_explore.search.deciders`: pass it as
 
 ## Package filters
 
+Old package names in a filter also match the packages' current names, in every
+style: `PhysLean` and `HepLean` match Physlib, and `lean4` matches Init, Std and
+Lean. Before, such a filter returned nothing. For literal filtering, pass
+`package_aliases=False` to `SearchEngine` or set
+`LEAN_EXPLORE_PACKAGE_ALIASES=0`.
+
 Package filters keep only declarations of the named packages in every style.
 Old names also match their current ones: `PhysLean` and `HepLean` match
 `Physlib` too, and `lean4` matches `Init`, `Std` and `Lean`. The name given is
@@ -144,24 +150,38 @@ only where a model has been installed. Install LightGBM with
 The retrieval embeddings are of each declaration's description alone. A tree
 model can also read a second embedding of every declaration, of another text
 and possibly from another model: an *embedding view*. The built-in `combined`
-view embeds the name, the statement (the source up to `:=`) and the description
-together; `formal` embeds the name and the statement. For each candidate the
-tree then gets four more features (`view_sim`, `view_rank`, `view_gap`,
-`view_z`): its similarity to the query in the view, and that similarity's rank,
-distance from the best, and z-score among the candidates. The view adds no
-candidates of its own.
+view embeds the name, the statement (the source up to the `:=` that starts the
+body) and the description together; `formal` embeds the name and the
+statement. For each candidate the tree then gets four more features
+(`view_sim`, `view_rank`, `view_gap`, `view_z`): its similarity to the query in
+the view, and that similarity's rank, distance from the best, and z-score
+among the candidates.
+
+The view can also be a fourth retrieval channel: its nearest declarations (an
+exact search) join the candidates of the other three before they are scored.
+How many is part of what the model was trained with (`retrieval_depth` in its
+metadata, below; 0 means the view only describes the other channels'
+candidates) and can be overridden with `LEAN_EXPLORE_VIEW_DEPTH`. Retrieval
+keeps the view's vectors in memory in single precision (1.6 GB for 400,000
+declarations at 1,024 dimensions); a view read only for features is
+memory-mapped.
 
 Whether a view is used is a property of the tree model: one trained with these
 feature names needs a view, and any other never opens one. So switching is a
 matter of pointing `LEAN_EXPLORE_TREE_MODEL` and `LEAN_EXPLORE_EMBEDDING_VIEW`
-at a matching pair. A model that needs a view without a fitting one (missing,
-or built from another database: the view records the text index's digest)
-makes the tree styles unavailable, as a missing text index does.
+at a matching pair. The model's metadata records the view it was trained with
+(its text, its embedding model and its width), and when the tree's files load
+the engine checks the view against it, against the text index (same
+declarations, by the same digest) and against the width of the query
+embeddings. A model without a fitting view makes the tree styles unavailable,
+as a missing text index does: a requested style is an error and a default
+falls back.
 
 When the view was built with the engine's own embedding model, the query's
 embedding is reused and a search costs nothing more than a lookup. A view from
 another model loads that model once, in half precision on a GPU, and embeds
-each query with it too.
+each query with it too; one query is embedded when the view loads, to check
+that the model can.
 
 Build a view with the extraction's index step by setting
 `LEAN_EXPLORE_EMBEDDING_VIEW_MODEL` (and optionally
@@ -171,14 +191,54 @@ built. The vectors are stored in half precision: 0.8 GB for 400,000
 declarations at 1,024 dimensions. `extract --update` removes the view whenever
 it removes the text index.
 
+### Model metadata
+
+A tree model file may have a metadata file beside it, named like the model
+with `.meta.json` added (`tree_ranker.txt.meta.json`), written with
+`lean_explore.search.tree_ranker.write_model_meta`:
+
+```json
+{
+ "format": 1,
+ "packages": ["Init", "Lean", "Mathlib", "Std"],
+ "embedding_view": {
+  "view": "combined",
+  "model": "Qwen/Qwen3-Embedding-0.6B",
+  "dimension": 1024,
+  "retrieval_depth": 0
+ }
+}
+```
+
+`embedding_view` is required by a model that reads the view's features.
+`packages` is required by a model that reads the `package` feature: it is the
+package of each code in training. A text index numbers its packages in sorted
+order, so registering a package shifts the codes after it; the engine gives
+the model the codes it was trained with, and -1 for a package it never saw. A
+model that needs either and does not record it is refused. A model that reads
+neither needs no metadata.
+
+### Replacing an index that is being served
+
+The text index and the embedding view are never rewritten in place. A build
+writes a new subdirectory (a generation) and then replaces the one-line
+`CURRENT` file naming the published generation, which is atomic; older
+generations are removed afterwards. An engine that has an index open keeps
+reading the generation it loaded, including memory-mapped vectors, and picks
+up a new one only when it is restarted. A directory without `CURRENT`, as
+earlier versions wrote, is still read. Run one build at a time per directory.
+
 ## Calling the decision model outside a lock
 
 A server that runs one search at a time (one GPU model, one lock) should not
-hold its lock during the decision model's network call.
-`search(..., decide=False)` stops before that call and returns the decider's
-whole head of candidates; `decide(query, results, limit=..., ranking=...)`
-finishes the search and can run after the lock is released. Together they
-return what one `search` call does.
+hold its lock during the decision model's network call. `retrieve(...)` takes
+the arguments of `search` and stops before that call; it returns a
+`PendingSearch` holding the query, the limit, the style that ran, the decision
+model and the candidates (as `Declaration` objects, the decider's whole head).
+`decide(pending)` finishes that search and can run after the lock is released.
+Nothing is resolved again in between: a search that fell back stays fallen
+back, and one that started with a decision model calls that same model, even
+if the configuration changed meanwhile. `search` is `decide(retrieve(...))`.
 
 ## Tracing
 

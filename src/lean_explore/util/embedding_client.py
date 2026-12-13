@@ -86,9 +86,19 @@ class EmbeddingClient:
             "convert_to_numpy": True,
             "batch_size": self.batch_size,
         }
-        if is_query:
+        if is_query and self._has_query_prompt():
             encode_kwargs["prompt_name"] = "query"
         return np.asarray(self.model.encode(texts, **encode_kwargs))
+
+    def _has_query_prompt(self) -> bool:
+        """Whether queries are encoded with the model's ``query`` prompt.
+
+        Asymmetric models such as Qwen3-Embedding define one. A model that
+        defines prompts but none for queries encodes queries as it does
+        documents, rather than failing on a prompt it does not have.
+        """
+        prompts = getattr(self.model, "prompts", None)
+        return not isinstance(prompts, dict) or "query" in prompts
 
     async def embedding_dimension(self) -> int:
         """Return the number of values in each embedding."""

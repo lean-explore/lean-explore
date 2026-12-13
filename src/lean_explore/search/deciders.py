@@ -292,8 +292,9 @@ class _HttpLoop:
             DeciderClosed: If the decider is closed, or is closed meanwhile.
         """
         result = self._submit((url, body, headers, timeout))
-        # A little slack so the request's own deadline reports first.
-        return await asyncio.wait_for(asyncio.wrap_future(result), timeout + 0.25)
+        # The caller's own deadline: it holds even while the background loop
+        # is too busy to enforce the request's.
+        return await asyncio.wait_for(asyncio.wrap_future(result), timeout)
 
     @property
     def started(self) -> bool:

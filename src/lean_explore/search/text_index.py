@@ -30,6 +30,8 @@ from pathlib import Path
 import numpy as np
 from scipy import sparse
 
+from lean_explore.search import generations
+
 logger = logging.getLogger(__name__)
 
 TEXT_INDEX_DIRNAME = "text_index"
@@ -152,6 +154,20 @@ class DeclarationText:
     dependencies: str | None
 
 
+TEXT_INDEX_FILES = (
+    "meta.json",
+    "declaration_ids.npy",
+    "bm25_weights.npz",
+    "bm25_idf.npy",
+    "static.npy",
+    "package_codes.npy",
+    "vocabulary.json",
+    "strings.json",
+    *(f"tokens_{key}.npz" for key in TOKEN_SETS),
+)
+"""The files of a text index."""
+
+
 def _bm25_weights(
     bags: Sequence[Counter], vocabulary: dict[str, int]
 ) -> tuple[sparse.csr_matrix, np.ndarray]:
@@ -193,11 +209,14 @@ def _set_matrix(
 
 
 def build_text_index(rows: Sequence[DeclarationText], output: Path) -> None:
-    """Build the text index for these declarations and write it to ``output``.
+    """Build the text index for these declarations and publish it at ``output``.
+
+    An index already there stays complete and readable until the new one is
+    published in its place (see generations).
 
     Args:
         rows: Every declaration in the database, in ascending id order.
-        output: Directory to write; created if needed.
+        output: Directory of the index; created if needed.
     """
     started = time.time()
     rows = sorted(rows, key=lambda row: row.id)
@@ -258,25 +277,25 @@ def build_text_index(rows: Sequence[DeclarationText], output: Path) -> None:
     package_list = sorted(set(packages))
     package_code = {package: i for i, package in enumerate(package_list)}
 
-    output.mkdir(parents=True, exist_ok=True)
+    files = generations.new_generation(output)
     tokens_by_column = [""] * len(vocabulary)
     for token, column in vocabulary.items():
         tokens_by_column[column] = token
-    np.save(output / "declaration_ids.npy", np.array([r.id for r in rows], np.int64))
-    sparse.save_npz(output / "bm25_weights.npz", weights, compressed=False)
-    np.save(output / "bm25_idf.npy", idf.astype(np.float64))
+    np.save(files / "declaration_ids.npy", np.array([r.id for r in rows], np.int64))
+    sparse.save_npz(files / "bm25_weights.npz", weights, compressed=False)
+    np.save(files / "bm25_idf.npy", idf.astype(np.float64))
     for key, matrix in matrices.items():
-        sparse.save_npz(output / f"tokens_{key}.npz", matrix, compressed=False)
-    np.save(output / "static.npy", static)
+        sparse.save_npz(files / f"tokens_{key}.npz", matrix, compressed=False)
+    np.save(files / "static.npy", static)
     np.save(
-        output / "package_codes.npy",
+        files / "package_codes.npy",
         np.array([package_code[p] for p in packages], dtype=np.int32),
     )
-    (output / "vocabulary.json").write_text(json.dumps(tokens_by_column))
-    (output / "strings.json").write_text(
+    (files / "vocabulary.json").write_text(json.dumps(tokens_by_column))
+    (files / "strings.json").write_text(
         json.dumps({"names": [r.name for r in rows], "titles": titles})
     )
-    (output / "meta.json").write_text(
+    (files / "meta.json").write_text(
         json.dumps(
             {
                 "format": FORMAT_VERSION,
@@ -305,6 +324,7 @@ def build_text_index(rows: Sequence[DeclarationText], output: Path) -> None:
             }
         )
     )
+    generations.publish(output, files, legacy=TEXT_INDEX_FILES)
     logger.info(
         "Built the text index for %d declarations in %.0f s",
         len(rows),
@@ -325,14 +345,18 @@ class TextIndex:
             FileNotFoundError: If the directory or a file is missing.
             ValueError: If the index has an unknown format.
         """
+        self.directory = directory
+        generations.load(directory, self._load)
+
+    def _load(self, directory: Path) -> None:
+        """Read every file of one generation."""
         started = time.time()
         meta = json.loads((directory / "meta.json").read_text())
         if meta.get("format") != FORMAT_VERSION:
             raise ValueError(
-                f"Text index at {directory} has format {meta.get('format')}; "
+                f"Text index at {self.directory} has format {meta.get('format')}; "
                 f"this version of lean-explore reads format {FORMAT_VERSION}."
             )
-        self.directory = directory
         self.fingerprint: str | None = meta.get("declarations_fingerprint")
         self.declaration_ids = np.load(directory / "declaration_ids.npy")
         self.position_of_id = {

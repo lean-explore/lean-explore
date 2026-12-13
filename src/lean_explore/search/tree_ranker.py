@@ -10,20 +10,18 @@ The features must stay exactly as they were in training; ``FEATURES`` lists
 them in the column order the ranker's model files name.
 """
 
+import json
 import logging
 import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import numpy as np
 
 from lean_explore.search.query_forms import FORMS, classify
 from lean_explore.search.text_index import TextIndex, tokens
-
-if TYPE_CHECKING:
-    pass
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +91,68 @@ that uses them."""
 
 ALL_FEATURES = FEATURES + VIEW_FEATURES
 
+MODEL_META_SUFFIX = ".meta.json"
+"""A model's metadata is in the file named like the model with this suffix."""
+
+MODEL_META_FORMAT = 1
+
+UNSEEN_PACKAGE = -1
+"""The ``package`` feature of a package the model was not trained with."""
+
+
+@dataclass(frozen=True)
+class ViewSpec:
+    """The additional embedding view a tree model was trained with."""
+
+    view: str
+    """Name of the view ("combined", "formal")."""
+    model: str
+    """The embedding model of the view and of its queries."""
+    dimension: int
+    retrieval_depth: int = 0
+    """Nearest declarations of the view added to the candidates; 0 when the
+    model was trained on the other channels' candidates only."""
+
+
+def model_meta_path(model: Path) -> Path:
+    """Where the metadata of a model file is kept."""
+    return model.with_name(model.name + MODEL_META_SUFFIX)
+
+
+def write_model_meta(
+    model: Path,
+    *,
+    packages: Sequence[str] | None = None,
+    embedding_view: ViewSpec | None = None,
+) -> Path:
+    """Record what a model was trained with, beside the model file.
+
+    Args:
+        model: The LightGBM model file.
+        packages: The package of each ``package`` code in training, in code
+            order (the training text index's ``packages``). Needed by a model
+            that uses the ``package`` feature.
+        embedding_view: The view whose features the model reads. Needed by a
+            model that uses them.
+
+    Returns:
+        The metadata file.
+    """
+    meta: dict = {"format": MODEL_META_FORMAT}
+    if packages is not None:
+        meta["packages"] = list(packages)
+    if embedding_view is not None:
+        meta["embedding_view"] = {
+            "view": embedding_view.view,
+            "model": embedding_view.model,
+            "dimension": embedding_view.dimension,
+            "retrieval_depth": embedding_view.retrieval_depth,
+        }
+    path = model_meta_path(model)
+    path.write_text(json.dumps(meta, indent=1))
+    return path
+
+
 _SYMBOLS = "⊢∀∃→↔≤≥≠∈∉⊆∑∏λ:=()"
 
 
@@ -112,6 +172,10 @@ class Channels:
     """Text channel, best first."""
     text_scores: np.ndarray
     depth: int = CHANNEL_DEPTH
+    view_positions: np.ndarray | None = None
+    """Nearest declarations in the additional embedding view, when the model
+    takes candidates from it. They only add candidates: the view's features
+    are computed for every candidate alike."""
 
 
 def candidate_positions(
@@ -132,6 +196,8 @@ def candidate_positions(
         | set(channels.text_positions.tolist())
         | set(channels.name_scores)
     )
+    if channels.view_positions is not None:
+        union |= set(channels.view_positions.tolist())
     positions = np.array(sorted(union), dtype=np.int64)
     if packages:
         allowed = [
@@ -150,10 +216,13 @@ def featurize(
     similarities: np.ndarray,
     text_index: TextIndex,
     view_similarities: np.ndarray | None = None,
+    package_map: np.ndarray | None = None,
 ) -> np.ndarray:
     """The feature matrix of the candidates, one row each, in FEATURES order.
 
     With ``view_similarities`` the VIEW_FEATURES columns follow (ALL_FEATURES).
+    With ``package_map`` (see TreeModel.package_map) the ``package`` feature is
+    the code the model was trained with, not the text index's own.
 
     Args:
         query: The search query.
@@ -161,6 +230,8 @@ def featurize(
         positions: Candidate positions (from candidate_positions).
         similarities: Dense similarity of the query to each candidate.
         text_index: The text index.
+        package_map: The model's code for each of the text index's package
+            codes, or None to keep the text index's.
         view_similarities: Similarity of the query to each candidate in the
             additional embedding view, if the model uses one.
 
@@ -256,7 +327,8 @@ def featurize(
     x[:, 39] = 1 / np.where(in_name, nr + 1, missing_name) + 1 / np.where(
         in_dense, dr + 1, missing_dense
     )
-    x[:, 40] = text_index.package_codes[positions]
+    codes = text_index.package_codes[positions]
+    x[:, 40] = codes if package_map is None else package_map[codes]
     if view_similarities is not None:
         view = np.asarray(view_similarities, dtype=np.float32)
         base = len(FEATURES)
@@ -300,6 +372,26 @@ class TreeModel:
         self.columns = np.array([ALL_FEATURES.index(name) for name in names])
         self.uses_view = any(name in VIEW_FEATURES for name in names)
         """Whether the model reads the additional embedding view's features."""
+        self.uses_package = "package" in names
+        """Whether the model reads the ``package`` feature."""
+        meta = self._read_meta(path)
+        self.packages: list[str] | None = meta.get("packages")
+        """The package of each ``package`` code in training."""
+        self.view: ViewSpec | None = None
+        """The embedding view the model was trained with."""
+        if meta.get("embedding_view") is not None:
+            self.view = ViewSpec(**meta["embedding_view"])
+        if self.uses_view and self.view is None:
+            raise ValueError(
+                f"Tree model {path} reads an additional embedding view, but "
+                f"{model_meta_path(path).name} does not record which"
+            )
+        if self.uses_package and self.packages is None:
+            raise ValueError(
+                f"Tree model {path} reads the package feature, but "
+                f"{model_meta_path(path).name} does not record the packages "
+                "it was trained with"
+            )
         self.num_threads = num_threads
         self._lock = threading.Lock()
         logger.info(
@@ -308,6 +400,53 @@ class TreeModel:
             self.booster.num_trees(),
             len(names),
             time.time() - started,
+        )
+
+    @staticmethod
+    def _read_meta(path: Path) -> dict:
+        """The model's metadata; empty when it has none."""
+        meta_path = model_meta_path(path)
+        if not meta_path.exists():
+            return {}
+        try:
+            meta = json.loads(meta_path.read_text())
+            if meta["format"] != MODEL_META_FORMAT:
+                raise ValueError(f"format {meta['format']}")
+            packages, view = meta.get("packages"), meta.get("embedding_view")
+            if packages is not None and not all(isinstance(p, str) for p in packages):
+                raise ValueError("packages")
+            if view is not None:
+                ViewSpec(**view)
+                if not isinstance(view["dimension"], int) or view["dimension"] <= 0:
+                    raise ValueError("dimension")
+                if not isinstance(view.get("retrieval_depth", 0), int):
+                    raise ValueError("retrieval_depth")
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"Tree model metadata {meta_path} cannot be read: {error}"
+            ) from error
+        return meta
+
+    def package_map(self, packages: Sequence[str]) -> np.ndarray | None:
+        """The training code of each of a text index's package codes.
+
+        A text index numbers its packages in sorted order, so a new package
+        shifts the codes of those after it. A model that reads the ``package``
+        feature gets the codes it was trained with instead, and
+        UNSEEN_PACKAGE for a package it never saw.
+
+        Args:
+            packages: The text index's packages, in code order.
+
+        Returns:
+            One training code per text-index code, or None for a model that
+            does not read the feature.
+        """
+        if not self.uses_package or self.packages is None:
+            return None
+        trained = {name: code for code, name in enumerate(self.packages)}
+        return np.array(
+            [trained.get(name, UNSEEN_PACKAGE) for name in packages], dtype=np.float32
         )
 
     def score(self, features: np.ndarray) -> np.ndarray:

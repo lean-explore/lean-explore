@@ -23,6 +23,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
@@ -33,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engin
 
 from lean_explore.config import Config
 from lean_explore.models import Declaration, SearchResult
+from lean_explore.search import generations
 from lean_explore.search.deciders import Decider, make_decider
 from lean_explore.search.embedding_view import (
     EMBEDDING_VIEW_DIRNAME,
@@ -111,6 +113,74 @@ def _env_int(name: str) -> int | None:
     return int(value)
 
 
+def _env_count(name: str) -> int | None:
+    """A non-negative integer from an environment variable, or None when unset."""
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return None
+    if not value.strip().isdigit():
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return int(value)
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    """A switch from an environment variable; ``default`` when unset."""
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _query_dimension(client) -> int:
+    """Embed one query with a client and return its width (blocking).
+
+    Runs on a loop of its own in a short-lived thread, so it can be called
+    from any thread, with or without a running loop.
+
+    Raises:
+        ValueError: If the client cannot embed a query.
+    """
+    outcome: dict = {}
+
+    def embed() -> None:
+        try:
+            response = asyncio.run(client.embed(["size"], is_query=True))
+            outcome["dimension"] = len(response.embeddings[0])
+        except Exception as error:
+            outcome["error"] = error
+
+    thread = threading.Thread(target=embed, name="lean-explore-view-check")
+    thread.start()
+    thread.join()
+    if "error" in outcome:
+        error = outcome["error"]
+        raise ValueError(
+            f"the embedding view's model cannot embed a query: {type(error).__name__}"
+        )
+    return int(outcome["dimension"])
+
+
+@dataclass
+class PendingSearch:
+    """A search stopped before its decision model (see SearchEngine.retrieve).
+
+    It carries everything ``SearchEngine.decide`` needs to finish this one
+    search: the style and the decision model were settled when it was made and
+    are not looked up again.
+    """
+
+    query: str
+    limit: int
+    ranking: str
+    """Name of the style that ran."""
+    candidates: list[tuple[Declaration, float]] = field(default_factory=list)
+    """Declarations and scores, best first: at least ``limit`` when there are
+    that many, and the decision model's whole head."""
+    decider: Decider | None = None
+    """The decision model that finishes the search, if the style has one."""
+    score_kind: str | None = None
+
+
 class SearchEngine:
     """Hybrid search over Lean declarations."""
 
@@ -132,6 +202,7 @@ class SearchEngine:
         embedding_view_path: Path | None = None,
         default_ranking: str | None = None,
         deciders: "dict[str, Decider] | None" = None,
+        package_aliases: bool | None = None,
     ):
         """Initialize the search engine.
 
@@ -166,6 +237,10 @@ class SearchEngine:
                 Defaults to LEAN_EXPLORE_RANKING, or "reranker".
             deciders: Decision models by name, replacing the built-in ones
                 (for tests or another provider).
+            package_aliases: Whether a package filter also matches the current
+                names of old package names (see lean_explore.search.packages).
+                False filters by exactly the names given. Defaults to
+                LEAN_EXPLORE_PACKAGE_ALIASES, or True.
 
         Raises:
             FileNotFoundError: If any required index file is missing.
@@ -214,6 +289,14 @@ class SearchEngine:
         its features."""
         self._embedding_view: EmbeddingView | None = None
         self._view_embedding_client: EmbeddingClient | None = None
+        self._view_depth = _env_count("LEAN_EXPLORE_VIEW_DEPTH")
+        """Overrides how many of the view's nearest declarations join the
+        candidates; None uses what the tree model was trained with."""
+        if package_aliases is None:
+            package_aliases = _env_flag("LEAN_EXPLORE_PACKAGE_ALIASES", True)
+        self.package_aliases = package_aliases
+        """Whether package filters also match renamed packages' new names."""
+        self._text_index_fingerprint: str | None = None
         self.tree_dense_depth = _env_int("LEAN_EXPLORE_TREE_DENSE_DEPTH")
         """Dense candidates for tree styles; None uses the search's faiss_k."""
         self.default_ranking = (
@@ -318,6 +401,20 @@ class SearchEngine:
         return self._tree_model is not None and self._tree_model.uses_view
 
     @property
+    def view_depth(self) -> int:
+        """How many of the view's nearest declarations join the candidates.
+
+        The depth the tree model was trained with, unless
+        LEAN_EXPLORE_VIEW_DEPTH overrides it; 0 for a model without a view.
+        """
+        model = self._tree_model
+        if model is None or model.view is None:
+            return 0
+        if self._view_depth is not None:
+            return self._view_depth
+        return model.view.retrieval_depth
+
+    @property
     def embedding_view(self) -> EmbeddingView:
         """The additional embedding view, loaded on first use."""
         if self._embedding_view is None:
@@ -382,7 +479,10 @@ class SearchEngine:
     def _release(
         self, done: Future, workers: ThreadPoolExecutor | None, deciders: list
     ) -> None:
-        """Stop the workers and close the deciders (blocking; its own thread)."""
+        """Stop the workers, close the deciders and the database (blocking).
+
+        Runs in a thread of its own, on behalf of every close() call.
+        """
         try:
             if workers is not None:
                 workers.shutdown(wait=True, cancel_futures=True)
@@ -398,11 +498,17 @@ class SearchEngine:
                         asyncio.run(closing)
                 except Exception as error:
                     logger.warning("Closing a decider failed: %s", type(error).__name__)
+            try:
+                # Here rather than in close(): a caller that is cancelled
+                # while it waits must not leave the connections open.
+                asyncio.run(self.engine.dispose())
+            except Exception as error:  # Connections of loops that are gone.
+                logger.warning("Closing the database failed: %s", type(error).__name__)
         finally:
             done.set_result(None)
 
     async def close(self) -> None:
-        """Release the engine's threads, connections and decision models.
+        """Release the engine's threads, database connections and decision models.
 
         Searches after this fail; work still queued is cancelled, and work
         that is running finishes first, without blocking the event loop.
@@ -435,10 +541,6 @@ class SearchEngine:
                 ).start()
             closing = self._closing
         await asyncio.shield(asyncio.wrap_future(closing))
-        try:
-            await self.engine.dispose()
-        except Exception as error:  # Connections of loops that are gone.
-            logger.warning("Closing the database failed: %s", type(error).__name__)
 
     async def __aenter__(self) -> "SearchEngine":
         """Use the engine as an async context manager."""
@@ -489,7 +591,9 @@ class SearchEngine:
         with self._tree_lock:
             if not self._text_index_checked:
                 try:
-                    meta = json.loads((self.text_index_path / "meta.json").read_text())
+                    files = generations.current(self.text_index_path)
+                    meta = json.loads((files / "meta.json").read_text())
+                    self._text_index_fingerprint = meta.get("declarations_fingerprint")
                     if meta.get("format") != FORMAT_VERSION:
                         self._text_index_problem = (
                             f"the text index at {self.text_index_path} has format "
@@ -521,7 +625,15 @@ class SearchEngine:
         with self._tree_lock:
             if not self._tree_loaded and self._tree_load_problem is None:
                 try:
-                    _ = self.text_index
+                    text_index = self.text_index
+                    if (
+                        self._text_index_fingerprint is not None
+                        and text_index.fingerprint != self._text_index_fingerprint
+                    ):  # Republished between the check and the load.
+                        raise ValueError(
+                            f"the text index at {self.text_index_path} was "
+                            "replaced while it was being loaded"
+                        )
                     model = self.tree_model
                     self.indexes.semantic_vectors([])
                     if model.uses_view:
@@ -536,20 +648,46 @@ class SearchEngine:
             return self._tree_load_problem
 
     def _load_embedding_view(self) -> None:
-        """Load the view a tree model needs, and its query model.
+        """Load the view a tree model needs and its query model, and check them.
+
+        The view must be the one the model was trained with (same text, same
+        embedding model, same width), cover the text index's declarations, and
+        match the width of the query embeddings. Checked here, when the tree's
+        files load, so a view that does not fit makes the tree styles
+        unavailable instead of failing searches.
 
         Raises:
-            ValueError: If the view was built from other declarations than
-                the text index.
+            ValueError: If the view does not fit the model, the text index or
+                the query embeddings.
         """
+        expected = self.tree_model.view
+        assert expected is not None  # TreeModel refuses a model without one.
         view = self.embedding_view
+        where = f"the embedding view at {self.embedding_view_path}"
+        if (view.view, view.model) != (expected.view, expected.model):
+            raise ValueError(
+                f"{where} is the {view.view!r} view of {view.model}; the tree "
+                f"model was trained with the {expected.view!r} view of "
+                f"{expected.model}"
+            )
+        if view.dimension != expected.dimension:
+            raise ValueError(
+                f"{where} has {view.dimension} dimensions; the tree model was "
+                f"trained with {expected.dimension}"
+            )
         text_index = self.text_index
         if len(view) != len(text_index) or (view.fingerprint != text_index.fingerprint):
+            raise ValueError(f"{where} was built for another database")
+        client = self.view_embedding_client
+        if client is None:  # Queries reuse the engine's embedding.
+            query_dimension = int(self.indexes.semantic_vectors([]).shape[1])
+        else:
+            query_dimension = _query_dimension(client)
+        if query_dimension != view.dimension:
             raise ValueError(
-                f"the embedding view at {self.embedding_view_path} was built "
-                "for another database"
+                f"{where} has {view.dimension} dimensions, but queries are "
+                f"embedded in {query_dimension}"
             )
-        _ = self.view_embedding_client
 
     def unavailable(self, style: SearchStyle) -> str | None:
         """Why a style cannot run here, or None if it can.
@@ -633,6 +771,9 @@ class SearchEngine:
         self.indexes.name_candidates("warm up", 1)
         if style.first_stage == "tree" and self.tree_uses_view:
             _ = self.view_embedding_client
+            if self.view_depth > 0:  # Copies the vectors into memory once.
+                view = self.embedding_view
+                view.nearest([0.0] * view.dimension, 1)
         if style.reranker:
             _ = self.reranker_client
         return style
@@ -707,7 +848,6 @@ class SearchEngine:
         rerank_top: int | None = 25,
         packages: list[str] | None = None,
         ranking: str | None = None,
-        decide: bool = True,
     ) -> list[SearchResult]:
         """Search for Lean declarations.
 
@@ -720,18 +860,58 @@ class SearchEngine:
                 candidates it reranks. Set to 0 or None to skip reranking.
             packages: Optional list of package names to filter by. If provided,
                 only declarations from these packages will be returned. Old
-                names also match their current ones (PhysLean and Physlib).
+                names also match their current ones (PhysLean and Physlib),
+                in every style, unless the engine's ``package_aliases`` is
+                off.
             ranking: Search style: "fusion", "reranker", "tree",
                 "tree+reranker" or "tree+jev". None uses the engine's default
                 (LEAN_EXPLORE_RANKING, or "reranker").
-            decide: If False, a style with a decision model stops before it
-                and returns up to ``max(limit, the decider's top_n)`` results
-                for ``decide`` to finish. A server that runs one search at a
-                time uses this to make the model's network call outside its
-                lock.
 
         Returns:
             List of SearchResult objects, best first.
+
+        Raises:
+            SearchStyleError: If the requested style is unknown or cannot run.
+        """
+        pending = await self.retrieve(
+            query,
+            limit=limit,
+            faiss_k=faiss_k,
+            bm25_k=bm25_k,
+            rerank_top=rerank_top,
+            packages=packages,
+            ranking=ranking,
+        )
+        return await self.decide(pending)
+
+    async def retrieve(
+        self,
+        query: str,
+        limit: int = 50,
+        faiss_k: int = 1000,
+        bm25_k: int = 1000,
+        rerank_top: int | None = 25,
+        packages: list[str] | None = None,
+        ranking: str | None = None,
+    ) -> PendingSearch:
+        """Run a search up to, but not including, its decision model.
+
+        ``decide`` finishes it; together they are ``search``. A server that
+        runs one search at a time calls this under its lock and ``decide``
+        after releasing it, so the decision model's network call holds nobody
+        up. Everything that uses the models and indices happens here.
+
+        Args:
+            query: Search query string.
+            limit: Maximum number of results the search returns.
+            faiss_k: As in ``search``.
+            bm25_k: As in ``search``.
+            rerank_top: As in ``search``.
+            packages: As in ``search``.
+            ranking: As in ``search``.
+
+        Returns:
+            The search so far, to hand to ``decide``.
 
         Raises:
             SearchStyleError: If the requested style is unknown or cannot run.
@@ -743,11 +923,12 @@ class SearchEngine:
         if trace is not None:
             trace.ranking = style.name
         if not query.strip():
-            if trace is not None:
-                trace.completed = True
-            return []
+            return PendingSearch(query=query, limit=limit, ranking=style.name)
 
-        packages = resolve_packages(packages)
+        if self.package_aliases:
+            packages = resolve_packages(packages)
+        else:
+            packages = list(packages) if packages else None
         rerank = style.reranker and bool(rerank_top and rerank_top > 0)
         decider = self.decider(style.decider) if style.decider else None
         if rerank and rerank_top:
@@ -774,49 +955,43 @@ class SearchEngine:
             if trace is not None:
                 trace.reranking_ms = (time.perf_counter() - started) * 1000
         visible = [(d, score) for d, score in ranked if not is_autogenerated(d.name)]
-        if decider and visible and decide:
-            visible = await self._decide(decider, query, visible)
-        if decider and not decide:
-            limit = max(limit, decider.top_n)
-        results = [_to_search_result(d) for d, _ in visible[:limit]]
-        if trace is not None:
-            scores_by_id = {d.id: float(score) for d, score in visible}
-            trace.scores = {result.id: scores_by_id[result.id] for result in results}
-            trace.score_kind = score_kind
-            trace.completed = True
-        return results
+        keep = max(limit, decider.top_n) if decider else limit
+        return PendingSearch(
+            query=query,
+            limit=limit,
+            ranking=style.name,
+            candidates=visible[:keep],
+            decider=decider,
+            score_kind=score_kind,
+        )
 
-    async def decide(
-        self,
-        query: str,
-        results: list[SearchResult],
-        limit: int | None = None,
-        ranking: str | None = None,
-    ) -> list[SearchResult]:
-        """Finish a search made with ``decide=False``.
+    async def decide(self, pending: PendingSearch) -> list[SearchResult]:
+        """Finish a search that ``retrieve`` started.
 
-        Lets the style's decision model reorder the first results, keeping
-        their order on any failure, as ``search`` does. Styles without a
-        decision model only cut the results to ``limit``.
+        Lets the search's decision model, if it has one, reorder the first
+        candidates, keeping their order on any failure. The style and the
+        model are those ``retrieve`` settled: nothing is resolved again, so a
+        configuration change in between cannot fail the search or change
+        which model it calls.
 
         Args:
-            query: The query of the search.
-            results: What ``search(..., decide=False)`` returned.
-            limit: Maximum number of results to return; None keeps them all.
-            ranking: The style given to ``search``.
+            pending: What ``retrieve`` returned.
 
         Returns:
-            The results, best first.
-
-        Raises:
-            SearchStyleError: If the requested style is unknown or cannot run.
+            List of SearchResult objects, best first.
         """
-        style = await self._runnable_style(ranking)
-        if style.decider and results and query.strip():
-            decider = self.decider(style.decider)
-            ranked = await self._decide(decider, query, [(r, 0.0) for r in results])
-            results = [result for result, _ in ranked]
-        return results if limit is None else results[:limit]
+        trace = current_search_trace()
+        visible = pending.candidates
+        if pending.decider is not None and visible:
+            visible = await self._decide(pending.decider, pending.query, visible)
+        results = [_to_search_result(d) for d, _ in visible[: pending.limit]]
+        if trace is not None:
+            if visible:
+                scores_by_id = {d.id: float(score) for d, score in visible}
+                trace.scores = {r.id: scores_by_id[r.id] for r in results}
+                trace.score_kind = pending.score_kind
+            trace.completed = True
+        return results
 
     async def get_by_id(self, declaration_id: int) -> SearchResult | None:
         """Retrieve a declaration by ID.

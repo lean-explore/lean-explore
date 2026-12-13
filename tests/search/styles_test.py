@@ -18,6 +18,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from lean_explore.models import Declaration
+from lean_explore.search import generations
 from lean_explore.search import packages as packages_module
 from lean_explore.search.deciders import (
     CircuitBreaker,
@@ -427,7 +428,7 @@ class TestTextIndex:
 
         copy = tmp_path / "text_index"
         shutil.copytree(tree_files / "text_index", copy)
-        (copy / "meta.json").write_text('{"format": 99}')
+        (generations.current(copy) / "meta.json").write_text('{"format": 99}')
 
         with pytest.raises(ValueError, match="format"):
             TextIndex(copy)
@@ -839,15 +840,16 @@ class TestStyleResolution:
         """Engine options with one of the tree's files unusable."""
         text_index = tmp_path / "text_index"
         shutil.copytree(tree_files / "text_index", text_index)
+        files = generations.current(text_index)
         model = tmp_path / "tree_ranker.txt"
         shutil.copy(tree_files / "tree_ranker.txt", model)
         if what == "format":
-            meta = json.loads((text_index / "meta.json").read_text())
-            (text_index / "meta.json").write_text(json.dumps({**meta, "format": 99}))
+            meta = json.loads((files / "meta.json").read_text())
+            (files / "meta.json").write_text(json.dumps({**meta, "format": 99}))
         elif what == "missing file":
-            (text_index / "bm25_weights.npz").unlink()
+            (files / "bm25_weights.npz").unlink()
         elif what == "corrupt file":
-            (text_index / "static.npy").write_bytes(b"not an array")
+            (files / "static.npy").write_bytes(b"not an array")
         elif what == "model":
             model.write_text("this is not a LightGBM model\n")
         return {"text_index_path": text_index, "tree_model_path": model}

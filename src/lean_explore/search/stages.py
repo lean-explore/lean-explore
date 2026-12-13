@@ -157,9 +157,18 @@ class TreeStage:
         return vector / max(float(np.linalg.norm(vector)), 1e-12)
 
     def _channels(
-        self, query: str, query_vector: np.ndarray, faiss_k: int, bm25_k: int
+        self,
+        query: str,
+        query_vector: np.ndarray,
+        faiss_k: int,
+        bm25_k: int,
+        view_vector: np.ndarray | None = None,
     ) -> Channels:
-        """Run the three channels (worker thread)."""
+        """Run the channels (worker thread).
+
+        The three channels always run. A tree model trained with candidates
+        from its embedding view also gets that view's nearest declarations.
+        """
         engine = self.engine
         text_index = engine.text_index
         dense_depth = engine.tree_dense_depth or faiss_k
@@ -182,7 +191,13 @@ class TreeStage:
         }
         words = set(tokens(query)) | {part.lower() for part in query.split()}
         text_positions, text_scores = text_index.bm25(words, bm25_k)
+        view_positions = None
+        if view_vector is not None and engine.view_depth > 0:
+            view_positions = engine.embedding_view.nearest(
+                view_vector, engine.view_depth
+            )
         return Channels(
+            view_positions=view_positions,
             dense_positions=np.array([p for p, _ in dense_pairs], dtype=np.int64),
             dense_scores=np.array([s for _, s in dense_pairs], dtype=np.float32),
             name_scores=name_scores,
@@ -191,10 +206,11 @@ class TreeStage:
         )
 
     async def channels(self, query: str, faiss_k: int, bm25_k: int):
-        """Run the three channels; return them with the normalized query vector."""
+        """Run the channels; return them with the normalized query vector."""
         query_vector = await self._query_vector(query)
+        view_vector = await self._view_vector(query, query_vector)
         channels = await self.engine._in_worker(
-            self._channels, query, query_vector, faiss_k, bm25_k
+            self._channels, query, query_vector, faiss_k, bm25_k, view_vector
         )
         return channels, query_vector
 
@@ -225,7 +241,13 @@ class TreeStage:
                 positions, view_vector
             )
         return positions, featurize(
-            query, channels, positions, similarities, text_index, view_similarities
+            query,
+            channels,
+            positions,
+            similarities,
+            text_index,
+            view_similarities,
+            engine.tree_model.package_map(text_index.packages),
         )
 
     def _score(
@@ -246,7 +268,7 @@ class TreeStage:
         """
         engine = self.engine
         started = time.perf_counter()
-        channels = self._channels(query, query_vector, faiss_k, bm25_k)
+        channels = self._channels(query, query_vector, faiss_k, bm25_k, view_vector)
         retrieved = time.perf_counter()
         positions, x = self.features(
             query, channels, query_vector, packages, view_vector

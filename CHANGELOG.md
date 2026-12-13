@@ -24,15 +24,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   indices.
 - An optional additional embedding view (another text of each declaration,
   from the same or another embedding model) that a tree model can read as four
-  more features; built by the index step when
-  `LEAN_EXPLORE_EMBEDDING_VIEW_MODEL` is set and read from
+  more features and as a fourth retrieval channel; built by the index step
+  when `LEAN_EXPLORE_EMBEDDING_VIEW_MODEL` is set and read from
   `LEAN_EXPLORE_EMBEDDING_VIEW`. Tree models trained without it never load one.
-- `SearchEngine.search(decide=False)` and `SearchEngine.decide()` split a
-  search before its decision model, so a server can make that network call
-  outside its search lock.
+- Tree model metadata (`<model>.meta.json`): the embedding view a model was
+  trained with, checked against the view, the text index and the query
+  embeddings when the tree's files load, and the package vocabulary of the
+  `package` feature, so newly registered packages do not shift its codes.
+- `SearchEngine.retrieve()` and `SearchEngine.decide()` split a search before
+  its decision model, so a server can make that network call outside its
+  search lock; `decide` finishes the search `retrieve` started without
+  resolving the style or the model again.
 - `EmbeddingClient(half_precision=True)` loads the model in float16 on a GPU.
-- Package filters given the old names PhysLean and HepLean also match Physlib,
-  and `lean4` matches Init, Std and Lean; the name given still matches itself.
+- The text index and the embedding view are published in generations: a
+  rebuild never rewrites files a running engine is reading.
 - Search traces record the style and the time spent in each stage.
 - `SearchEngine.close()` and `Service.close()` (both also async context
   managers) stop the engine's worker threads and close its connections; the
@@ -79,6 +84,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configured address.
 
 ### Changed
+- **Behaviour change:** package filters given the old names PhysLean and
+  HepLean now also match Physlib, and `lean4` matches Init, Std and Lean, in
+  every search style including the default; the name given still matches
+  itself. Such filters returned nothing before. Pass `package_aliases=False`
+  to `SearchEngine`, or set `LEAN_EXPLORE_PACKAGE_ALIASES=0`, for literal
+  filtering.
+- An `EmbeddingClient` whose model defines prompts but none named `query`
+  encodes queries without a prompt instead of raising.
 - Descriptions are written for a reader who does not know Lean: type class
   and function names are replaced by ordinary mathematical words and
   notation. The prompt version is raised, so the next extraction describes
