@@ -389,3 +389,103 @@ async def build_text_index(
         return
     write_text_index(rows, output_directory / TEXT_INDEX_DIRNAME)
     logger.info("Saved the text index to %s", output_directory / TEXT_INDEX_DIRNAME)
+
+
+# --- Additional embedding view ---
+
+EMBEDDING_VIEW_MODEL_ENV = "LEAN_EXPLORE_EMBEDDING_VIEW_MODEL"
+"""Embedding model of the optional additional view; unset builds no view."""
+
+EMBEDDING_VIEW_NAME_ENV = "LEAN_EXPLORE_EMBEDDING_VIEW_NAME"
+"""The view's text: "combined" (the default) or "formal"."""
+
+EMBEDDING_VIEW_MAX_LENGTH = 512
+
+
+async def build_embedding_view(
+    engine: AsyncEngine,
+    output_directory: Path | None = None,
+    model_name: str | None = None,
+    view: str | None = None,
+) -> bool:
+    """Build the optional additional embedding view the tree ranker can read.
+
+    Embeds another text of every declaration (by default its name, statement
+    and description together) with ``model_name``. Nothing is built unless a
+    model is given here or in LEAN_EXPLORE_EMBEDDING_VIEW_MODEL. Run after
+    build_text_index: the view records the same fingerprint.
+
+    Args:
+        engine: Async database engine (URL extracted for sync access).
+        output_directory: Directory to save the view in. Defaults to the
+            active data path.
+        model_name: Embedding model. Defaults to the environment variable.
+        view: "combined" or "formal". Defaults to the environment variable,
+            then "combined".
+
+    Returns:
+        Whether a view was built.
+    """
+    import os
+
+    from lean_explore.search.embedding_view import (
+        EMBEDDING_VIEW_DIRNAME,
+        view_text,
+    )
+    from lean_explore.search.embedding_view import (
+        build_embedding_view as write_embedding_view,
+    )
+    from lean_explore.search.text_index import declarations_fingerprint
+
+    model_name = model_name or os.getenv(EMBEDDING_VIEW_MODEL_ENV)
+    if not model_name:
+        return False
+    view = view or os.getenv(EMBEDDING_VIEW_NAME_ENV) or "combined"
+    output_directory = _resolve_output_directory(output_directory)
+    sync_engine = _create_sync_engine(engine)
+    with Session(sync_engine) as session:
+        rows = session.execute(
+            select(
+                Declaration.id,
+                Declaration.name,
+                Declaration.module,
+                Declaration.docstring,
+                Declaration.source_text,
+                Declaration.informalization,
+                Declaration.dependencies,
+            ).order_by(Declaration.id)
+        ).all()
+    sync_engine.dispose()
+    if not rows:
+        logger.warning("No declarations found for the embedding view")
+        return False
+    fingerprint = declarations_fingerprint(
+        (row[0], row[1] or "", *row[2:]) for row in rows
+    )
+    texts = [
+        view_text(view, row.name or "", row.source_text, row.informalization)
+        for row in rows
+    ]
+    from lean_explore.util import EmbeddingClient
+
+    client = EmbeddingClient(
+        model_name=model_name,
+        max_length=EMBEDDING_VIEW_MAX_LENGTH,
+        half_precision=True,
+    )
+    write_embedding_view(
+        texts,
+        lambda batch: client._encode(batch, False),
+        output_directory / EMBEDDING_VIEW_DIRNAME,
+        model=model_name,
+        view=view,
+        max_length=EMBEDDING_VIEW_MAX_LENGTH,
+        fingerprint=fingerprint,
+    )
+    logger.info(
+        "Saved the %s embedding view of %s to %s",
+        view,
+        model_name,
+        output_directory / EMBEDDING_VIEW_DIRNAME,
+    )
+    return True

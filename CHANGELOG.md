@@ -22,6 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failure, after a two-second timeout, or while its circuit breaker is open.
 - The extraction pipeline builds a text index beside the FAISS and BM25
   indices.
+- An optional additional embedding view (another text of each declaration,
+  from the same or another embedding model) that a tree model can read as four
+  more features; built by the index step when
+  `LEAN_EXPLORE_EMBEDDING_VIEW_MODEL` is set and read from
+  `LEAN_EXPLORE_EMBEDDING_VIEW`. Tree models trained without it never load one.
+- `SearchEngine.search(decide=False)` and `SearchEngine.decide()` split a
+  search before its decision model, so a server can make that network call
+  outside its search lock.
+- `EmbeddingClient(half_precision=True)` loads the model in float16 on a GPU.
 - Package filters given the old names PhysLean and HepLean also match Physlib,
   and `lean4` matches Init, Std and Lean; the name given still matches itself.
 - Search traces record the style and the time spent in each stage.

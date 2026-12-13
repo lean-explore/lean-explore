@@ -38,6 +38,7 @@ class EmbeddingClient:
         device: str | None = None,
         max_length: int | None = None,
         batch_size: int | None = None,
+        half_precision: bool = False,
     ):
         """Initialize the embedding client.
 
@@ -50,6 +51,8 @@ class EmbeddingClient:
                 LEAN_EXPLORE_EMBEDDING_BATCH_SIZE env var, then to
                 DEFAULT_BATCH_SIZE. Raise on large-VRAM hardware for better
                 throughput.
+            half_precision: Load the model in float16 on a GPU, halving its
+                memory. Ignored on other devices.
         """
         self.model_name = model_name
         self.device = device or self._select_device()
@@ -58,7 +61,13 @@ class EmbeddingClient:
             os.getenv("LEAN_EXPLORE_EMBEDDING_BATCH_SIZE", DEFAULT_BATCH_SIZE)
         )
         logger.info("Loading embedding model %s on %s", model_name, self.device)
-        self.model = SentenceTransformer(model_name, device=self.device)
+        model_kwargs: dict[str, Any] = {}
+        if half_precision and self.device.startswith("cuda"):
+            import torch
+
+            model_kwargs["torch_dtype"] = torch.float16
+        options: dict[str, Any] = {"model_kwargs": model_kwargs} if model_kwargs else {}
+        self.model = SentenceTransformer(model_name, device=self.device, **options)
 
         # Set max sequence length if specified
         if max_length is not None:

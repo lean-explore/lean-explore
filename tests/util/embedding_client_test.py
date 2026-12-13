@@ -18,10 +18,11 @@ from lean_explore.util.embedding_client import (
 class StubSentenceTransformer:
     """Records encode calls and returns one deterministic vector per text."""
 
-    def __init__(self, model_name, device):
+    def __init__(self, model_name, device, **options):
         """Record construction arguments."""
         self.model_name = model_name
         self.device = device
+        self.options = options
         self.encode_calls: list[tuple[list[str], dict]] = []
         self.error: Exception | None = None
 
@@ -69,6 +70,16 @@ class TestEmbeddingClientInit:
             client = EmbeddingClient(model_name="test-model")
         assert client.device == expected
         assert client.model.device == expected
+
+    def test_half_precision_only_on_a_gpu(self, stub_st):
+        """Half precision is asked of the model on CUDA and ignored elsewhere."""
+        import torch
+
+        gpu = EmbeddingClient(model_name="m", device="cuda", half_precision=True)
+        assert gpu.model.options == {"model_kwargs": {"torch_dtype": torch.float16}}
+        cpu = EmbeddingClient(model_name="m", device="cpu", half_precision=True)
+        assert cpu.model.options == {}
+        assert EmbeddingClient(model_name="m", device="cuda").model.options == {}
 
     def test_explicit_device_is_passed_to_model(self, stub_st):
         """An explicit device skips detection and is forwarded to the model."""

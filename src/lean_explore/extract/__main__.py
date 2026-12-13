@@ -159,6 +159,7 @@ async def _run_index_step(engine: AsyncEngine, extraction_path: Path) -> None:
     """
     from lean_explore.extract.index import (
         build_bm25_indices,
+        build_embedding_view,
         build_faiss_indices,
         build_text_index,
     )
@@ -167,6 +168,7 @@ async def _run_index_step(engine: AsyncEngine, extraction_path: Path) -> None:
     await build_faiss_indices(engine, output_directory=extraction_path)
     await build_bm25_indices(engine, output_directory=extraction_path)
     await build_text_index(engine, output_directory=extraction_path)
+    await build_embedding_view(engine, output_directory=extraction_path)
     logger.info("Index building complete")
 
 

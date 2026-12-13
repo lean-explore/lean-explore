@@ -75,11 +75,15 @@ INDEX_FILES = (
     "bm25_name_raw",
     "bm25_name_spaced",
     "text_index",
+    "embedding_view",
 )
 """The search indices of an extraction, which refer to declarations by id."""
 
 TEXT_INDEX = "text_index"
 """The index that also reads sources, docstrings, modules and dependencies."""
+
+EMBEDDING_VIEW = "embedding_view"
+"""The optional additional embedding view, outdated whenever the text index is."""
 
 _DECLARATIONS = cast(Table, DBDeclaration.__table__)
 _CONTEXTS = cast(Table, StatementContext.__table__)
@@ -332,10 +336,11 @@ def remove_text_index(directory: Path) -> None:
     Args:
         directory: Directory of the extraction.
     """
-    path = directory / TEXT_INDEX
-    if path.is_dir():
-        shutil.rmtree(path)
-        logger.info("Removed the text index of %s; run --index to rebuild", directory)
+    for name in (TEXT_INDEX, EMBEDDING_VIEW):
+        path = directory / name
+        if path.is_dir():
+            shutil.rmtree(path)
+            logger.info("Removed the %s of %s; run --index to rebuild", name, directory)
 
 
 class UpdateRefusedError(RuntimeError):

@@ -34,6 +34,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engin
 from lean_explore.config import Config
 from lean_explore.models import Declaration, SearchResult
 from lean_explore.search.deciders import Decider, make_decider
+from lean_explore.search.embedding_view import (
+    EMBEDDING_VIEW_DIRNAME,
+    EmbeddingView,
+)
 from lean_explore.search.indexes import SearchIndexes, faiss_nprobe_from_env
 from lean_explore.search.packages import resolve_packages
 from lean_explore.search.ranking import FusionSettings
@@ -125,6 +129,7 @@ class SearchEngine:
         faiss_nprobe: int | None = None,
         text_index_path: Path | None = None,
         tree_model_path: Path | None = None,
+        embedding_view_path: Path | None = None,
         default_ranking: str | None = None,
         deciders: "dict[str, Decider] | None" = None,
     ):
@@ -153,6 +158,10 @@ class SearchEngine:
             tree_model_path: The tree ranker's LightGBM model. Defaults to
                 LEAN_EXPLORE_TREE_MODEL, or ``tree_ranker.txt`` in the data
                 directory.
+            embedding_view_path: Directory of an additional embedding view,
+                read only by a tree model trained with its features.
+                Defaults to LEAN_EXPLORE_EMBEDDING_VIEW, then
+                ``embedding_view`` beside the FAISS index.
             default_ranking: Search style used when a search names none.
                 Defaults to LEAN_EXPLORE_RANKING, or "reranker".
             deciders: Decision models by name, replacing the built-in ones
@@ -196,6 +205,15 @@ class SearchEngine:
             or _env_path("LEAN_EXPLORE_TREE_MODEL")
             or self.data_directory / TREE_MODEL_FILENAME
         )
+        self.embedding_view_path = (
+            embedding_view_path
+            or _env_path("LEAN_EXPLORE_EMBEDDING_VIEW")
+            or self.data_directory / EMBEDDING_VIEW_DIRNAME
+        )
+        """An additional embedding view, read only by a tree model that uses
+        its features."""
+        self._embedding_view: EmbeddingView | None = None
+        self._view_embedding_client: EmbeddingClient | None = None
         self.tree_dense_depth = _env_int("LEAN_EXPLORE_TREE_DENSE_DEPTH")
         """Dense candidates for tree styles; None uses the search's faiss_k."""
         self.default_ranking = (
@@ -293,6 +311,43 @@ class SearchEngine:
                 if self._tree_model is None:
                     self._tree_model = TreeModel(self.tree_model_path)
         return self._tree_model
+
+    @property
+    def tree_uses_view(self) -> bool:
+        """Whether the loaded tree model reads the additional embedding view."""
+        return self._tree_model is not None and self._tree_model.uses_view
+
+    @property
+    def embedding_view(self) -> EmbeddingView:
+        """The additional embedding view, loaded on first use."""
+        if self._embedding_view is None:
+            with self._tree_lock:
+                if self._embedding_view is None:
+                    self._embedding_view = EmbeddingView(self.embedding_view_path)
+        return self._embedding_view
+
+    @property
+    def view_embedding_client(self) -> "EmbeddingClient | None":
+        """The client embedding queries for the view.
+
+        None when the view was built with the engine's own embedding model,
+        whose query vector then serves both. Another model is loaded on first
+        use, in half precision on a GPU.
+        """
+        view = self.embedding_view
+        if view.model == self._embedding_model_name:
+            return None
+        if self._view_embedding_client is None:
+            with self._tree_lock:
+                if self._view_embedding_client is None:
+                    from lean_explore.util import EmbeddingClient
+
+                    self._view_embedding_client = EmbeddingClient(
+                        model_name=view.model,
+                        max_length=view.max_length,
+                        half_precision=True,
+                    )
+        return self._view_embedding_client
 
     def decider(self, name: str) -> Decider:
         """The decision model with this name, created on first use."""
@@ -467,8 +522,10 @@ class SearchEngine:
             if not self._tree_loaded and self._tree_load_problem is None:
                 try:
                     _ = self.text_index
-                    _ = self.tree_model
+                    model = self.tree_model
                     self.indexes.semantic_vectors([])
+                    if model.uses_view:
+                        self._load_embedding_view()
                     self._tree_loaded = True
                 except Exception as error:
                     self._tree_load_problem = (
@@ -477,6 +534,22 @@ class SearchEngine:
                     )
                     logger.warning("Tree styles disabled: %s", self._tree_load_problem)
             return self._tree_load_problem
+
+    def _load_embedding_view(self) -> None:
+        """Load the view a tree model needs, and its query model.
+
+        Raises:
+            ValueError: If the view was built from other declarations than
+                the text index.
+        """
+        view = self.embedding_view
+        text_index = self.text_index
+        if len(view) != len(text_index) or (view.fingerprint != text_index.fingerprint):
+            raise ValueError(
+                f"the embedding view at {self.embedding_view_path} was built "
+                "for another database"
+            )
+        _ = self.view_embedding_client
 
     def unavailable(self, style: SearchStyle) -> str | None:
         """Why a style cannot run here, or None if it can.
@@ -558,6 +631,8 @@ class SearchEngine:
         _ = self.embedding_client
         _ = self.indexes.faiss_index
         self.indexes.name_candidates("warm up", 1)
+        if style.first_stage == "tree" and self.tree_uses_view:
+            _ = self.view_embedding_client
         if style.reranker:
             _ = self.reranker_client
         return style
@@ -632,6 +707,7 @@ class SearchEngine:
         rerank_top: int | None = 25,
         packages: list[str] | None = None,
         ranking: str | None = None,
+        decide: bool = True,
     ) -> list[SearchResult]:
         """Search for Lean declarations.
 
@@ -648,6 +724,11 @@ class SearchEngine:
             ranking: Search style: "fusion", "reranker", "tree",
                 "tree+reranker" or "tree+jev". None uses the engine's default
                 (LEAN_EXPLORE_RANKING, or "reranker").
+            decide: If False, a style with a decision model stops before it
+                and returns up to ``max(limit, the decider's top_n)`` results
+                for ``decide`` to finish. A server that runs one search at a
+                time uses this to make the model's network call outside its
+                lock.
 
         Returns:
             List of SearchResult objects, best first.
@@ -693,8 +774,10 @@ class SearchEngine:
             if trace is not None:
                 trace.reranking_ms = (time.perf_counter() - started) * 1000
         visible = [(d, score) for d, score in ranked if not is_autogenerated(d.name)]
-        if decider and visible:
+        if decider and visible and decide:
             visible = await self._decide(decider, query, visible)
+        if decider and not decide:
+            limit = max(limit, decider.top_n)
         results = [_to_search_result(d) for d, _ in visible[:limit]]
         if trace is not None:
             scores_by_id = {d.id: float(score) for d, score in visible}
@@ -702,6 +785,38 @@ class SearchEngine:
             trace.score_kind = score_kind
             trace.completed = True
         return results
+
+    async def decide(
+        self,
+        query: str,
+        results: list[SearchResult],
+        limit: int | None = None,
+        ranking: str | None = None,
+    ) -> list[SearchResult]:
+        """Finish a search made with ``decide=False``.
+
+        Lets the style's decision model reorder the first results, keeping
+        their order on any failure, as ``search`` does. Styles without a
+        decision model only cut the results to ``limit``.
+
+        Args:
+            query: The query of the search.
+            results: What ``search(..., decide=False)`` returned.
+            limit: Maximum number of results to return; None keeps them all.
+            ranking: The style given to ``search``.
+
+        Returns:
+            The results, best first.
+
+        Raises:
+            SearchStyleError: If the requested style is unknown or cannot run.
+        """
+        style = await self._runnable_style(ranking)
+        if style.decider and results and query.strip():
+            decider = self.decider(style.decider)
+            ranked = await self._decide(decider, query, [(r, 0.0) for r in results])
+            results = [result for result, _ in ranked]
+        return results if limit is None else results[:limit]
 
     async def get_by_id(self, declaration_id: int) -> SearchResult | None:
         """Retrieve a declaration by ID.

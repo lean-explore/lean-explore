@@ -198,15 +198,34 @@ class TreeStage:
         )
         return channels, query_vector
 
-    def features(self, query, channels, query_vector, packages):
+    async def _view_vector(
+        self, query: str, query_vector: np.ndarray
+    ) -> np.ndarray | None:
+        """The query in the additional embedding view's model, if one is used."""
+        engine = self.engine
+        if not engine.tree_uses_view:
+            return None
+        client = engine.view_embedding_client
+        if client is None:  # The view shares the engine's embedding model.
+            return query_vector
+        response = await client.embed([query], is_query=True)
+        vector = np.asarray(response.embeddings[0], dtype=np.float32)
+        return vector / max(float(np.linalg.norm(vector)), 1e-12)
+
+    def features(self, query, channels, query_vector, packages, view_vector=None):
         """Candidate positions and their feature matrix."""
         engine = self.engine
         text_index = engine.text_index
         positions = candidate_positions(channels, text_index, packages)
         ids = text_index.declaration_ids[positions].tolist()
         similarities = engine.indexes.semantic_vectors(ids) @ query_vector
+        view_similarities = None
+        if view_vector is not None:
+            view_similarities = engine.embedding_view.similarities(
+                positions, view_vector
+            )
         return positions, featurize(
-            query, channels, positions, similarities, text_index
+            query, channels, positions, similarities, text_index, view_similarities
         )
 
     def _score(
@@ -217,6 +236,7 @@ class TreeStage:
         keep: int,
         faiss_k: int,
         bm25_k: int,
+        view_vector: np.ndarray | None = None,
     ) -> tuple[int, list[int], list[float], tuple[float, float, float]]:
         """Retrieve, featurize and score (worker thread).
 
@@ -228,7 +248,9 @@ class TreeStage:
         started = time.perf_counter()
         channels = self._channels(query, query_vector, faiss_k, bm25_k)
         retrieved = time.perf_counter()
-        positions, x = self.features(query, channels, query_vector, packages)
+        positions, x = self.features(
+            query, channels, query_vector, packages, view_vector
+        )
         featurized = time.perf_counter()
         scores = engine.tree_model.score(x)
         order = np.argsort(-scores, kind="stable")[:keep]
@@ -254,6 +276,7 @@ class TreeStage:
         trace = current_search_trace()
         started = time.perf_counter()
         query_vector = await self._query_vector(query)
+        view_vector = await self._view_vector(query, query_vector)
         embedded = time.perf_counter()
         count, ids, scores, (retrieval, features, tree) = await engine._in_worker(
             self._score,
@@ -263,6 +286,7 @@ class TreeStage:
             pool_size + TREE_LOAD_SLACK,
             faiss_k,
             bm25_k,
+            view_vector,
         )
         scored = time.perf_counter()
         declarations = await engine._load_declarations(ids)

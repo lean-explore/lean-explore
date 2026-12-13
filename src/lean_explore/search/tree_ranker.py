@@ -85,6 +85,14 @@ FEATURES = LUMEN_FEATURES + RELATIVE_FEATURES + CHANNEL_FEATURES
 """Every feature, in column order. In the dense, text-BM25 and RRF features
 "bm25" means the text channel; the name channel's are the name_bm25 ones."""
 
+VIEW_FEATURES = ("view_sim", "view_rank", "view_gap", "view_z")
+"""Features from an additional embedding view (see embedding_view): the
+query's similarity to the candidate in that view, its rank among the
+candidates, its gap to the best, and its z-score. Computed only for a model
+that uses them."""
+
+ALL_FEATURES = FEATURES + VIEW_FEATURES
+
 _SYMBOLS = "⊢∀∃→↔≤≥≠∈∉⊆∑∏λ:=()"
 
 
@@ -141,8 +149,11 @@ def featurize(
     positions: np.ndarray,
     similarities: np.ndarray,
     text_index: TextIndex,
+    view_similarities: np.ndarray | None = None,
 ) -> np.ndarray:
     """The feature matrix of the candidates, one row each, in FEATURES order.
+
+    With ``view_similarities`` the VIEW_FEATURES columns follow (ALL_FEATURES).
 
     Args:
         query: The search query.
@@ -150,12 +161,16 @@ def featurize(
         positions: Candidate positions (from candidate_positions).
         similarities: Dense similarity of the query to each candidate.
         text_index: The text index.
+        view_similarities: Similarity of the query to each candidate in the
+            additional embedding view, if the model uses one.
 
     Returns:
-        A float32 array of shape (len(positions), len(FEATURES)).
+        A float32 array of shape (len(positions), len(FEATURES)), or
+        len(ALL_FEATURES) with ``view_similarities``.
     """
     n = len(positions)
-    x = np.zeros((n, len(FEATURES)), dtype=np.float32)
+    width = len(FEATURES) + (len(VIEW_FEATURES) if view_similarities is not None else 0)
+    x = np.zeros((n, width), dtype=np.float32)
     if n == 0:
         return x
     depth = channels.depth
@@ -242,6 +257,13 @@ def featurize(
         in_dense, dr + 1, missing_dense
     )
     x[:, 40] = text_index.package_codes[positions]
+    if view_similarities is not None:
+        view = np.asarray(view_similarities, dtype=np.float32)
+        base = len(FEATURES)
+        x[:, base] = view
+        x[np.argsort(-view, kind="stable"), base + 1] = np.arange(n)
+        x[:, base + 2] = view - view.max()
+        x[:, base + 3] = (view - view.mean()) / (view.std() + 1e-6)
     return x
 
 
@@ -269,13 +291,15 @@ class TreeModel:
         self.path = path
         self.booster: lightgbm.Booster = lightgbm.Booster(model_file=str(path))
         names = self.booster.feature_name()
-        unknown = [name for name in names if name not in FEATURES]
+        unknown = [name for name in names if name not in ALL_FEATURES]
         if unknown:
             raise ValueError(
                 f"Tree model {path} uses features this version does not compute: "
                 f"{', '.join(unknown)}"
             )
-        self.columns = np.array([FEATURES.index(name) for name in names])
+        self.columns = np.array([ALL_FEATURES.index(name) for name in names])
+        self.uses_view = any(name in VIEW_FEATURES for name in names)
+        """Whether the model reads the additional embedding view's features."""
         self.num_threads = num_threads
         self._lock = threading.Lock()
         logger.info(

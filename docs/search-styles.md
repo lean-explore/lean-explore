@@ -119,6 +119,7 @@ The tree styles read two files beside the FAISS and BM25 indices:
 |---|---|---|
 | Text index | `<data directory>/text_index/` | `text_index_path=`, `LEAN_EXPLORE_TEXT_INDEX` |
 | Tree model | `<data directory>/tree_ranker.txt` | `tree_model_path=`, `LEAN_EXPLORE_TREE_MODEL` |
+| Embedding view (optional) | `<data directory>/embedding_view/` | `embedding_view_path=`, `LEAN_EXPLORE_EMBEDDING_VIEW` |
 
 The extraction pipeline builds the text index with the other indices
 (`lean_explore.extract.index.build_text_index`). It holds BM25 weights over
@@ -137,6 +138,47 @@ is an error and a default falls back.
 The tree model is not part of the downloadable data yet, so the tree styles run
 only where a model has been installed. Install LightGBM with
 `pip install 'lean-explore[tree]'`.
+
+### An additional embedding view
+
+The retrieval embeddings are of each declaration's description alone. A tree
+model can also read a second embedding of every declaration, of another text
+and possibly from another model: an *embedding view*. The built-in `combined`
+view embeds the name, the statement (the source up to `:=`) and the description
+together; `formal` embeds the name and the statement. For each candidate the
+tree then gets four more features (`view_sim`, `view_rank`, `view_gap`,
+`view_z`): its similarity to the query in the view, and that similarity's rank,
+distance from the best, and z-score among the candidates. The view adds no
+candidates of its own.
+
+Whether a view is used is a property of the tree model: one trained with these
+feature names needs a view, and any other never opens one. So switching is a
+matter of pointing `LEAN_EXPLORE_TREE_MODEL` and `LEAN_EXPLORE_EMBEDDING_VIEW`
+at a matching pair. A model that needs a view without a fitting one (missing,
+or built from another database: the view records the text index's digest)
+makes the tree styles unavailable, as a missing text index does.
+
+When the view was built with the engine's own embedding model, the query's
+embedding is reused and a search costs nothing more than a lookup. A view from
+another model loads that model once, in half precision on a GPU, and embeds
+each query with it too.
+
+Build a view with the extraction's index step by setting
+`LEAN_EXPLORE_EMBEDDING_VIEW_MODEL` (and optionally
+`LEAN_EXPLORE_EMBEDDING_VIEW_NAME`, default `combined`), or call
+`lean_explore.extract.index.build_embedding_view`. Without the variable none is
+built. The vectors are stored in half precision: 0.8 GB for 400,000
+declarations at 1,024 dimensions. `extract --update` removes the view whenever
+it removes the text index.
+
+## Calling the decision model outside a lock
+
+A server that runs one search at a time (one GPU model, one lock) should not
+hold its lock during the decision model's network call.
+`search(..., decide=False)` stops before that call and returns the decider's
+whole head of candidates; `decide(query, results, limit=..., ranking=...)`
+finishes the search and can run after the lock is released. Together they
+return what one `search` call does.
 
 ## Tracing
 
