@@ -4,6 +4,7 @@ import pytest
 
 from lean_explore.extract.lock import (
     ExtractionBusyError,
+    embeddings_lock,
     extraction_lock,
     sources_lock,
 )
@@ -45,4 +46,17 @@ def test_sources_are_held_by_one_run_at_a_time(tmp_path):
                 pass
 
     with sources_lock(lean_root):
+        pass
+
+
+def test_embeddings_are_generated_by_one_run_at_a_time(tmp_path):
+    """Two runs that share the extraction cannot both generate embeddings."""
+    with extraction_lock(tmp_path, exclusive=False):
+        with embeddings_lock(tmp_path):
+            with extraction_lock(tmp_path, exclusive=False):
+                with pytest.raises(ExtractionBusyError, match="embeddings"):
+                    with embeddings_lock(tmp_path):
+                        pass
+
+    with embeddings_lock(tmp_path):
         pass

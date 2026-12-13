@@ -86,6 +86,9 @@ class EmbeddingSettings:
         limit: Maximum number of declarations to process, or None for all.
         max_seq_length: Maximum token sequence length.
         server_url: Running backend to delegate embedding generation to, if any.
+        devices: Devices to load the model on and share the work between,
+            ``("all",)`` for every visible CUDA device, or empty for one
+            automatically selected device.
     """
 
     model_name: str
@@ -93,3 +96,15 @@ class EmbeddingSettings:
     limit: int | None
     max_seq_length: int
     server_url: str | None
+    devices: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Reject devices together with a server, which embeds on its own.
+
+        Raises:
+            ValueError: If both ``devices`` and ``server_url`` are set.
+        """
+        if self.devices and self.server_url:
+            raise ValueError(
+                "Embedding devices cannot be chosen when a server does the embedding."
+            )

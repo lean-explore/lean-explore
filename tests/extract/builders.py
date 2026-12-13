@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.orm import Session
@@ -159,20 +160,54 @@ def describe(name: str, *, pad: bool = False) -> str:
 
 
 def fake_vector(text: str) -> list[float]:
-    """Deterministic 4-dimensional embedding of a text."""
-    return [float(len(text)), 1.0, 2.0, 3.0]
+    """Deterministic 4-dimensional embedding, different for different texts."""
+    return [float(len(text)), float(sum(map(ord, text))), 2.0, 3.0]
 
 
 class FakeEmbeddingClient:
-    """Fake embedding client recording each embed() batch."""
+    """Fake embedding client recording each batch it is asked to embed."""
 
     model_name = "fake-embedding-model"
 
-    def __init__(self):
-        """Initialize with no recorded batches."""
+    def __init__(self, delay: float = 0):
+        """Initialize with no recorded batches; each request takes ``delay``."""
         self.batches: list[list[str]] = []
+        self.init_kwargs: dict = {}
+        self.delay = delay
+        self.finished = 0
 
     async def embed(self, texts: list[str]) -> SimpleNamespace:
         """Return fake_vector() for each text."""
         self.batches.append(list(texts))
         return SimpleNamespace(embeddings=[fake_vector(t) for t in texts])
+
+    async def embedding_dimension(self) -> int:
+        """Return the size of fake_vector()."""
+        return 4
+
+    async def embed_array(self, texts: list[str]) -> np.ndarray:
+        """Return fake_vector() for each text as a float32 array.
+
+        Yields to the event loop first, as a real client does while the model
+        runs, so that several clients take turns.
+        """
+        self.batches.append(list(texts))
+        await asyncio.sleep(self.delay)
+        self.finished += 1
+        return np.array([fake_vector(t) for t in texts], dtype=np.float32)
+
+
+async def embed_new_database(tmp_path, declarations, **kwargs) -> dict:
+    """Run generate_embeddings on a fresh database; return stored rows."""
+    engine = await create_database(tmp_path / "run" / "lean_explore.db", declarations)
+    from lean_explore.extract.embeddings import generate_embeddings
+
+    await generate_embeddings(engine, model_name="test-model", **kwargs)
+    stored = await load_by_name(engine)
+    await engine.dispose()
+    return stored
+
+
+def informalized(*names: str) -> list:
+    """Declarations named ``names``, each with an informalization."""
+    return [make_declaration(n, informalization=f"About {n}.") for n in names]

@@ -25,6 +25,10 @@ class StubSentenceTransformer:
         self.encode_calls: list[tuple[list[str], dict]] = []
         self.error: Exception | None = None
 
+    def get_sentence_embedding_dimension(self):
+        """Return the size of the rows encode() returns."""
+        return 3
+
     def encode(self, texts, **kwargs):
         """Return a [len(texts), 3] array whose rows identify each text."""
         if self.error is not None:
@@ -133,6 +137,38 @@ class TestEmbeddingClientEmbed:
         response = await client.embed([])
         assert response.texts == []
         assert response.embeddings == []
+
+    async def test_embed_array_returns_float32_rows(self, client):
+        """embed_array returns the model's vectors as one float32 array."""
+        vectors = await client.embed_array(["hi", "world"])
+
+        assert vectors.dtype == np.float32
+        assert vectors.tolist() == [[2.0, 0.0, 0.5], [5.0, 1.0, 0.5]]
+        _, kwargs = client.model.encode_calls[0]
+        assert "prompt_name" not in kwargs
+
+    async def test_no_texts_give_no_rows_of_the_model_size(self, client):
+        """An empty input gives an empty array that still has two dimensions."""
+        vectors = await client.embed_array([])
+
+        assert vectors.shape == (0, 3)
+        assert client.model.encode_calls == []
+
+    async def test_dimension_is_measured_when_the_model_does_not_declare_it(
+        self, client
+    ):
+        """Without a declared size, one text is embedded to find it."""
+        client.model.get_sentence_embedding_dimension = lambda: None
+
+        assert await client.embedding_dimension() == 3
+
+    async def test_embed_keeps_the_model_precision(self, client):
+        """Embed returns the model's values as they are, not narrowed."""
+        client.model.encode = lambda texts, **kwargs: np.array([[0.1, 0.2]])
+
+        response = await client.embed(["hi"])
+
+        assert response.embeddings == [[0.1, 0.2]]
 
     async def test_encode_errors_propagate(self, client):
         """Errors raised by the model reach the caller."""
