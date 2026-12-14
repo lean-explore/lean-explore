@@ -179,10 +179,13 @@ class SearchIndexes:
         word all share the lowest. Selecting the best ``k`` of an array that
         is mostly one value is slow (about 0.2 s for a million declarations).
         With ``fast_name_search`` the selection is made among the declarations
-        scoring above the lowest, which takes milliseconds. Declarations that
-        score more than the ``k``-th are the same either way; among those
-        tied with it, the fast selection keeps the first in index order,
-        where the other keeps an arbitrary choice.
+        scoring above the lowest, which takes milliseconds. The scores are the
+        same either way, and so is every declaration scoring more than the
+        ``k``-th. What differs is the order of declarations with equal scores,
+        and which of those tied with the ``k``-th are kept: index order with
+        the fast selection, an arbitrary order without it. Names are short,
+        so equal scores are common and later stages that read name ranks can
+        order results differently.
 
         Args:
             query: Search query string.

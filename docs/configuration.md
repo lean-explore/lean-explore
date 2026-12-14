@@ -50,7 +50,7 @@ See [Search Styles](./search-styles.md).
 | `LEAN_EXPLORE_TREE_DENSE_DEPTH` | `faiss_k` (1000) | Embedding-search candidates in the tree styles. |
 | `LEAN_EXPLORE_SEARCH_WORKERS` | `4` | Worker threads for the tree styles' retrieval, features and scoring. |
 | `LEAN_EXPLORE_GPU_SEARCH` | `auto` | Hold the tree styles' vectors (the description embeddings, and the embedding view if one is used) on a GPU, where the exact search and the candidates' similarities take milliseconds. `auto` does so when a CUDA device has the memory free, `0` never does, `1` warns when it cannot. The CPU path is used otherwise. |
-| `LEAN_EXPLORE_FAST_NAME_SEARCH` | `0` | `1` selects the best name matches among the declarations that match the query at all, which takes milliseconds instead of a fifth of a second on a large index. Declarations tied for the last place of the name channel may differ from the default's. |
+| `LEAN_EXPLORE_FAST_NAME_SEARCH` | `0` | `1` selects the best name matches among the declarations that match the query at all, which takes milliseconds instead of a fifth of a second on a large index. Scores are unchanged, but declarations with equal name scores are ordered differently, which can reorder results (see [search styles](search-styles.md)). |
 | `JEV_OPENROUTER_API_KEY`, `OPENROUTER_API_KEY` | unset | OpenRouter key for `tree+jev`, in that order. |
 | `LEAN_EXPLORE_JEV_MODEL` | `jev-1.14` | Decision model of `tree+jev`. |
 | `LEAN_EXPLORE_JEV_ENDPOINT` | `https://openrouter.ai/api/v1/systemone` | Its endpoint. |

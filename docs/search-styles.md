@@ -68,10 +68,14 @@ time as the engine's model.
 indices. BM25+ scores every declaration, and those matching no query word
 share one lowest score; picking the best 1,000 of a million scores that are
 mostly equal takes about 0.2 s. The setting picks among the declarations that
-score above the lowest instead (milliseconds). Every declaration scoring more
-than the last one kept is found either way. Declarations tied with the last
-one are kept in index order with the setting and arbitrarily without it, so
-the last few name candidates can differ, which is why it is off by default.
+score above the lowest instead (milliseconds). The scores, and every declaration
+scoring more than the last one kept, are the same either way. Declarations
+with equal name scores come in index order with the setting and in an
+arbitrary order without it. Names are short, so equal scores are common, and
+the styles read name ranks: on 640 benchmark queries the first ten results of
+`tree` changed for about a third of the queries and the first result for under
+1%, with the same MRR@10 (within 0.1). It is off by default so that results
+stay exactly as they were.
 
 **First stage.** `fusion` fuses the name and semantic rankings and boosts
 declarations many others depend on. `tree` describes every candidate of the

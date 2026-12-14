@@ -46,8 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   search falls back to the CPU if the device fails.
 - `LEAN_EXPLORE_FAST_NAME_SEARCH=1` selects the name channel's best matches
   among the declarations that match the query, in milliseconds instead of 0.2 s
-  on a large index. Off by default: declarations tied for the channel's last
-  place can differ.
+  on a large index. Off by default: declarations with equal name scores come
+  in another order, which can reorder results.
 - A tree search runs its BM25 channels while the query is embedded, and embeds
   the query for the engine's model and the view's model at the same time.
 - Search traces record the style and the time spent in each stage.
