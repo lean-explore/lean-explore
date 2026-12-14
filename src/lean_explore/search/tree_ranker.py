@@ -22,6 +22,14 @@ import numpy as np
 
 from lean_explore.search.query_forms import FORMS, classify
 from lean_explore.search.text_index import TextIndex, tokens
+from lean_explore.search.tree_meta import (  # noqa: F401  (re-exported)
+    MODEL_META_FORMAT,
+    MODEL_META_SUFFIX,
+    UNSEEN_PACKAGE,
+    ViewSpec,
+    model_meta_path,
+    write_model_meta,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,68 +99,6 @@ that uses them."""
 
 ALL_FEATURES = FEATURES + VIEW_FEATURES
 
-MODEL_META_SUFFIX = ".meta.json"
-"""A model's metadata is in the file named like the model with this suffix."""
-
-MODEL_META_FORMAT = 1
-
-UNSEEN_PACKAGE = -1
-"""The ``package`` feature of a package the model was not trained with."""
-
-
-@dataclass(frozen=True)
-class ViewSpec:
-    """The additional embedding view a tree model was trained with."""
-
-    view: str
-    """Name of the view ("combined", "formal")."""
-    model: str
-    """The embedding model of the view and of its queries."""
-    dimension: int
-    retrieval_depth: int = 0
-    """Nearest declarations of the view added to the candidates; 0 when the
-    model was trained on the other channels' candidates only."""
-
-
-def model_meta_path(model: Path) -> Path:
-    """Where the metadata of a model file is kept."""
-    return model.with_name(model.name + MODEL_META_SUFFIX)
-
-
-def write_model_meta(
-    model: Path,
-    *,
-    packages: Sequence[str] | None = None,
-    embedding_view: ViewSpec | None = None,
-) -> Path:
-    """Record what a model was trained with, beside the model file.
-
-    Args:
-        model: The LightGBM model file.
-        packages: The package of each ``package`` code in training, in code
-            order (the training text index's ``packages``). Needed by a model
-            that uses the ``package`` feature.
-        embedding_view: The view whose features the model reads. Needed by a
-            model that uses them.
-
-    Returns:
-        The metadata file.
-    """
-    meta: dict = {"format": MODEL_META_FORMAT}
-    if packages is not None:
-        meta["packages"] = list(packages)
-    if embedding_view is not None:
-        meta["embedding_view"] = {
-            "view": embedding_view.view,
-            "model": embedding_view.model,
-            "dimension": embedding_view.dimension,
-            "retrieval_depth": embedding_view.retrieval_depth,
-        }
-    path = model_meta_path(model)
-    path.write_text(json.dumps(meta, indent=1))
-    return path
-
-
 _SYMBOLS = "⊢∀∃→↔≤≥≠∈∉⊆∑∏λ:=()"
 
 
@@ -209,6 +155,117 @@ def candidate_positions(
     return positions
 
 
+def _channel_features(
+    x: np.ndarray, channels: Channels, positions: np.ndarray, similarities: np.ndarray
+) -> None:
+    """Columns 0-6 and 36-39: where each channel put the candidate."""
+    depth = channels.depth
+    dense_rank = {int(p): r for r, p in enumerate(channels.dense_positions.tolist())}
+    text_score = dict(
+        zip(channels.text_positions.tolist(), channels.text_scores.tolist())
+    )
+    text_rank = {int(p): r for r, p in enumerate(channels.text_positions.tolist())}
+    name_scores = channels.name_scores
+    name_order = sorted(name_scores, key=lambda p: -name_scores[p])
+    name_rank = {p: r for r, p in enumerate(name_order)}
+    missing_name, missing_dense = len(name_scores) + 1, depth + 1
+
+    plist = positions.tolist()
+    in_dense = np.array([p in dense_rank for p in plist])
+    dr = np.array([dense_rank.get(p, depth) for p in plist], dtype=np.float64)
+    in_text = np.array([p in text_score for p in plist])
+    br = np.array([text_rank.get(p, depth) for p in plist], dtype=np.float64)
+    bm = np.array([text_score.get(p, 0.0) for p in plist], dtype=np.float64)
+    in_name = np.array([p in name_rank for p in plist])
+    nr = np.array([name_rank.get(p, depth) for p in plist], dtype=np.float64)
+    nm = np.array([name_scores.get(p, 0.0) for p in plist], dtype=np.float64)
+
+    x[:, 0] = similarities
+    x[:, 1] = dr
+    x[:, 2] = in_dense
+    x[:, 3] = bm
+    x[:, 4] = br
+    x[:, 5] = in_text
+    x[:, 6] = 1 / (60 + dr) + 1 / (60 + br)
+    x[:, 36] = nm
+    x[:, 37] = nr
+    x[:, 38] = in_name
+    x[:, 39] = 1 / np.where(in_name, nr + 1, missing_name) + 1 / np.where(
+        in_dense, dr + 1, missing_dense
+    )
+
+
+def _relative_features(x: np.ndarray) -> None:
+    """Columns 30-35: the candidate against the others, from columns 0, 1 and 3."""
+    similarity, text_bm25 = x[:, 0], x[:, 3]
+    top = np.sort(similarity)[::-1]
+    tenth = top[min(9, len(top) - 1)]
+    x[:, 30] = similarity - top[0]
+    x[:, 31] = similarity - tenth
+    x[:, 32] = (similarity - similarity.mean()) / (similarity.std() + 1e-6)
+    x[:, 33] = text_bm25 / (text_bm25.max() + 1e-6)
+    x[:, 34] = top[0] - tenth
+    x[:, 35] = np.log1p(x[:, 1])
+
+
+def _text_features(
+    x: np.ndarray, query: str, positions: np.ndarray, text_index: TextIndex
+) -> None:
+    """Columns 7-21: the query against the candidate's name and texts."""
+    query_tokens = tokens(query)
+    query_set = set(query_tokens) | {part.lower() for part in query.split()}
+    lowered = query.strip().lower()
+    set_size = max(len(query_set), 1)
+    query_idf = sum(text_index.idf_of(t) for t in query_set) or 1.0
+
+    plist = positions.tolist()
+    names = [text_index.names[p].lower() for p in plist]
+    query_columns = text_index.columns(query_set)
+    name_hits = text_index.overlap("name", positions, query_columns)
+    name_sizes = text_index.set_sizes["name"][positions]
+    statement_hits = text_index.overlap("statement", positions, query_columns)
+    statement_idf = text_index.overlap(
+        "statement", positions, query_columns, weights=text_index.idf
+    )
+    informal_hits = text_index.overlap("informal", positions, query_columns)
+    doc_hits = text_index.overlap("docstring", positions, query_columns)
+
+    x[:, 7] = [name == lowered for name in names]
+    x[:, 8] = [name.rsplit(".", 1)[-1] == lowered for name in names]
+    x[:, 9] = name_hits / set_size
+    x[:, 10] = name_hits / np.maximum(name_sizes, 1)
+    x[:, 11] = [lowered in name for name in names]
+    x[:, 12] = statement_hits / set_size
+    x[:, 13] = statement_idf / query_idf
+    x[:, 14] = informal_hits / set_size
+    x[:, 15] = doc_hits / set_size
+    x[:, 16:22] = text_index.static[positions]
+
+
+def _title_features(
+    x: np.ndarray, query: str, positions: np.ndarray, text_index: TextIndex
+) -> None:
+    """Columns 22-29: the query itself, and the query against the title."""
+    query_tokens = tokens(query)
+    query_words = set(query_tokens)
+    lowered = query.strip().lower()
+    form = FORMS.index(classify(query))
+    symbols = sum(ch in _SYMBOLS for ch in query) / max(len(query), 1)
+
+    plist = positions.tolist()
+    titles = [text_index.titles[p] for p in plist]
+    word_columns = text_index.columns(query_words)
+    title_hits = text_index.overlap("title", positions, word_columns)
+    title_sizes = text_index.set_sizes["title"][positions]
+
+    x[:, 22:26] = (len(query_tokens), len(query), symbols, form)
+    stripped = lowered.strip(" .?")
+    x[:, 26] = [t == stripped for t in titles]
+    x[:, 27] = title_hits / max(len(query_words), 1)
+    x[:, 28] = title_hits / np.maximum(title_sizes, 1)
+    x[:, 29] = title_sizes
+
+
 def featurize(
     query: str,
     channels: Channels,
@@ -244,89 +301,10 @@ def featurize(
     x = np.zeros((n, width), dtype=np.float32)
     if n == 0:
         return x
-    depth = channels.depth
-    query_tokens = tokens(query)
-    query_set = set(query_tokens) | {part.lower() for part in query.split()}
-    query_words = set(query_tokens)
-    lowered = query.strip().lower()
-    set_size = max(len(query_set), 1)
-    query_idf = sum(text_index.idf_of(t) for t in query_set) or 1.0
-    form = FORMS.index(classify(query))
-    symbols = sum(ch in _SYMBOLS for ch in query) / max(len(query), 1)
-
-    dense_rank = {int(p): r for r, p in enumerate(channels.dense_positions.tolist())}
-    text_score = dict(
-        zip(channels.text_positions.tolist(), channels.text_scores.tolist())
-    )
-    text_rank = {int(p): r for r, p in enumerate(channels.text_positions.tolist())}
-    name_scores = channels.name_scores
-    name_order = sorted(name_scores, key=lambda p: -name_scores[p])
-    name_rank = {p: r for r, p in enumerate(name_order)}
-    missing_name, missing_dense = len(name_scores) + 1, depth + 1
-
-    plist = positions.tolist()
-    in_dense = np.array([p in dense_rank for p in plist])
-    dr = np.array([dense_rank.get(p, depth) for p in plist], dtype=np.float64)
-    in_text = np.array([p in text_score for p in plist])
-    br = np.array([text_rank.get(p, depth) for p in plist], dtype=np.float64)
-    bm = np.array([text_score.get(p, 0.0) for p in plist], dtype=np.float64)
-    in_name = np.array([p in name_rank for p in plist])
-    nr = np.array([name_rank.get(p, depth) for p in plist], dtype=np.float64)
-    nm = np.array([name_scores.get(p, 0.0) for p in plist], dtype=np.float64)
-
-    names = [text_index.names[p].lower() for p in plist]
-    titles = [text_index.titles[p] for p in plist]
-    query_columns = text_index.columns(query_set)
-    word_columns = text_index.columns(query_words)
-    name_hits = text_index.overlap("name", positions, query_columns)
-    name_sizes = text_index.set_sizes["name"][positions]
-    statement_hits = text_index.overlap("statement", positions, query_columns)
-    statement_idf = text_index.overlap(
-        "statement", positions, query_columns, weights=text_index.idf
-    )
-    informal_hits = text_index.overlap("informal", positions, query_columns)
-    doc_hits = text_index.overlap("docstring", positions, query_columns)
-    title_hits = text_index.overlap("title", positions, word_columns)
-    title_sizes = text_index.set_sizes["title"][positions]
-
-    x[:, 0] = similarities
-    x[:, 1] = dr
-    x[:, 2] = in_dense
-    x[:, 3] = bm
-    x[:, 4] = br
-    x[:, 5] = in_text
-    x[:, 6] = 1 / (60 + dr) + 1 / (60 + br)
-    x[:, 7] = [name == lowered for name in names]
-    x[:, 8] = [name.rsplit(".", 1)[-1] == lowered for name in names]
-    x[:, 9] = name_hits / set_size
-    x[:, 10] = name_hits / np.maximum(name_sizes, 1)
-    x[:, 11] = [lowered in name for name in names]
-    x[:, 12] = statement_hits / set_size
-    x[:, 13] = statement_idf / query_idf
-    x[:, 14] = informal_hits / set_size
-    x[:, 15] = doc_hits / set_size
-    x[:, 16:22] = text_index.static[positions]
-    x[:, 22:26] = (len(query_tokens), len(query), symbols, form)
-    stripped = lowered.strip(" .?")
-    x[:, 26] = [t == stripped for t in titles]
-    x[:, 27] = title_hits / max(len(query_words), 1)
-    x[:, 28] = title_hits / np.maximum(title_sizes, 1)
-    x[:, 29] = title_sizes
-    similarity, text_bm25 = x[:, 0], x[:, 3]
-    top = np.sort(similarity)[::-1]
-    tenth = top[min(9, len(top) - 1)]
-    x[:, 30] = similarity - top[0]
-    x[:, 31] = similarity - tenth
-    x[:, 32] = (similarity - similarity.mean()) / (similarity.std() + 1e-6)
-    x[:, 33] = text_bm25 / (text_bm25.max() + 1e-6)
-    x[:, 34] = top[0] - tenth
-    x[:, 35] = np.log1p(x[:, 1])
-    x[:, 36] = nm
-    x[:, 37] = nr
-    x[:, 38] = in_name
-    x[:, 39] = 1 / np.where(in_name, nr + 1, missing_name) + 1 / np.where(
-        in_dense, dr + 1, missing_dense
-    )
+    _channel_features(x, channels, positions, similarities)
+    _relative_features(x)
+    _text_features(x, query, positions, text_index)
+    _title_features(x, query, positions, text_index)
     codes = text_index.package_codes[positions]
     x[:, 40] = codes if package_map is None else package_map[codes]
     if view_similarities is not None:

@@ -1,8 +1,5 @@
 """Helpers shared by the embedding view and search split tests."""
 
-
-# ruff: noqa: F811  (tree_files is a fixture imported from styles_test)
-
 import json
 from pathlib import Path
 
@@ -27,9 +24,8 @@ from tests.search.conftest import (
     SearchData,
     fake_embed,
 )
-from tests.search.styles_test import (
+from tests.search.style_helpers import (
     _rows,
-    tree_files,  # noqa: F401  (a fixture, used by name)
 )
 
 ENGINE_MODEL = "Qwen/Qwen3-Embedding-0.6B"

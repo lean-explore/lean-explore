@@ -1,8 +1,5 @@
 """The package feature, the retrieve/decide split, package aliases and closing."""
 
-
-# ruff: noqa: F811  (tree_files is a fixture imported from styles_test)
-
 import asyncio
 import time
 
@@ -24,13 +21,12 @@ from lean_explore.search.tree_ranker import (
 from tests.search.conftest import (
     FakeEmbeddingClient,
 )
-from tests.search.styles_test import (
+from tests.search.style_helpers import (
     CountingTransport,
     FakeDecider,
     _declaration,
     _engine,
     _names,
-    tree_files,  # noqa: F401  (a fixture, used by name)
 )
 from tests.search.view_helpers import (
     _train,

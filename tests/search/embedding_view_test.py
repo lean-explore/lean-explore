@@ -1,8 +1,5 @@
 """The additional embedding view and index generations."""
 
-
-# ruff: noqa: F811  (tree_files is a fixture imported from styles_test)
-
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,11 +32,10 @@ from tests.search.conftest import (
     FakeEmbeddingClient,
     fake_embed,
 )
-from tests.search.styles_test import (
+from tests.search.style_helpers import (
     _engine,
     _names,
     _rows,
-    tree_files,  # noqa: F401  (a fixture, used by name)
 )
 from tests.search.view_helpers import ENGINE_MODEL, _build_view, _edit_meta, _view_model
 

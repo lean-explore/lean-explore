@@ -16,320 +16,48 @@ The tokenization and the BM25 constants are those the tree ranker was trained
 with; changing them needs a retrained ranker.
 """
 
-import hashlib
 import json
 import logging
-import math
-import re
 import time
-from collections import Counter
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
 from scipy import sparse
 
 from lean_explore.search import generations
+from lean_explore.search.text_base import (  # noqa: F401  (re-exported)
+    _ATTR,
+    _DOC,
+    _KINDS,
+    _MODIFIERS,
+    _TITLE,
+    _WORD,
+    FORMAT_VERSION,
+    K1,
+    NAME_WEIGHT,
+    OTHER_KIND,
+    SOURCE_CHARS,
+    STATIC_COLUMNS,
+    TEXT_INDEX_DIRNAME,
+    TEXT_INDEX_FILES,
+    TOKEN_SETS,
+    B,
+    DeclarationText,
+    declarations_fingerprint,
+    kind_of,
+    statement,
+    strip_header,
+    title,
+    tokens,
+)
+from lean_explore.search.text_index_build import (  # noqa: F401  (re-exported)
+    _bm25_weights,
+    _set_matrix,
+    build_text_index,
+)
 
 logger = logging.getLogger(__name__)
-
-TEXT_INDEX_DIRNAME = "text_index"
-"""Directory of the text index inside a data directory."""
-
-FORMAT_VERSION = 3
-K1, B, NAME_WEIGHT, SOURCE_CHARS = 1.2, 0.75, 3, 1500
-
-_WORD = re.compile(r"[A-Za-z][a-z]*|[A-Z]+(?![a-z])|\d+|[^\sA-Za-z\d_.()\[\]{},:]")
-_TITLE = re.compile(r"^\s*\*\*(.+?)\*\*")
-_DOC = re.compile(r"^\s*/--.*?-/\s*", re.S)
-_ATTR = re.compile(r"^\s*@\[[^\]]*\]\s*", re.S)
-_MODIFIERS = frozenset(
-    {"private", "protected", "noncomputable", "partial", "unsafe", "nonrec", "scoped"}
-    | {"local"}
-)
-_KINDS = {
-    "theorem": 0,
-    "lemma": 0,
-    "def": 1,
-    "abbrev": 1,
-    "instance": 2,
-    "structure": 3,
-    "class": 3,
-    "inductive": 3,
-}
-OTHER_KIND = 4
-
-TOKEN_SETS = ("name", "statement", "informal", "docstring", "title")
-"""Token sets stored per declaration, in matrix order."""
-
-STATIC_COLUMNS = (
-    "name_depth",
-    "statement_chars",
-    "informal_chars",
-    "has_docstring",
-    "kind",
-    "log_dependents",
-)
-
-
-def declarations_fingerprint(rows: Iterable[Sequence[object]]) -> str:
-    """A digest of everything the text index is built from.
-
-    It covers each declaration's id, name, module, docstring, source,
-    description and dependencies, in full, so any change to what the index
-    read gives another fingerprint. SearchEngine recomputes it from the
-    database to tell whether an index still fits (a few seconds for 400,000
-    declarations, once, off the event loop).
-
-    Args:
-        rows: ``(id, name, module, docstring, source, description,
-            dependencies)`` per declaration, in ascending id order.
-
-    Returns:
-        A hex digest.
-    """
-    digest = hashlib.blake2b(digest_size=32)
-    for row in rows:
-        for value in row:
-            if value is None:
-                digest.update(b"\x00")
-            else:
-                data = str(value).encode("utf-8", "surrogatepass")
-                digest.update(b"\x01%d:" % len(data))
-                digest.update(data)
-        digest.update(b"\n")
-    return digest.hexdigest()
-
-
-def tokens(text: str) -> list[str]:
-    """Lowercase word, number and symbol tokens, splitting camelCase."""
-    return [match.group().lower() for match in _WORD.finditer(text)]
-
-
-def strip_header(source: str | None) -> str:
-    """Source without a leading doc comment, attributes and modifiers."""
-    text = source or ""
-    while True:
-        stripped = _ATTR.sub("", _DOC.sub("", text, count=1), count=1)
-        if stripped == text:
-            break
-        text = stripped
-    return text.lstrip()
-
-
-def statement(source: str | None) -> str:
-    """The declaration's header up to ``:=``, without doc comment or attributes."""
-    text = strip_header(source)
-    cut = text.find(":=")
-    return (text if cut < 0 else text[:cut]).strip()
-
-
-def kind_of(source: str | None) -> int:
-    """0 theorem, 1 definition, 2 instance, 3 type, 4 anything else."""
-    for word in strip_header(source).split()[:6]:
-        if word in _KINDS:
-            return _KINDS[word]
-        if word not in _MODIFIERS:
-            break
-    return OTHER_KIND
-
-
-def title(informalization: str | None) -> str:
-    """The bold title that starts a description, lowercased, or ""."""
-    match = _TITLE.match(informalization or "")
-    return match.group(1).strip(" .:").lower() if match else ""
-
-
-@dataclass
-class DeclarationText:
-    """The columns of one declaration that the text index reads."""
-
-    id: int
-    name: str
-    module: str | None
-    docstring: str | None
-    source_text: str | None
-    informalization: str | None
-    dependencies: str | None
-
-
-TEXT_INDEX_FILES = (
-    "meta.json",
-    "declaration_ids.npy",
-    "bm25_weights.npz",
-    "bm25_idf.npy",
-    "static.npy",
-    "package_codes.npy",
-    "vocabulary.json",
-    "strings.json",
-    *(f"tokens_{key}.npz" for key in TOKEN_SETS),
-)
-"""The files of a text index."""
-
-
-def _bm25_weights(
-    bags: Sequence[Counter], vocabulary: dict[str, int]
-) -> tuple[sparse.csr_matrix, np.ndarray]:
-    """BM25 term weights (terms x documents) and the idf of every term."""
-    rows, cols, counts = [], [], []
-    for document, bag in enumerate(bags):
-        for token, count in bag.items():
-            rows.append(vocabulary.setdefault(token, len(vocabulary)))
-            cols.append(document)
-            counts.append(count)
-    frequencies = sparse.csr_matrix(
-        (counts, (rows, cols)), shape=(len(vocabulary), len(bags)), dtype=np.float32
-    )
-    lengths = np.asarray(frequencies.sum(axis=0)).ravel()
-    present = np.diff(frequencies.indptr)
-    idf = np.log(1 + (len(bags) - present + 0.5) / (present + 0.5))
-    norm = K1 * (1 - B + B * lengths / lengths.mean())
-    weights = frequencies.tocoo()
-    weights.data = (
-        idf[weights.row] * weights.data * (K1 + 1) / (weights.data + norm[weights.col])
-    )
-    return weights.tocsr(), idf
-
-
-def _set_matrix(
-    sets: Sequence[Iterable[str]], vocabulary: dict[str, int]
-) -> sparse.csr_matrix:
-    """Binary documents x vocabulary matrix of token sets (extends vocabulary)."""
-    indptr, indices = [0], []
-    for token_set in sets:
-        columns = sorted({vocabulary.setdefault(t, len(vocabulary)) for t in token_set})
-        indices.extend(columns)
-        indptr.append(len(indices))
-    data = np.ones(len(indices), dtype=np.uint8)
-    return sparse.csr_matrix(
-        (data, np.array(indices, dtype=np.int32), np.array(indptr, dtype=np.int64)),
-        shape=(len(sets), len(vocabulary)),
-    )
-
-
-def build_text_index(rows: Sequence[DeclarationText], output: Path) -> None:
-    """Build the text index for these declarations and publish it at ``output``.
-
-    An index already there stays complete and readable until the new one is
-    published in its place (see generations).
-
-    Args:
-        rows: Every declaration in the database, in ascending id order.
-        output: Directory of the index; created if needed.
-    """
-    started = time.time()
-    rows = sorted(rows, key=lambda row: row.id)
-    bags, name_sets, statement_sets, informal_sets, doc_sets, title_sets = (
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-    )
-    dependents: Counter = Counter()
-    titles = []
-    for row in rows:
-        parts = tokens(row.name)
-        bag: Counter = Counter()
-        for token in [*parts, row.name.lower()]:
-            bag[token] += NAME_WEIGHT
-        bag.update(tokens(row.docstring or ""))
-        bag.update(tokens((row.source_text or "")[:SOURCE_CHARS]))
-        bags.append(bag)
-        name_sets.append(set(parts))
-        statement_sets.append(set(tokens(statement(row.source_text)[:SOURCE_CHARS])))
-        informal_sets.append(set(tokens(row.informalization or "")))
-        doc_sets.append(set(tokens(row.docstring or "")))
-        row_title = title(row.informalization)
-        titles.append(row_title)
-        title_sets.append(set(tokens(row_title)))
-        if row.dependencies:
-            try:
-                for dependency in json.loads(row.dependencies):
-                    dependents[dependency] += 1
-            except (ValueError, TypeError):
-                pass
-
-    bm25_vocabulary: dict[str, int] = {}
-    weights, idf = _bm25_weights(bags, bm25_vocabulary)
-    del bags
-    vocabulary = dict(bm25_vocabulary)
-    matrices = {
-        key: _set_matrix(sets, vocabulary)
-        for key, sets in zip(
-            TOKEN_SETS,
-            (name_sets, statement_sets, informal_sets, doc_sets, title_sets),
-        )
-    }
-    static = np.zeros((len(rows), len(STATIC_COLUMNS)), dtype=np.float32)
-    for i, row in enumerate(rows):
-        static[i] = (
-            row.name.count("."),
-            len(statement(row.source_text)),
-            len(row.informalization or ""),
-            bool(row.docstring),
-            kind_of(row.source_text),
-            math.log1p(dependents.get(row.name, 0)),
-        )
-    packages = [(row.module or "").split(".")[0] for row in rows]
-    package_list = sorted(set(packages))
-    package_code = {package: i for i, package in enumerate(package_list)}
-
-    files = generations.new_generation(output)
-    tokens_by_column = [""] * len(vocabulary)
-    for token, column in vocabulary.items():
-        tokens_by_column[column] = token
-    np.save(files / "declaration_ids.npy", np.array([r.id for r in rows], np.int64))
-    sparse.save_npz(files / "bm25_weights.npz", weights, compressed=False)
-    np.save(files / "bm25_idf.npy", idf.astype(np.float64))
-    for key, matrix in matrices.items():
-        sparse.save_npz(files / f"tokens_{key}.npz", matrix, compressed=False)
-    np.save(files / "static.npy", static)
-    np.save(
-        files / "package_codes.npy",
-        np.array([package_code[p] for p in packages], dtype=np.int32),
-    )
-    (files / "vocabulary.json").write_text(json.dumps(tokens_by_column))
-    (files / "strings.json").write_text(
-        json.dumps({"names": [r.name for r in rows], "titles": titles})
-    )
-    (files / "meta.json").write_text(
-        json.dumps(
-            {
-                "format": FORMAT_VERSION,
-                "declarations": len(rows),
-                "bm25_terms": len(bm25_vocabulary),
-                "vocabulary": len(vocabulary),
-                "packages": package_list,
-                "token_sets": list(TOKEN_SETS),
-                "static_columns": list(STATIC_COLUMNS),
-                "k1": K1,
-                "b": B,
-                "name_weight": NAME_WEIGHT,
-                "source_chars": SOURCE_CHARS,
-                "declarations_fingerprint": declarations_fingerprint(
-                    (
-                        r.id,
-                        r.name,
-                        r.module,
-                        r.docstring,
-                        r.source_text,
-                        r.informalization,
-                        r.dependencies,
-                    )
-                    for r in rows
-                ),
-            }
-        )
-    )
-    generations.publish(output, files, legacy=TEXT_INDEX_FILES)
-    logger.info(
-        "Built the text index for %d declarations in %.0f s",
-        len(rows),
-        time.time() - started,
-    )
 
 
 class TextIndex:
