@@ -54,16 +54,21 @@ class FakeBackend:
         limit: int = 20,
         rerank_top: int | None = 50,
         packages: list[str] | None = None,
+        ranking: str | None = None,
     ) -> SearchResponse:
-        """Record the call and return the stored results, truncated to limit."""
-        self.search_calls.append(
-            {
-                "query": query,
-                "limit": limit,
-                "rerank_top": rerank_top,
-                "packages": packages,
-            }
-        )
+        """Record the call and return the stored results, truncated to limit.
+
+        A search style is recorded only when one was passed.
+        """
+        call: dict[str, object] = {
+            "query": query,
+            "limit": limit,
+            "rerank_top": rerank_top,
+            "packages": packages,
+        }
+        if ranking is not None:
+            call["ranking"] = ranking
+        self.search_calls.append(call)
         results = self.results[:limit]
         return SearchResponse(
             query=query, results=results, count=len(results), processing_time_ms=7

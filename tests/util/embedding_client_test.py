@@ -18,10 +18,12 @@ from lean_explore.util.embedding_client import (
 class StubSentenceTransformer:
     """Records encode calls and returns one deterministic vector per text."""
 
-    def __init__(self, model_name, device):
+    def __init__(self, model_name, device, **options):
         """Record construction arguments."""
         self.model_name = model_name
         self.device = device
+        self.options = options
+        self.prompts = {"query": "Query: "}
         self.encode_calls: list[tuple[list[str], dict]] = []
         self.error: Exception | None = None
 
@@ -69,6 +71,32 @@ class TestEmbeddingClientInit:
             client = EmbeddingClient(model_name="test-model")
         assert client.device == expected
         assert client.model.device == expected
+
+    def test_query_without_a_query_prompt_is_encoded_unprompted(self, stub_st):
+        """A model that defines no query prompt does not fail on queries."""
+        import asyncio
+
+        client = EmbeddingClient(model_name="m", device="cpu")
+        client.model.prompts = {"document": "Doc: "}
+        asyncio.run(client.embed(["q"], is_query=True))
+        client.model.prompts = {}
+        asyncio.run(client.embed(["q"], is_query=True))
+        client.model.prompts = {"query": "Query: "}
+        asyncio.run(client.embed(["q"], is_query=True))
+        del client.model.prompts  # A model that does not say: as before.
+        asyncio.run(client.embed(["q"], is_query=True))
+        prompts = [kwargs.get("prompt_name") for _, kwargs in client.model.encode_calls]
+        assert prompts == [None, None, "query", "query"]
+
+    def test_half_precision_only_on_a_gpu(self, stub_st):
+        """Half precision is asked of the model on CUDA and ignored elsewhere."""
+        import torch
+
+        gpu = EmbeddingClient(model_name="m", device="cuda", half_precision=True)
+        assert gpu.model.options == {"model_kwargs": {"torch_dtype": torch.float16}}
+        cpu = EmbeddingClient(model_name="m", device="cpu", half_precision=True)
+        assert cpu.model.options == {}
+        assert EmbeddingClient(model_name="m", device="cuda").model.options == {}
 
     def test_explicit_device_is_passed_to_model(self, stub_st):
         """An explicit device skips detection and is forwarded to the model."""

@@ -68,6 +68,7 @@ class TestService:
             limit=10,
             rerank_top=25,
             packages=None,
+            ranking=None,
         )
 
     async def test_search_passes_packages_filter(self, service, mock_engine):
@@ -79,6 +80,7 @@ class TestService:
             limit=10,
             rerank_top=50,
             packages=["Mathlib", "Std"],
+            ranking=None,
         )
 
     async def test_get_by_id_found(self, service, mock_engine):

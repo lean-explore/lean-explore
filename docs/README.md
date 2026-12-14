@@ -18,6 +18,7 @@ the CLI, as a Python library, and as an MCP server for AI assistants.
 | [MCP Server](./mcp-server.md) | Run the MCP server and connect it to Claude, Cursor, and other MCP clients. Full reference for every tool exposed. |
 | [API Client](./api-client.md) | Use `ApiClient` to query the remote LeanExplore API from Python. |
 | [Local Search Backend](./local-backend.md) | How the on-device BM25 + FAISS + cross-encoder pipeline works. |
+| [Search Styles](./search-styles.md) | Choose how results are ranked: fusion, reranker, tree, tree+jev. |
 | [Configuration](./configuration.md) | Environment variables, cache paths, and data layout on disk. |
 | [Data Models](./data-models.md) | `SearchResult`, `SearchResponse`, and related types returned from search. |
 | [Extraction Pipeline](./extraction-pipeline.md) | Rebuild the dataset from Lean source (contributor-focused). |

@@ -57,13 +57,25 @@ def search_command(
     packages: list[str] | None = typer.Option(
         None, "--package", "-p", help="Filter by package (e.g., -p Mathlib -p Std)."
     ),
+    ranking: str | None = typer.Option(
+        None,
+        "--ranking",
+        "-r",
+        help=(
+            "Search style: fusion, reranker, tree or tree+jev. Defaults to the "
+            "server's choice."
+        ),
+    ),
 ):
     """Search for Lean declarations using the Lean Explore API."""
-    asyncio.run(_search_async(query_string, limit, packages))
+    asyncio.run(_search_async(query_string, limit, packages, ranking))
 
 
 async def _search_async(
-    query_string: str, limit: int, packages: list[str] | None
+    query_string: str,
+    limit: int,
+    packages: list[str] | None,
+    ranking: str | None = None,
 ) -> None:
     """Async implementation of search command."""
     console = _get_console()
@@ -76,6 +88,7 @@ async def _search_async(
             query=query_string,
             limit=limit,
             packages=packages,
+            ranking=ranking,
         )
     except httpx.HTTPError as error:
         logger.error("Remote search request failed: %s", error)

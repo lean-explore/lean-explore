@@ -184,7 +184,7 @@ async def test_id_of_a_deleted_declaration_is_not_given_out_again(
 
 def _write_indices(directory) -> None:
     for name in update.INDEX_FILES:
-        if name.startswith("bm25_name"):
+        if name.startswith("bm25_name") or name == "text_index":
             (directory / name).mkdir()
             (directory / name / "data.npy").write_text("x")
         else:
@@ -214,6 +214,34 @@ async def test_indices_are_removed_when_they_no_longer_match(
     left = [name for name in update.INDEX_FILES if (directory / name).exists()]
     assert left == ([] if removed else list(update.INDEX_FILES))
     assert (directory / "lean_explore.db").exists()
+    await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"docstring": "Another docstring."},
+        {"dependencies": ["B"]},
+        {"source_text": "theorem A : True := by trivial"},
+    ],
+)
+async def test_text_index_is_removed_when_only_its_inputs_changed(
+    tmp_path, previous_runs, sources, fields
+):
+    """A change that keeps the description still outdates the text index."""
+    engine = await described_database(tmp_path, [stored("A")], previous_runs)
+    directory = tmp_path / "run"
+    _write_indices(directory)
+    sources["declarations"] = [parsed("A", **fields)]
+
+    summary = await update_declarations(engine, index_directory=directory)
+
+    left = [name for name in update.INDEX_FILES if (directory / name).exists()]
+    if summary.stale:
+        assert left == []
+    else:
+        assert summary.reindexed == 1
+        assert left == [name for name in update.INDEX_FILES if name != "text_index"]
     await engine.dispose()
 
 

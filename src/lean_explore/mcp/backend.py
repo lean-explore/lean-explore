@@ -20,8 +20,9 @@ class SearchBackend(Protocol):
         limit: int = 20,
         rerank_top: int | None = 50,
         packages: list[str] | None = None,
+        ranking: str | None = None,
     ) -> SearchResponse:
-        """Search for Lean declarations."""
+        """Search for Lean declarations in a search style (None: the default)."""
         ...
 
     async def get_by_id(self, declaration_id: int) -> SearchResult | None:

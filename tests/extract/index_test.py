@@ -123,6 +123,35 @@ class TestBuildBm25Indices:
         assert (tmp_path / "active" / "bm25_ids_map.json").exists()
 
 
+class TestBuildTextIndex:
+    """Tests for build_text_index."""
+
+    async def test_round_trip(self, tmp_path):
+        """The saved text index holds every declaration and searches its text."""
+        from lean_explore.search.text_index import TextIndex
+
+        engine = await create_database(
+            tmp_path / "search.db",
+            [make_declaration(n, docstring=f"About {n}.") for n in NAMES],
+        )
+        await index.build_text_index(engine, output_directory=tmp_path / "out")
+        await engine.dispose()
+
+        loaded = TextIndex(tmp_path / "out" / "text_index")
+        positions, _ = loaded.bm25({"sqrt"}, 5)
+        assert loaded.names == NAMES
+        assert [loaded.names[p] for p in positions] == ["Real.sqrt"]
+
+    async def test_empty_database_writes_nothing(self, tmp_path):
+        """No declarations means no text index."""
+        engine = await create_database(tmp_path / "search.db", [])
+
+        await index.build_text_index(engine, output_directory=tmp_path / "out")
+        await engine.dispose()
+
+        assert not (tmp_path / "out" / "text_index").exists()
+
+
 class TestLoadEmbeddings:
     """Tests for _load_embeddings_from_database."""
 

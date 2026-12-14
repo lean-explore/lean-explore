@@ -8,6 +8,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Search styles: `fusion`, `reranker` (the default, unchanged), `tree`,
+  `tree+reranker` and `tree+jev`, chosen per search with a `ranking` argument
+  on `SearchEngine.search`, `Service.search`, the MCP search tools, the API
+  client and the CLI (`--ranking`), or by default with `LEAN_EXPLORE_RANKING`.
+  A requested style that cannot run is an error; a default that cannot run
+  falls back with a warning. See `docs/search-styles.md`.
+- The tree styles rank every candidate of three retrieval channels (name BM25,
+  exact embedding search, and BM25 over names, docstrings and source) with a
+  LightGBM model; the `tree` extra installs LightGBM.
+- `tree+jev` lets the Jev decision model, reached through OpenRouter with zero
+  data retention, reorder the first 20 results, keeping the tree order on any
+  failure, after a two-second timeout, or while its circuit breaker is open.
+- The extraction pipeline builds a text index beside the FAISS and BM25
+  indices.
+- An optional additional embedding view (another text of each declaration,
+  from the same or another embedding model) that a tree model can read as four
+  more features and as a fourth retrieval channel; built by the index step
+  when `LEAN_EXPLORE_EMBEDDING_VIEW_MODEL` is set and read from
+  `LEAN_EXPLORE_EMBEDDING_VIEW`. Tree models trained without it never load one.
+- Tree model metadata (`<model>.meta.json`): the embedding view a model was
+  trained with, checked against the view, the text index and the query
+  embeddings when the tree's files load, and the package vocabulary of the
+  `package` feature, so newly registered packages do not shift its codes.
+- `SearchEngine.retrieve()` and `SearchEngine.decide()` split a search before
+  its decision model, so a server can make that network call outside its
+  search lock; `decide` finishes the search `retrieve` started without
+  resolving the style or the model again.
+- `EmbeddingClient(half_precision=True)` loads the model in float16 on a GPU.
+- The text index and the embedding view are published in generations: a
+  rebuild never rewrites files a running engine is reading.
+- Search traces record the style and the time spent in each stage.
+- `SearchEngine.close()` and `Service.close()` (both also async context
+  managers) stop the engine's worker threads and close its connections; the
+  MCP server closes its local engine on exit.
+- `extract --update` removes the text index when a declaration's source,
+  docstring, module or dependencies changed, even if the other indices are
+  still valid.
 - Nine more packages are extracted: Aesop, Qq and Plausible; Iris; Foundation;
   QECLean; and CompPoly, VCVio and ArkLib.
 - Informalization can send its requests through the OpenRouter API, the Codex
@@ -47,6 +84,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configured address.
 
 ### Changed
+- **Behaviour change:** package filters given the old names PhysLean and
+  HepLean now also match Physlib, and `lean4` matches Init, Std and Lean, in
+  every search style including the default; the name given still matches
+  itself. Such filters returned nothing before. Pass `package_aliases=False`
+  to `SearchEngine`, or set `LEAN_EXPLORE_PACKAGE_ALIASES=0`, for literal
+  filtering.
+- An `EmbeddingClient` whose model defines prompts but none named `query`
+  encodes queries without a prompt instead of raising.
 - Descriptions are written for a reader who does not know Lean: type class
   and function names are replaced by ordinary mathematical words and
   notation. The prompt version is raised, so the next extraction describes

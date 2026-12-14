@@ -281,3 +281,91 @@ def search_data(tmp_path_factory: pytest.TempPathFactory) -> SearchData:
         directory=directory,
         db_url=f"sqlite+aiosqlite:///{directory / 'lean_explore.db'}",
     )
+
+
+# Fixtures of the search style tests. Their imports are down here because the
+# helpers import the fakes defined above from this module.
+import asyncio  # noqa: E402
+from collections.abc import AsyncIterator  # noqa: E402
+
+import httpx  # noqa: E402
+
+from lean_explore.search.deciders import (  # noqa: E402
+    DeciderSettings,
+    OpenRouterDecider,
+)
+from lean_explore.search.engine import SearchEngine  # noqa: E402
+from lean_explore.search.text_index import build_text_index  # noqa: E402
+from lean_explore.search.tree_ranker import FEATURES  # noqa: E402
+from tests.search.style_helpers import FakeDecider, _engine, _rows  # noqa: E402
+
+
+@pytest.fixture(scope="session")
+def tree_files(search_data: SearchData, tmp_path_factory) -> Path:
+    """A text index of the fixture and a small tree model.
+
+    The model is trained on synthetic rows to prefer exact name matches, then
+    dense similarity and name coverage, so its rankings are predictable. Like
+    the production model, it leaves out the package feature.
+    """
+    lightgbm = pytest.importorskip("lightgbm")
+    directory = tmp_path_factory.mktemp("tree")
+    build_text_index(_rows(search_data), directory / "text_index")
+    names = [feature for feature in FEATURES if feature != "package"]
+    generator = np.random.default_rng(0)
+    x = generator.random((4000, len(names)))
+    exact = names.index("exact_name")
+    x[:, exact] = generator.random(4000) < 0.1
+    y = (
+        3 * x[:, exact]
+        + x[:, names.index("dense_sim")]
+        + x[:, names.index("name_cover_query")]
+    )
+    booster = lightgbm.train(
+        {
+            "objective": "regression",
+            "verbose": -1,
+            "num_leaves": 15,
+            "min_data_in_leaf": 20,
+            "seed": 0,
+            "deterministic": True,
+            "num_threads": 1,
+        },
+        lightgbm.Dataset(x, y, feature_name=names),
+        num_boost_round=60,
+    )
+    booster.save_model(str(directory / "tree_ranker.txt"))
+    return directory
+
+
+@pytest.fixture
+async def tree_engine(search_data, tree_files) -> AsyncIterator[SearchEngine]:
+    """An engine that can run every style, with a fake decider."""
+    engine = _engine(search_data, tree_files, FakeDecider())
+    yield engine
+    await engine.close()
+
+
+@pytest.fixture
+def jev(monkeypatch):
+    """Build an OpenRouterDecider whose HTTP calls go to a handler."""
+    monkeypatch.setenv("JEV_OPENROUTER_API_KEY", "test-key")
+    requests: list[httpx.Request] = []
+    built: list[OpenRouterDecider] = []
+
+    def build(handler, **settings) -> OpenRouterDecider:
+        async def record(request):
+            requests.append(request)
+            response = handler(request)
+            return await response if asyncio.iscoroutine(response) else response
+
+        decider = OpenRouterDecider(
+            DeciderSettings(**settings), transport=httpx.MockTransport(record)
+        )
+        decider.requests = requests
+        built.append(decider)
+        return decider
+
+    yield build
+    for decider in built:
+        decider.close()

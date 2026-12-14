@@ -141,6 +141,7 @@ then fetch details for the handful of entries you care about.
 | `query` | string | *required* | Declaration name or natural-language text. |
 | `limit` | int | `10` | Maximum results to return. |
 | `rerank_top` | int or null | `50` | Candidates to rerank with the cross-encoder. Set `0` or `null` to skip. Only used by the local backend. |
+| `ranking` | string or null | `null` | [Search style](./search-styles.md), e.g. `"tree+jev"`. `null` uses the server's default. |
 | `packages` | list of strings | `null` | Filter by package name (e.g., `["Mathlib", "Std"]`). |
 
 **Returns**

@@ -101,6 +101,7 @@ Full docs live in the [`docs/`](docs/README.md) folder, or at [https://www.leane
 | [MCP Server](docs/mcp-server.md) | Wire LeanExplore into Claude, Cursor, or any MCP client. |
 | [API Client](docs/api-client.md) | Use `ApiClient` from Python. |
 | [Local Search Backend](docs/local-backend.md) | How hybrid BM25 + FAISS + reranking works. |
+| [Search Styles](docs/search-styles.md) | Choose how results are ranked: fusion, reranker, tree, tree+jev. |
 | [Configuration](docs/configuration.md) | Environment variables and data layout. |
 | [Data Models](docs/data-models.md) | `SearchResult`, `SearchResponse`, and related types. |
 | [Extraction Pipeline](docs/extraction-pipeline.md) | Rebuild the dataset from Lean source (contributors). |

@@ -36,6 +36,7 @@ lean-explore search QUERY [OPTIONS]
 |---|---|---|
 | `--limit`, `-n` | `5` | Number of results to display. |
 | `--package`, `-p` | (all) | Filter by package. Repeatable: `-p Mathlib -p Std`. |
+| `--ranking`, `-r` | server's choice | [Search style](./search-styles.md): `fusion`, `reranker`, `tree` or `tree+jev`, as the server offers. |
 
 ### Requirements
 

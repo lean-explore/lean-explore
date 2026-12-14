@@ -33,6 +33,28 @@ credentials. `LEANEXPLORE_API_KEY` is deprecated and ignored when present.
 
 `SearchEngine` also takes these first-stage settings as the `fusion` (`FusionSettings`) and `faiss_nprobe` arguments, which override the environment.
 
+### Search styles
+
+See [Search Styles](./search-styles.md).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LEAN_EXPLORE_RANKING` | `reranker` | Search style used when a search names none. |
+| `LEAN_EXPLORE_TEXT_INDEX` | `<data directory>/text_index` | Text index read by the tree styles. |
+| `LEAN_EXPLORE_TREE_MODEL` | `<data directory>/tree_ranker.txt` | LightGBM model of the tree styles. |
+| `LEAN_EXPLORE_EMBEDDING_VIEW` | `<data directory>/embedding_view` | Optional additional embedding view, read only by a tree model trained with it. |
+| `LEAN_EXPLORE_VIEW_DEPTH` | the tree model's | Nearest declarations of the view added to the candidates; 0 uses the view for features only. |
+| `LEAN_EXPLORE_PACKAGE_ALIASES` | `1` | Set to `0` so package filters match exactly the names given, not also renamed packages' new names. |
+| `LEAN_EXPLORE_EMBEDDING_VIEW_MODEL` | unset | Extraction: embedding model of the view to build; unset builds none. |
+| `LEAN_EXPLORE_EMBEDDING_VIEW_NAME` | `combined` | Extraction: text the view embeds (`combined` or `formal`). |
+| `LEAN_EXPLORE_TREE_DENSE_DEPTH` | `faiss_k` (1000) | Embedding-search candidates in the tree styles. |
+| `LEAN_EXPLORE_SEARCH_WORKERS` | `4` | Worker threads for the tree styles' retrieval, features and scoring. |
+| `JEV_OPENROUTER_API_KEY`, `OPENROUTER_API_KEY` | unset | OpenRouter key for `tree+jev`, in that order. |
+| `LEAN_EXPLORE_JEV_MODEL` | `jev-1.14` | Decision model of `tree+jev`. |
+| `LEAN_EXPLORE_JEV_ENDPOINT` | `https://openrouter.ai/api/v1/systemone` | Its endpoint. |
+| `LEAN_EXPLORE_JEV_TIMEOUT` | `2` | Seconds allowed for the decision, retry included. |
+| `LEAN_EXPLORE_JEV_TOP_N` | `20` | Results the decision model reorders. |
+
 ### Extraction pipeline (only for contributors rebuilding the index)
 
 | Variable | Default | Purpose |
@@ -62,8 +84,9 @@ Populated by `lean-explore data fetch`:
         │   ├── nonoccurrence_array.index.npy
         │   ├── params.index.json
         │   └── vocab.index.json
-        └── bm25_name_spaced/            # BM25 index (spaced tokenization)
-            └── (same six files)
+        ├── bm25_name_spaced/            # BM25 index (spaced tokenization)
+        │   └── (same six files)
+        └── text_index/                  # Text index of the tree styles, when built
 ```
 
 Change this location with `LEAN_EXPLORE_CACHE_DIR`.

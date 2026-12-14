@@ -69,7 +69,7 @@ class TestSearchCommand:
             # Test the async implementation directly
             await _search_async(query_string="test query", limit=5, packages=None)
             mock_api_client.search.assert_called_once_with(
-                query="test query", limit=5, packages=None
+                query="test query", limit=5, packages=None, ranking=None
             )
 
     async def test_search_command_with_limit(self, mock_api_client):
@@ -80,7 +80,7 @@ class TestSearchCommand:
         ):
             await _search_async(query_string="test query", limit=10, packages=None)
             mock_api_client.search.assert_called_once_with(
-                query="test query", limit=10, packages=None
+                query="test query", limit=10, packages=None, ranking=None
             )
 
     async def test_search_command_with_packages(self, mock_api_client):
@@ -93,8 +93,19 @@ class TestSearchCommand:
                 query_string="test query", limit=5, packages=["Mathlib", "Std"]
             )
             mock_api_client.search.assert_called_once_with(
-                query="test query", limit=5, packages=["Mathlib", "Std"]
+                query="test query", limit=5, packages=["Mathlib", "Std"], ranking=None
             )
+
+    def test_search_command_with_ranking(self, mock_api_client):
+        """The --ranking option is passed to the API client."""
+        with (
+            patch("lean_explore.cli.main.ApiClient", return_value=mock_api_client),
+            patch("lean_explore.cli.main.display_search_results"),
+        ):
+            result = runner.invoke(app, ["search", "test query", "--ranking", "tree"])
+
+            assert result.exit_code == 0, result.output
+            assert mock_api_client.search.call_args.kwargs["ranking"] == "tree"
 
     async def test_search_command_reports_network_errors(self, mock_api_client):
         """Remote request failures produce a concise stderr error and exit 1."""

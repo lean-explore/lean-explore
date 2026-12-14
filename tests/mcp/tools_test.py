@@ -80,6 +80,27 @@ class TestSearchSummaryTool:
                 {"query": "q", "limit": 3, "rerank_top": 0, "packages": ["Mathlib"]}
             ]
 
+    async def test_forwards_search_style(self, backend: FakeBackend):
+        """A requested search style reaches the backend unchanged."""
+        async with connect(backend) as client:
+            await client.call_tool(
+                "search_summary", {"query": "q", "ranking": "tree+jev"}
+            )
+
+            assert backend.search_calls[0]["ranking"] == "tree+jev"
+
+    async def test_backend_without_styles_still_works(self, backend: FakeBackend):
+        """With no style requested, the backend is called without one."""
+
+        async def old_search(query, limit=20, rerank_top=50, packages=None):
+            return await FakeBackend.search(backend, query, limit, rerank_top, packages)
+
+        backend.search = old_search
+        async with connect(backend) as client:
+            result = await client.call_tool("search_summary", {"query": "q"})
+
+            assert not result.isError
+
     async def test_returns_slim_results(self, backend: FakeBackend):
         """Results carry only id, name, and the bold description."""
         async with connect(backend) as client:
