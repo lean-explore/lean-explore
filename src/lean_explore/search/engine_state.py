@@ -200,6 +200,8 @@ class EngineState:
         self.package_aliases = package_aliases
         """Whether package filters also match renamed packages' new names."""
         self._text_index_fingerprint: str | None = None
+        if _env_flag("LEAN_EXPLORE_FAST_NAME_SEARCH", False):
+            self.indexes.fast_name_search = True
         self.tree_dense_depth = _env_int("LEAN_EXPLORE_TREE_DENSE_DEPTH")
         """Dense candidates for tree styles; None uses the search's faiss_k."""
 

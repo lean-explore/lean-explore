@@ -270,6 +270,12 @@ def _write_faiss_index(directory: Path, ids: list[int]) -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def _cpu_search(monkeypatch):
+    """Searches stay on the CPU unless a test puts the vectors on a device."""
+    monkeypatch.setenv("LEAN_EXPLORE_GPU_SEARCH", "0")
+
+
 @pytest.fixture(scope="session")
 def search_data(tmp_path_factory: pytest.TempPathFactory) -> SearchData:
     """Generate the search dataset once per test session."""
