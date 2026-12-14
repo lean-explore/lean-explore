@@ -185,6 +185,8 @@ class TreeFiles(Lifecycle):
                     self.indexes.semantic_vectors([])
                     if model.uses_view:
                         self._load_embedding_view()
+                        self.embedding_view.use_gpu()
+                    self.indexes.use_gpu()
                     self._tree_loaded = True
                 except Exception as error:
                     self._tree_load_problem = (

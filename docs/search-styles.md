@@ -47,6 +47,32 @@ from the text index. Each channel returns up to 1,000 candidates by default
 (`faiss_k`, `bm25_k`; `LEAN_EXPLORE_TREE_DENSE_DEPTH` sets the dense depth of
 the tree styles alone).
 
+The tree styles' exact search reads every stored embedding. On a server with a
+CUDA device the engine holds those embeddings on the GPU (4 bytes a value: 4.5
+GB for 1.2 million declarations at 1,024 dimensions) and the embedding view, if
+the tree model uses one, beside them in half precision as on disk (10 GB for
+1.25 million declarations at 4,096 dimensions). The exact search and the
+candidates' similarities are then one matrix product each: a few milliseconds
+instead of a quarter of a second on the CPU. The results are the CPU's up to
+floating-point rounding: similarities agree to about 1e-7, so two declarations
+whose similarities are that close can swap places. `LEAN_EXPLORE_GPU_SEARCH=0`
+keeps everything on the CPU; the default uses a GPU when one has the memory
+free, and a search falls back to the CPU if the device fails. The other styles
+do not use it.
+
+The BM25 channels need no embedding, so a tree search runs them while the
+query is embedded; a view with a model of its own embeds the query at the same
+time as the engine's model.
+
+`LEAN_EXPLORE_FAST_NAME_SEARCH=1` makes the name channel faster on large
+indices. BM25+ scores every declaration, and those matching no query word
+share one lowest score; picking the best 1,000 of a million scores that are
+mostly equal takes about 0.2 s. The setting picks among the declarations that
+score above the lowest instead (milliseconds). Every declaration scoring more
+than the last one kept is found either way. Declarations tied with the last
+one are kept in index order with the setting and arbitrarily without it, so
+the last few name candidates can differ, which is why it is off by default.
+
 **First stage.** `fusion` fuses the name and semantic rankings and boosts
 declarations many others depend on. `tree` describes every candidate of the
 three channels with 40 features (channel scores and ranks, word overlaps
