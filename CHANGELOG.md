@@ -121,6 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limit stops before writing anything. `--embedding-batch-size` must be at
   least 1. `RemoteEmbeddingClient` no longer blocks the event loop while it
   waits for the server.
+- `python -m lean_explore.extract.discovery` finds Lean 4 repositories on GitHub, filters them, classifies the rest with a language model and writes the selected ones as a package registry for the index build.
 
 ## [1.3.0] - 2026-08-02
 
