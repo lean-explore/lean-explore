@@ -23,8 +23,14 @@ REGISTERED_PREFIXES = {
     prefix: name
     for name, package in PACKAGE_REGISTRY.items()
     for prefix in package.module_prefixes
-    if prefix not in _CORE_PREFIXES
+    if prefix not in _CORE_PREFIXES and not package.source_subdirectory
 }
+"""Module prefix of each registered package that marks a copy of it.
+
+A package that keeps its modules in a subdirectory is left out: a copy of it
+would not hold them at the root, and its prefixes can be as common as ``Lib``
+or ``Main``.
+"""
 
 _LEAN4_RELEASE = re.compile(r"v?4\.(\d+)\.\d+(-rc\d+)?$")
 _LEAN4_PRERELEASE = re.compile(r"v?4\.0\.0-(m|nightly)")
