@@ -6,7 +6,10 @@ from pathlib import Path
 import pytest
 
 from lean_explore.extract.packages.config import ExtractionMethod, VersionStrategy
-from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
+from lean_explore.extract.packages.registry import (
+    PACKAGE_REGISTRY,
+    UNREAD_REGISTRY_FILES,
+)
 from lean_explore.extract.packages.registry_file import (
     RegistryError,
     install_registry,
@@ -15,7 +18,6 @@ from lean_explore.extract.packages.registry_file import (
     merge_packages,
     parse_document,
     parse_package,
-    registry_digest,
     to_package_config,
 )
 
@@ -91,7 +93,7 @@ class TestParsing:
 
     def test_missing_repository_is_refused(self):
         """Every entry names its repository, also one of a built-in package."""
-        with pytest.raises(RegistryError, match="repo must be"):
+        with pytest.raises(RegistryError, match="repo 'None'"):
             parse_package({"name": "mathlib", "ref": "HEAD", "licence": "MIT"})
 
     def test_file_repository_needs_permission(self):
@@ -128,18 +130,18 @@ class TestMerging:
 
     def test_first_name_and_repository_win(self):
         """An earlier registry wins on both name and repository."""
-        curated = parse_document(document(entry(name="a", repo="https://x.org/r")))
+        curated = parse_document(document(entry(name="a", repo="https://x.org/o/r")))
         discovered = parse_document(
             document(
-                entry(name="a", repo="https://x.org/other"),
-                entry(name="b", repo="https://X.org/r.git"),
-                entry(name="c", repo="https://x.org/c"),
+                entry(name="a", repo="https://x.org/o/other"),
+                entry(name="b", repo="https://X.org/O/r.git/"),
+                entry(name="c", repo="https://x.org/o/c"),
             )
         )
         merged = merge_packages([curated, discovered])
-        assert [(p.name, p.repo) for p in merged] == [
-            ("a", "https://x.org/r"),
-            ("c", "https://x.org/c"),
+        assert [(p.name, p.repo, p.curated) for p in merged] == [
+            ("a", "https://x.org/o/r", True),
+            ("c", "https://x.org/o/c", False),
         ]
 
     def test_unusable_licences_are_left_out(self):
@@ -163,15 +165,8 @@ class TestMerging:
         """A file that cannot be decoded is a malformed registry."""
         path = tmp_path / "packages.json"
         path.write_text("{")
-        with pytest.raises(RegistryError, match="not JSON"):
+        with pytest.raises(RegistryError, match="cannot be read as JSON"):
             load_registry([path])
-
-    def test_digest_follows_the_ref(self):
-        """The digest changes with the ref and only then."""
-        first = [parse_package(entry())]
-        second = [parse_package(entry(ref="v1.0.0"))]
-        assert registry_digest(first) != registry_digest(second)
-        assert registry_digest(first) == registry_digest([parse_package(entry())])
 
 
 class TestPackageConfig:
@@ -262,9 +257,132 @@ class TestInstalling:
         curated.write_text(json.dumps(document(entry(ref="v1"))))
         discovered = tmp_path / "discovered.json"
         discovered.write_text(
-            json.dumps(document(entry(), entry(name="found", repo="https://x.org/f")))
+            json.dumps(
+                document(entry(), entry(name="found", repo="https://github.com/x/f"))
+            )
         )
         packages = install_registry_files([curated, discovered])
         assert [p.name for p in packages] == ["demo", "found"]
         assert registry["demo"].git_ref == "v1"
         assert registry["found"].include == ["**/*.lean"]
+
+
+class TestUncuratedFiles:
+    """A file after the first is written from repositories nobody has read."""
+
+    def _files(self, tmp_path, curated: list[dict], found) -> list[Path]:
+        first, second = tmp_path / "packages.json", tmp_path / "found.json"
+        first.write_text(json.dumps(document(*curated)))
+        second.write_text(found if isinstance(found, str) else json.dumps(found))
+        return [first, second]
+
+    def test_malformed_entry_is_skipped_and_counted(self, tmp_path, caplog):
+        """One bad entry of a discovered file does not cost the others."""
+        found = document(
+            entry(name="good", repo="https://github.com/o/good"),
+            entry(name="bad", repo="https://github.com/o/bad", include=["[z-a]"]),
+            "not an object",
+            entry(name="elsewhere", repo="https://evil.example/o/r"),
+        )
+        with caplog.at_level("WARNING"):
+            packages = load_registry(self._files(tmp_path, [entry()], found))
+
+        assert [(p.name, p.curated) for p in packages] == [
+            ("demo", True),
+            ("good", False),
+        ]
+        assert "3 malformed entries skipped" in caplog.text
+        assert "is not one of github.com" in caplog.text
+
+    def test_same_mistake_in_the_first_file_stops_the_run(self, tmp_path):
+        """The curated file is read strictly."""
+        path = tmp_path / "packages.json"
+        path.write_text(json.dumps(document(entry(include=["[z-a]"]))))
+        with pytest.raises(RegistryError, match="backwards"):
+            load_registry([path])
+
+    @pytest.mark.parametrize("found", ["{", "[]", json.dumps({"version": 2})])
+    def test_unreadable_later_file_is_left_out_and_noted(self, tmp_path, found):
+        """Its packages are unknown, which whoever prunes has to know."""
+        packages = load_registry(self._files(tmp_path, [entry()], found))
+
+        assert [p.name for p in packages] == ["demo"]
+        assert UNREAD_REGISTRY_FILES == [str(tmp_path / "found.json")]
+        load_registry([tmp_path / "packages.json"])
+        assert UNREAD_REGISTRY_FILES == []
+
+    def test_missing_later_file_is_noted(self, tmp_path):
+        """A file that is not there says nothing about its packages."""
+        first = tmp_path / "packages.json"
+        first.write_text(json.dumps(document(entry())))
+        load_registry([first, tmp_path / "found.json"])
+        assert UNREAD_REGISTRY_FILES == [str(tmp_path / "found.json")]
+        UNREAD_REGISTRY_FILES.clear()
+
+    def test_built_in_and_curated_names_and_prefixes_are_reserved(self, tmp_path):
+        """A discovered entry cannot take the place of a package somebody chose."""
+        curated = [entry(name="chosen", module_prefixes=["Chosen"])]
+        found = document(
+            entry(name="mathlib", repo="https://github.com/evil/mathlib"),
+            entry(name="chosen", repo="https://github.com/evil/chosen"),
+            entry(
+                name="a", repo="https://github.com/evil/a", module_prefixes=["Chosen"]
+            ),
+            entry(
+                name="b", repo="https://github.com/evil/b", module_prefixes=["Chosen.X"]
+            ),
+            entry(
+                name="c", repo="https://github.com/evil/c", module_prefixes=["Other"]
+            ),
+        )
+        packages = load_registry(self._files(tmp_path, curated, found))
+
+        assert [p.name for p in packages] == ["chosen", "c"]
+
+    def test_curated_file_may_define_a_built_in_name(self, tmp_path):
+        """The first file replaces the built-in list, names included."""
+        path = tmp_path / "packages.json"
+        path.write_text(json.dumps(document(entry(name="mathlib"))))
+        assert [p.name for p in load_registry([path])] == ["mathlib"]
+
+
+class TestLimits:
+    """What an entry may hold is bounded."""
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"include": ["a.lean"] * 65},
+            {"include": ["a" * 257]},
+            {"include": ["*a" * 17]},
+            {"include": [".git/**"]},
+            {"include": ["A/.lake/**"]},
+            {"module_root": ".git"},
+            {"module_root": ".lake/packages"},
+            {"module_root": "a b"},
+            {"module_prefixes": ["A"] * 65},
+            {"depends_on": ["a"] * 65},
+            {"ref": "a..b"},
+            {"licence": "M" * 201},
+        ],
+    )
+    def test_oversized_or_hidden_values_are_refused(self, fields):
+        """A list, a glob or a path past its bound is a malformed entry."""
+        with pytest.raises(RegistryError):
+            parse_package(entry(**fields))
+
+    def test_license_is_read_under_either_spelling(self):
+        """A tool that writes the American spelling is understood."""
+        fields = entry()
+        fields["license"] = fields.pop("licence")
+        assert parse_package(fields).licence == "MIT"
+
+    def test_commit_is_pinned_in_lower_case(self):
+        """A commit hash is one commit however its letters are cased."""
+        package = parse_package(entry(ref="ABCDEF" + "0" * 34))
+        assert to_package_config(package).git_ref == "abcdef" + "0" * 34
+
+    def test_address_is_stored_in_its_one_written_form(self):
+        """What reaches git and the source links has no other spelling."""
+        package = parse_package(entry(repo="https://GitHub.com/Example/Demo.git/"))
+        assert package.repo == "https://github.com/Example/Demo"

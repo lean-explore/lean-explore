@@ -32,20 +32,26 @@ def get_extraction_order() -> list[str]:
     """
     result: list[str] = []
     visited: set[str] = set()
-
-    def visit(name: str) -> None:
-        if name in visited:
-            return
-        visited.add(name)
-        configuration = PACKAGE_REGISTRY.get(name)
-        if configuration:
-            for dep in configuration.depends_on:
-                visit(dep)
-            result.append(name)
-
-    for name in PACKAGE_REGISTRY:
-        visit(name)
-
+    for root, root_configuration in PACKAGE_REGISTRY.items():
+        if root in visited:
+            continue
+        visited.add(root)
+        # The packages being visited, each with the dependencies it has
+        # left. A list in place of recursion: a registry file can chain
+        # more packages than Python allows calls to nest.
+        waiting = [(root, iter(root_configuration.depends_on))]
+        while waiting:
+            name, remaining = waiting[-1]
+            for dependency in remaining:
+                configuration = PACKAGE_REGISTRY.get(dependency)
+                if dependency in visited or configuration is None:
+                    continue
+                visited.add(dependency)
+                waiting.append((dependency, iter(configuration.depends_on)))
+                break
+            else:
+                waiting.pop()
+                result.append(name)
     return result
 
 

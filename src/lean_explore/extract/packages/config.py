@@ -62,9 +62,9 @@ class PackageConfig:
     include: list[str] = field(default_factory=list)
     """Path globs, relative to the repository root, of the files to index.
 
-    Empty means no path filter. When set, a module must match one of them as
-    well as the module prefixes, if any are given, and Lake's ``lakefile`` is
-    never a module of the package.
+    Empty means no path filter. When set, a file must match one of them, and
+    its module one of the module prefixes if any are given, and Lake's
+    ``lakefile.lean`` is never a module of the package.
     """
 
     git_ref: str | None = None
@@ -73,11 +73,12 @@ class PackageConfig:
     None leaves the choice to the version strategy.
     """
 
-    def module_path(self, module_name: str) -> str:
-        """Return a module's file path relative to the repository root."""
-        directory = self.source_subdirectory.strip("/")
-        relative = module_name.replace(".", "/") + ".lean"
-        return f"{directory}/{relative}" if directory else relative
+    curated: bool = True
+    """Whether somebody chose the package, as for the built-in list and the
+    first registry file. A package that a discovery tool found is not: it is
+    fetched under tighter rules, and what goes wrong with it is held against
+    it alone instead of stopping the run.
+    """
 
     def has_module_prefix(self, module_name: str) -> bool:
         """Check a module against the package's module prefixes.
@@ -96,12 +97,38 @@ class PackageConfig:
             for prefix in self.module_prefixes
         )
 
+    def should_include_file(self, module_name: str, path: str) -> bool:
+        """Check if a source file belongs to this package.
+
+        Without path globs that is decided by the module prefixes. With
+        them, the file's path must match a glob, and its module a prefix
+        too if the package has any. Lake's ``lakefile.lean``, at the root
+        or in a directory, is then never a module of the package.
+
+        Args:
+            module_name: Module name of the file (e.g., 'Mathlib.Data.List').
+            path: The file's path below the directory that module names are
+                counted from, with ``/`` separators.
+
+        Returns:
+            True if the package indexes the file.
+        """
+        if not self.include:
+            return self.has_module_prefix(module_name)
+        directory = self.source_subdirectory.strip("/")
+        repository_path = f"{directory}/{path}" if directory else path
+        if repository_path.rsplit("/", 1)[-1] == "lakefile.lean":
+            return False
+        if not matches_any(repository_path, self.include):
+            return False
+        return not self.module_prefixes or self.has_module_prefix(module_name)
+
     def should_include_module(self, module_name: str) -> bool:
         """Check if a module belongs to this package.
 
-        Without path globs that is decided by the module prefixes. With
-        them, the module's file must match a glob, and a prefix too if the
-        package has any.
+        The module's file is taken to be where its name says, which holds
+        unless a directory on the way has a dot in its name; a caller that
+        has the file uses ``should_include_file``.
 
         Args:
             module_name: Fully qualified module name (e.g., 'Mathlib.Data.List').
@@ -109,10 +136,5 @@ class PackageConfig:
         Returns:
             True if the package indexes the module.
         """
-        if not self.include:
-            return self.has_module_prefix(module_name)
-        if module_name == "lakefile":
-            return False
-        if not matches_any(self.module_path(module_name), self.include):
-            return False
-        return not self.module_prefixes or self.has_module_prefix(module_name)
+        path = module_name.replace(".", "/") + ".lean"
+        return self.should_include_file(module_name, path)

@@ -1,29 +1,138 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "LeanExplore package registry",
-  "description": "Lean repositories that the extraction pipeline fetches and parses. Fields not listed here are kept and ignored.",
+  "description": "Lean repositories that the extraction pipeline fetches and parses. Fields not listed here are kept and ignored. The pipeline checks more than a schema can say: an address is rewritten to https://<host>/<owner>/<repository>, a file after the first may only name the allowed hosts (github.com unless told otherwise), and a glob may have at most 16 wildcards.",
   "type": "object",
-  "required": ["version", "packages"],
+  "required": [
+    "version",
+    "packages"
+  ],
   "properties": {
-    "version": {"const": 1},
-    "packages": {"type": "array", "items": {"$ref": "#/$defs/package"}}
+    "version": {
+      "const": 1
+    },
+    "packages": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/package"
+      }
+    }
   },
   "$defs": {
+    "path": {
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "^(?![/-])(?!.*(^|/)(\\.\\.|\\.git|\\.lake|lake-packages)(/|$))[^\\\\\\u0000-\\u001f]*$"
+    },
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,99}$"
+    },
     "package": {
       "type": "object",
-      "required": ["name", "repo", "ref", "licence"],
+      "required": [
+        "name",
+        "repo",
+        "ref"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "licence"
+          ]
+        },
+        {
+          "required": [
+            "license"
+          ]
+        }
+      ],
       "properties": {
-        "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,99}$", "description": "Unique registry name. A name that an earlier registry file lists is skipped."},
-        "repo": {"type": "string", "pattern": "^https://\\S+$", "description": "Git URL of the repository. A repository that an earlier registry file lists is skipped."},
-        "ref": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/@+-]{0,199}$", "description": "HEAD for the default branch, latest-tag for the newest release tag, or a branch, tag or full commit hash."},
-        "licence": {"type": "string", "minLength": 1, "description": "SPDX licence identifier or expression. NOASSERTION, NONE and UNLICENSED entries are skipped."},
-        "toolchain": {"type": "string", "description": "Content of the repository's lean-toolchain file. Recorded, not used."},
-        "stars": {"type": "integer", "minimum": 0, "description": "Repository stars when the entry was written. Recorded, not used."},
-        "trusted": {"type": "boolean", "default": false, "description": "Whether somebody has read the package's build scripts. Recorded, not used: extraction reads sources and builds no package."},
-        "include": {"type": "array", "items": {"type": "string"}, "description": "Path globs, relative to the repository root, of the Lean files to index. ** matches any number of directories."},
-        "module_root": {"type": "string", "default": "", "description": "Directory, relative to the repository root, that module names are counted from."},
-        "module_prefixes": {"type": "array", "items": {"type": "string"}, "description": "Module name prefixes that belong to the package. Without prefixes and globs every Lean file is indexed."},
-        "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Registry names of the packages it imports. Their sources give notation and names to the parser."}
+        "name": {
+          "$ref": "#/$defs/name",
+          "description": "Unique registry name. A name that an earlier registry file lists is skipped, and so is, in a file after the first, the name of a built-in package."
+        },
+        "repo": {
+          "type": "string",
+          "maxLength": 300,
+          "pattern": "^https://[A-Za-z0-9.-]+/[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}/?$",
+          "description": "Address of the repository, https://<host>/<owner>/<repository>, optionally ending in .git. No user name, password, port, query or fragment. A repository that an earlier registry file lists is skipped. (file://<absolute path> is read only with --registry-allow-file-urls.)"
+        },
+        "ref": {
+          "type": "string",
+          "pattern": "^(?!.*\\.\\.)[A-Za-z0-9][A-Za-z0-9._/@+-]{0,199}$",
+          "description": "HEAD for the default branch, latest-tag for the newest release tag, or a branch, a tag or a full commit hash (40 or 64 hexadecimal digits)."
+        },
+        "licence": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "SPDX licence identifier or expression. NOASSERTION, NONE and UNLICENSED entries are skipped. The spelling license is read too."
+        },
+        "license": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Read when licence is absent."
+        },
+        "toolchain": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Content of the repository's lean-toolchain file. Recorded, not used."
+        },
+        "stars": {
+          "type": "integer",
+          "description": "Repository stars when the entry was written. Recorded, not used."
+        },
+        "trusted": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether somebody has read the package's build scripts. Recorded, not used: extraction reads sources and builds no package."
+        },
+        "include": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "allOf": [
+              {
+                "$ref": "#/$defs/path"
+              },
+              {
+                "minLength": 1
+              }
+            ]
+          },
+          "description": "Path globs, relative to the repository root, of the Lean files to index. * and ? match within one directory name, [abc] and [!abc] one character, and a component that is exactly ** any number of directories."
+        },
+        "module_root": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/path"
+            },
+            {
+              "pattern": "^\\S*$"
+            }
+          ],
+          "default": "",
+          "description": "Directory, relative to the repository root, that module names are counted from."
+        },
+        "module_prefixes": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\s./\\\\]{1,100}(\\.[^\\s./\\\\]{1,100}){0,15}$"
+          },
+          "description": "Module name prefixes that belong to the package. Without prefixes and globs every Lean file is indexed. In a file after the first, a prefix of a curated package is refused."
+        },
+        "depends_on": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "$ref": "#/$defs/name"
+          },
+          "description": "Registry names of the packages it imports. Their sources give notation and names to the parser."
+        }
       }
     }
   }

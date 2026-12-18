@@ -3,28 +3,25 @@
 A registry file is a JSON document, ``{"version": 1, "packages": [...]}``,
 that ``registry/packages.schema.json`` describes. Each package has a ``name``,
 a git ``repo``, a ``ref`` and an SPDX ``licence``; the optional fields say
-which files are indexed and what the package depends on. Fields this module
-does not know are kept and ignored, so a tool that writes a registry can
-record more.
+which files are indexed and what the package depends on
+(:mod:`lean_explore.extract.packages.registry_entry` checks them).
 
-Several files can be read together, such as a curated one and one that a
-discovery tool writes. A package whose name or repository an earlier file
-lists is skipped in a later one.
+Several files can be read together. The first is the curated one: somebody
+chose its packages, and a mistake in it stops the run with every problem
+listed. A later file is taken to be written by a discovery tool from
+repositories nobody has read. An entry of such a file that is malformed is
+skipped and counted, and so is one whose name, repository or module prefix
+belongs to a curated package or to the built-in list; the packages it does
+contribute are marked as not curated, which the rest of the pipeline reads
+(see ``PackageConfig.curated``).
 
-An entry can come from a tool that read it off a repository nobody has
-looked at, so every field is checked before it reaches git or the file
-system: the address is ``https://``, a ref cannot be read as an option, and
-paths and globs stay inside the repository. A registry package is always
-extracted from its sources by the build-free parser. Nothing of it is built
-or run, whatever the entry says.
+A registry package is always extracted from its sources by the build-free
+parser. Nothing of it is built or run, whatever the entry says.
 """
 
-import hashlib
 import json
 import logging
-import re
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Collection, Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -33,10 +30,19 @@ from lean_explore.extract.packages.config import (
     PackageConfig,
     VersionStrategy,
 )
-from lean_explore.extract.packages.globs import glob_pattern
 from lean_explore.extract.packages.registry import (
+    BUILT_IN_PACKAGES,
     PACKAGE_REGISTRY,
-    repository_address,
+    UNREAD_REGISTRY_FILES,
+)
+from lean_explore.extract.packages.registry_entry import (
+    COMMIT_HASH,
+    DEFAULT_BRANCH_REF,
+    EVERY_LEAN_FILE,
+    LATEST_TAG_REF,
+    RegistryError,
+    RegistryPackage,
+    parse_package,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,211 +50,16 @@ logger = logging.getLogger(__name__)
 REGISTRY_FORMAT_VERSION = 1
 """Value of the document's ``version`` field that this module reads."""
 
-DEFAULT_BRANCH_REF = "HEAD"
-"""Ref meaning the repository's default branch."""
-
-LATEST_TAG_REF = "latest-tag"
-"""Ref meaning the newest release tag."""
-
-UNUSABLE_LICENCES = frozenset({"NOASSERTION", "NONE", "UNLICENSED"})
-"""Licence values that do not grant the right to index a repository."""
-
-EVERY_LEAN_FILE = "**/*.lean"
-"""The glob of a package that names neither globs nor module prefixes."""
-
-_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}")
-_HTTPS_REPOSITORY = re.compile(r"https://[^\s\x00-\x1f]+")
-_FILE_REPOSITORY = re.compile(r"file://[^\s\x00-\x1f]+")
-_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/@+-]{0,199}")
-_MODULE_PREFIX = re.compile(r"[^\s./\\]+(\.[^\s./\\]+)*")
-_KNOWN_FIELDS = frozenset(
-    {
-        "name",
-        "repo",
-        "ref",
-        "licence",
-        "toolchain",
-        "stars",
-        "trusted",
-        "include",
-        "module_root",
-        "module_prefixes",
-        "depends_on",
-    }
-)
-
-
-class RegistryError(ValueError):
-    """A registry document is malformed; the message lists every problem."""
-
-
-@dataclass(frozen=True)
-class RegistryPackage:
-    """One package of a registry file.
-
-    Attributes:
-        name: Registry name, lower case, unique across registry files.
-        repo: Git URL, ``https://`` (or ``file://`` where that is allowed).
-        ref: ``HEAD``, ``latest-tag``, a branch, a tag or a commit hash.
-        licence: SPDX licence identifier or expression.
-        toolchain: Lean toolchain the package declares, if known. Recorded
-            only.
-        stars: Repository stars when the entry was written, if known.
-            Recorded only.
-        trusted: Whether somebody has read the package's build scripts.
-            Recorded only: extraction builds no package, trusted or not.
-        include: Path globs of the files to index, relative to the repository.
-        module_root: Directory, relative to the repository, that module names
-            are counted from.
-        module_prefixes: Module name prefixes that belong to the package.
-        depends_on: Registry names of the packages it imports.
-        extra: Fields this module does not read.
-    """
-
-    name: str
-    repo: str
-    ref: str
-    licence: str
-    toolchain: str | None = None
-    stars: int | None = None
-    trusted: bool = False
-    include: tuple[str, ...] = ()
-    module_root: str = ""
-    module_prefixes: tuple[str, ...] = ()
-    depends_on: tuple[str, ...] = ()
-    extra: Mapping[str, Any] = field(default_factory=dict)
-
-    @property
-    def licence_usable(self) -> bool:
-        """Whether the licence permits indexing at all."""
-        return self.licence.upper() not in UNUSABLE_LICENCES
-
-
-def _leaves_repository(value: str) -> bool:
-    """Tell whether a path or glob could name something outside the repository."""
-    return (
-        value.startswith(("/", "-"))
-        or ".." in value.split("/")
-        or "\\" in value
-        or any(ord(character) < 32 for character in value)
-    )
-
-
-def _glob_problem(glob: str) -> str | None:
-    """Describe what is wrong with an include glob, if anything."""
-    if not glob or _leaves_repository(glob):
-        return f"include glob {glob!r} must stay inside the repository"
-    try:
-        glob_pattern(glob)
-    except re.error as error:
-        return f"include glob {glob!r} is malformed: {error}"
-    return None
-
-
-def _string_list(
-    entry: Mapping[str, Any], key: str, problems: list[str]
-) -> tuple[str, ...]:
-    """Read an optional list of strings, recording a problem if malformed."""
-    value = entry.get(key, [])
-    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        problems.append(f"{key} must be a list of strings")
-        return ()
-    return tuple(value)
-
-
-def _required_problems(entry: Mapping[str, Any], allow_file_urls: bool) -> list[str]:
-    """Check the required fields of one entry."""
-    problems = []
-    for key, pattern, expected in (
-        ("name", _NAME, "lower-case letters, digits, '.', '_' or '-'"),
-        ("ref", _REF, "HEAD, latest-tag, a branch, a tag or a commit"),
-    ):
-        value = entry.get(key)
-        if not isinstance(value, str) or not pattern.fullmatch(value):
-            problems.append(f"{key} must be {expected}, not {value!r}")
-    repo = entry.get("repo")
-    patterns = [_HTTPS_REPOSITORY, *([_FILE_REPOSITORY] if allow_file_urls else [])]
-    if not isinstance(repo, str) or not any(p.fullmatch(repo) for p in patterns):
-        problems.append(f"repo must be an https:// URL, not {repo!r}")
-    licence = entry.get("licence")
-    if not isinstance(licence, str) or not licence.strip():
-        problems.append("licence must be a non-empty SPDX identifier")
-    return problems
-
-
-def _optional_problems(
-    entry: Mapping[str, Any], lists: Mapping[str, Sequence[str]]
-) -> list[str]:
-    """Check the optional fields of one entry."""
-    problems = []
-    if not isinstance(entry.get("trusted", False), bool):
-        problems.append("trusted must be true or false")
-    stars = entry.get("stars")
-    if stars is not None and (not isinstance(stars, int) or isinstance(stars, bool)):
-        problems.append("stars must be an integer")
-    toolchain = entry.get("toolchain")
-    if toolchain is not None and not isinstance(toolchain, str):
-        problems.append("toolchain must be a string")
-    module_root = entry.get("module_root", "")
-    if not isinstance(module_root, str) or _leaves_repository(module_root):
-        problems.append("module_root must be a path inside the repository")
-    problems.extend(filter(None, map(_glob_problem, lists["include"])))
-    problems.extend(
-        f"module prefix {prefix!r} must be a module name"
-        for prefix in lists["module_prefixes"]
-        if not _MODULE_PREFIX.fullmatch(prefix)
-    )
-    problems.extend(
-        f"depends_on names {name!r}, which cannot be a registry name"
-        for name in lists["depends_on"]
-        if not _NAME.fullmatch(name)
-    )
-    return problems
-
-
-def parse_package(entry: Any, allow_file_urls: bool = False) -> RegistryPackage:
-    """Validate one registry entry.
-
-    Args:
-        entry: The decoded JSON object of the entry.
-        allow_file_urls: Accept a ``file://`` repository, for a mirror on
-            the machine that extracts. An entry from elsewhere must not
-            choose which of that machine's directories is read.
-
-    Returns:
-        The package it describes.
-
-    Raises:
-        RegistryError: If a field is missing or malformed.
-    """
-    if not isinstance(entry, dict):
-        raise RegistryError(f"a package must be an object, not {entry!r}")
-    problems = _required_problems(entry, allow_file_urls)
-    lists = {
-        key: _string_list(entry, key, problems)
-        for key in ("include", "module_prefixes", "depends_on")
-    }
-    problems.extend(_optional_problems(entry, lists))
-    if problems:
-        raise RegistryError(f"{entry.get('name', '?')}: " + "; ".join(problems))
-    return RegistryPackage(
-        name=entry["name"],
-        repo=entry["repo"],
-        ref=entry["ref"],
-        licence=entry["licence"].strip(),
-        toolchain=entry.get("toolchain"),
-        stars=entry.get("stars"),
-        trusted=entry.get("trusted", False),
-        include=lists["include"],
-        module_root=entry.get("module_root", "").strip("/"),
-        module_prefixes=lists["module_prefixes"],
-        depends_on=lists["depends_on"],
-        extra={k: v for k, v in entry.items() if k not in _KNOWN_FIELDS},
-    )
+DEFAULT_ALLOWED_HOSTS = ("github.com",)
+"""Hosts a package of a file after the first may be fetched from."""
 
 
 def parse_document(
-    document: Any, source: str = "registry", allow_file_urls: bool = False
+    document: Any,
+    source: str = "registry",
+    allow_file_urls: bool = False,
+    allowed_hosts: Collection[str] | None = None,
+    strict: bool = True,
 ) -> list[RegistryPackage]:
     """Validate a whole registry document.
 
@@ -257,29 +68,67 @@ def parse_document(
         source: Name of the document, for error messages.
         allow_file_urls: Accept ``file://`` repositories; see
             ``parse_package``.
+        allowed_hosts: The hosts repositories may be on; None for any.
+        strict: Refuse the document when an entry is malformed. Otherwise
+            such an entry is logged and left out.
 
     Returns:
         Its packages in document order.
 
     Raises:
-        RegistryError: If the document or any entry is malformed.
+        RegistryError: If the document is not a registry, or it is read
+            strictly and an entry is malformed.
     """
     if not isinstance(document, dict) or not isinstance(document.get("packages"), list):
         raise RegistryError(f"{source}: expected an object with a 'packages' list")
     if document.get("version") != REGISTRY_FORMAT_VERSION:
         raise RegistryError(
             f"{source}: version must be {REGISTRY_FORMAT_VERSION}, "
-            f"not {document.get('version')!r}"
+            f"not {str(document.get('version'))[:80]!r}"
         )
     packages, problems = [], []
     for entry in document["packages"]:
         try:
-            packages.append(parse_package(entry, allow_file_urls))
+            packages.append(parse_package(entry, allow_file_urls, allowed_hosts))
         except RegistryError as error:
             problems.append(str(error))
-    if problems:
+    if problems and strict:
         raise RegistryError(f"{source}: " + " | ".join(problems))
+    for problem in problems:
+        logger.warning("%s: skipping a malformed entry: %s", source, problem)
+    if problems:
+        logger.warning("%s: %d malformed entries skipped", source, len(problems))
     return packages
+
+
+def _overlap(prefix: str, others: Iterable[str]) -> bool:
+    """Whether a module prefix is, holds or is held by one of the others."""
+    return any(
+        prefix == other
+        or prefix.startswith(other + ".")
+        or other.startswith(prefix + ".")
+        for other in others
+    )
+
+
+def _reason_to_skip(
+    package: RegistryPackage,
+    names: Collection[str],
+    repositories: Collection[str],
+    curated_prefixes: Collection[str],
+) -> str | None:
+    """Say why a package cannot join the ones merged so far, if it cannot."""
+    if package.name in names:
+        return "its name is listed earlier or is a built-in package's"
+    if package.repo.lower() in repositories:
+        return "its repository is listed earlier"
+    if not package.licence_usable:
+        return f"licence {package.licence}"
+    if not package.curated and any(
+        _overlap(prefix, curated_prefixes) for prefix in package.module_prefixes
+    ):
+        return "it claims a module prefix of a curated package"
+    return None
 
 
 def merge_packages(
@@ -288,79 +137,102 @@ def merge_packages(
     """Merge registries, keeping the first entry for each name and repository.
 
     Args:
-        groups: The packages of each registry, highest priority first.
+        groups: The packages of each registry, highest priority first. The
+            first group is the curated one.
 
     Returns:
-        The merged packages. Entries with an unusable licence are left out.
+        The merged packages, those of later groups marked as not curated.
+        Left out are entries with an unusable licence, and entries of later
+        groups that take the name of a built-in package or a module prefix
+        of a curated one.
     """
     merged: list[RegistryPackage] = []
     names: set[str] = set()
     repositories: set[str] = set()
-    for packages in groups:
+    curated_prefixes: set[str] = set()
+    for index, packages in enumerate(groups):
+        if index == 1:
+            names.update(BUILT_IN_PACKAGES)
         for package in packages:
-            # Two spellings of one repository are one repository.
-            key = repository_address(package.repo.lower())
-            if package.name in names or key in repositories:
-                logger.warning(
-                    "Skipping %s: name or repository listed earlier", package.name
-                )
-                continue
-            if not package.licence_usable:
-                logger.warning("Skipping %s: licence %s", package.name, package.licence)
+            if index > 0:
+                package = _replace_curated(package)
+            reason = _reason_to_skip(package, names, repositories, curated_prefixes)
+            if reason:
+                logger.warning("Skipping %s: %s", package.name, reason)
                 continue
             names.add(package.name)
-            repositories.add(key)
+            repositories.add(package.repo.lower())
+            if package.curated:
+                curated_prefixes.update(package.module_prefixes)
             merged.append(package)
     return merged
 
 
+def _replace_curated(package: RegistryPackage) -> RegistryPackage:
+    """Return a package marked as one that nobody curated."""
+    values = {name: getattr(package, name) for name in package.__dataclass_fields__}
+    return RegistryPackage(**(values | {"curated": False}))
+
+
+def _read_document(path: Path) -> Any:
+    """Read a registry file as JSON.
+
+    Raises:
+        RegistryError: If the file cannot be read or is not JSON.
+    """
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RegistryError(f"{path}: cannot be read as JSON: {error}") from error
+
+
 def load_registry(
-    paths: Sequence[Path], allow_file_urls: bool = False
+    paths: Sequence[Path],
+    allow_file_urls: bool = False,
+    allowed_hosts: Collection[str] | None = DEFAULT_ALLOWED_HOSTS,
 ) -> list[RegistryPackage]:
     """Read and merge registry files.
 
+    The first file is read strictly. A later file that is missing or is not
+    a registry is logged and left out, and so is each of its entries that
+    is malformed; the files left out are noted in ``UNREAD_REGISTRY_FILES``,
+    because the merged list then says nothing about their packages.
+
     Args:
-        paths: Registry files, highest priority first. A missing file other
-            than the first is skipped, so that the output of a discovery
-            tool is optional.
+        paths: Registry files, highest priority first.
         allow_file_urls: Accept ``file://`` repositories; see
             ``parse_package``.
+        allowed_hosts: The hosts a repository of a file after the first may
+            be on; None for any. The first file may name any host.
 
     Returns:
         The merged packages.
 
     Raises:
         FileNotFoundError: If the first file is missing.
-        RegistryError: If a file is malformed.
+        RegistryError: If the first file is malformed.
     """
+    UNREAD_REGISTRY_FILES.clear()
     groups = []
     for index, path in enumerate(paths):
-        if not path.exists() and index > 0:
-            logger.warning("Registry file %s does not exist; skipping it", path)
+        if index == 0:
+            if not path.exists():
+                raise FileNotFoundError(f"Registry file {path} does not exist")
+            document = _read_document(path)
+            groups.append(parse_document(document, str(path), allow_file_urls))
             continue
         try:
-            document = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as error:
-            raise RegistryError(f"{path}: not JSON: {error}") from error
-        groups.append(parse_document(document, str(path), allow_file_urls))
+            if not path.exists():
+                raise RegistryError(f"{path} does not exist")
+            found = parse_document(
+                _read_document(path), str(path), allow_file_urls, allowed_hosts, False
+            )
+        except RegistryError as error:
+            logger.error("Leaving out a registry file: %s", error)
+            UNREAD_REGISTRY_FILES.append(str(path))
+            continue
+        groups.append(found)
     return merge_packages(groups)
-
-
-def registry_digest(packages: Sequence[RegistryPackage]) -> str:
-    """Return a digest of everything in the registry that changes an extraction."""
-    fields = [
-        [
-            package.name,
-            package.repo,
-            package.ref,
-            package.module_root,
-            package.include,
-            package.module_prefixes,
-            package.depends_on,
-        ]
-        for package in packages
-    ]
-    return hashlib.sha256(json.dumps(fields).encode("utf-8")).hexdigest()
 
 
 def to_package_config(package: RegistryPackage) -> PackageConfig:
@@ -380,6 +252,8 @@ def to_package_config(package: RegistryPackage) -> PackageConfig:
         include = [EVERY_LEAN_FILE]
     tagged = package.ref == LATEST_TAG_REF
     floating = tagged or package.ref == DEFAULT_BRANCH_REF
+    # A commit hash is one commit however its letters are cased.
+    pinned = package.ref.lower() if COMMIT_HASH.fullmatch(package.ref) else package.ref
     return PackageConfig(
         name=package.name,
         git_url=package.repo,
@@ -389,7 +263,8 @@ def to_package_config(package: RegistryPackage) -> PackageConfig:
         extraction=ExtractionMethod.SOURCE,
         source_subdirectory=package.module_root,
         include=include,
-        git_ref=None if floating else package.ref,
+        git_ref=None if floating else pinned,
+        curated=package.curated,
     )
 
 
@@ -416,7 +291,9 @@ def install_registry(packages: Sequence[RegistryPackage]) -> None:
 
 
 def install_registry_files(
-    paths: Sequence[Path], allow_file_urls: bool = False
+    paths: Sequence[Path],
+    allow_file_urls: bool = False,
+    allowed_hosts: Collection[str] | None = DEFAULT_ALLOWED_HOSTS,
 ) -> list[RegistryPackage]:
     """Read registry files and make the pipeline extract their packages.
 
@@ -425,16 +302,19 @@ def install_registry_files(
             built-in package list stays in place.
         allow_file_urls: Accept ``file://`` repositories; see
             ``parse_package``.
+        allowed_hosts: The hosts a repository of a file after the first may
+            be on; None for any.
 
     Returns:
         The packages installed; empty when no file was given.
 
     Raises:
         FileNotFoundError: If the first file is missing.
-        RegistryError: If a file is malformed or no package can be indexed.
+        RegistryError: If the first file is malformed or no package can be
+            indexed.
     """
     if not paths:
         return []
-    packages = load_registry(paths, allow_file_urls)
+    packages = load_registry(paths, allow_file_urls, allowed_hosts)
     install_registry(packages)
     return packages
