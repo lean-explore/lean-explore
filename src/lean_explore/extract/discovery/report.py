@@ -1,78 +1,80 @@
 """Write the funnel, the volume and cost estimates, the registry and the summary.
 
-Output files, all in one directory:
+Output files, all in one directory, each replaced in one step:
 
-- ``registry.json``: packages selected by a current verdict.
+- ``registry.json``: packages selected by a verdict on their current commit,
+  within the cost limits.
+- ``held.json``: newly selected packages too large to enter without review.
 - ``candidates.json``: every repository that passed the cheap filters, with its
   verdict when there is one.
 - ``summary.md``: the funnel, the estimates and the largest candidates.
 - ``report.json``: the funnel and the estimates as data.
 - ``prompts/prompts.jsonl``: the full requests of a sample of candidates.
+
+``registry.json`` and ``held.json`` are left as they are when the run is
+degraded: too many repositories without a probe or a parse, too many failed
+fetches, or too many packages of the previous registry gone.
 """
 
 import json
-from collections import Counter
+import logging
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 from lean_explore.extract.discovery.classify import estimate_cost
-from lean_explore.extract.discovery.funnel import (
-    Candidate,
-    FunnelStep,
-    declaration_volume,
-    evaluate,
-)
+from lean_explore.extract.discovery.funnel import declaration_volume, evaluate
 from lean_explore.extract.discovery.registry import (
-    registry_entry,
+    read_registry_names,
     summary_table,
     write_registry,
 )
+from lean_explore.extract.discovery.selection import Selection, degradation, select
 from lean_explore.extract.discovery.settings import DiscoverySettings
-from lean_explore.extract.discovery.stages import (
-    build_prompts,
-    selected_verdict,
-    write_prompt_sample,
-)
+from lean_explore.extract.discovery.stages import build_prompts, write_prompt_sample
 from lean_explore.extract.discovery.store import DiscoveryStore
+from lean_explore.extract.discovery.text_files import write_text_atomic
+
+logger = logging.getLogger(__name__)
 
 SUMMARY_ROWS = 150
 
 
-def _verdicts(
-    store: DiscoveryStore, candidates: list[Candidate], settings: DiscoverySettings
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], FunnelStep]:
-    """Pair candidates with their verdicts and count the classification stage."""
-    verdicts = store.stage("classifications")
-    entries, selected = [], []
-    rejected: Counter = Counter()
-    for candidate in candidates:
-        cached = verdicts.get(candidate.record["key"])
-        verdict = cached[1] if cached else None
-        entry = registry_entry(
-            candidate.record, candidate.probe, candidate.sources, verdict
-        )
-        entries.append(entry)
-        if verdict is None:
-            rejected["not-classified"] += 1
-        elif selected_verdict(cached, settings):
-            selected.append(entry)
-        else:
-            rejected[f"declined-{verdict['category']}"] += 1
-    return entries, selected, FunnelStep("classify", len(selected), rejected)
+def _registry_lines(selection: Selection, problems: list[str]) -> list[str]:
+    """Say what happened to the registry in the Markdown summary."""
+    declarations = sum(
+        min(entry["declarations"], entry["max_declarations"])
+        for entry in selection.registry
+    )
+    lines = [
+        "## Registry",
+        "",
+        f"Selected packages: {len(selection.registry)}, with at most "
+        f"{declarations:,} declarations after the cap. Held for review: "
+        f"{len(selection.held)}.",
+        "",
+    ]
+    if problems:
+        lines += ["The registry was NOT replaced:", ""]
+        lines += [f"- {problem}" for problem in problems]
+        lines.append("")
+    return lines
 
 
 def _summary(
     funnel_text: str,
     volume: dict[str, int],
     cost: dict[str, Any],
-    entries: list[dict[str, Any]],
+    selection: Selection,
+    problems: list[str],
 ) -> str:
     """Compose the Markdown summary."""
+    entries = selection.entries
     return "\n".join(
         [
             "# Repository discovery",
             "",
+            *_registry_lines(selection, problems),
             "## Funnel",
             "",
             "```",
@@ -107,6 +109,7 @@ def write_report(
     output_directory: Path,
     today: date,
     prompt_sample: int = 50,
+    allow_degraded: bool = False,
 ) -> dict[str, Any]:
     """Evaluate the cache and write every output file.
 
@@ -116,25 +119,48 @@ def write_report(
         output_directory: Directory for the output files.
         today: Date used for push ages in prompts.
         prompt_sample: Number of prompts saved in full.
+        allow_degraded: Replace the registry even when the run is degraded.
 
     Returns:
-        The content of ``report.json``.
+        The content of ``report.json``. ``registry.written`` is False, and
+        ``registry.problems`` says why, when the previous registry was kept.
+
+    Raises:
+        ValueError: If the existing ``registry.json`` cannot be read.
     """
+    registry_path = output_directory / "registry.json"
+    previous_names = read_registry_names(registry_path)
     funnel, candidates = evaluate(store, settings)
-    entries, selected, step = _verdicts(store, candidates, settings)
-    funnel.steps.append(step)
-    volume = declaration_volume(candidates, settings.declaration_cap)
     prompts = build_prompts(candidates, settings, today)
+    selection = select(store, candidates, prompts, settings, previous_names)
+    problems = degradation(funnel, selection, previous_names, settings)
+    funnel.steps.append(selection.step)
+    volume = declaration_volume(candidates, settings.declaration_cap)
     cost = estimate_cost(
         [f"{prompt.stable}\n{prompt.volatile}" for prompt in prompts], settings
     ).as_dict()
     write_prompt_sample(prompts, output_directory / "prompts", prompt_sample)
-    write_registry(selected, output_directory / "registry.json")
-    write_registry(entries, output_directory / "candidates.json")
-    summary = _summary(funnel.render(), volume, cost, entries)
-    (output_directory / "summary.md").write_text(summary, encoding="utf-8")
-    report = {"funnel": funnel.as_dict(), "volume": volume, "cost": cost}
-    (output_directory / "report.json").write_text(
-        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    written = allow_degraded or not problems
+    if written:
+        write_registry(selection.registry, registry_path)
+        write_registry(selection.held, output_directory / "held.json")
+    else:
+        logger.error("Keeping the previous registry: %s", "; ".join(problems))
+    write_registry(selection.entries, output_directory / "candidates.json")
+    summary = _summary(funnel.render(), volume, cost, selection, problems)
+    write_text_atomic(output_directory / "summary.md", summary)
+    report = {
+        "funnel": funnel.as_dict(),
+        "volume": volume,
+        "cost": cost,
+        "registry": {
+            "written": written,
+            "problems": problems,
+            "selected": len(selection.registry),
+            "held": len(selection.held),
+        },
+    }
+    write_text_atomic(
+        output_directory / "report.json", json.dumps(report, indent=2) + "\n"
     )
     return report
