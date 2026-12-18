@@ -1,32 +1,27 @@
-"""Tests for fetching, listing and parsing repository sources."""
+"""Tests for summarising a file listing and inspecting whole repositories."""
 
-import subprocess
-from pathlib import Path
+import os
 
 import pytest
 
-from lean_explore.extract.discovery import sources
 from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.discovery.sources import (
-    DeclarationSummary,
+    SourceFailure,
     inspect_repository,
-    is_vendored,
-    parse_lean_files,
-    sample_statements,
-    summarise_declarations,
     summarise_tree,
+)
+from tests.extract.discovery.helpers import (
+    LOCAL_RUNNER,
+    fake_worker,
+    git,
+    script_worker,
+    serve,
+    serve_tree,
 )
 
 
-def test_is_vendored():
-    """Dependency and build directories are vendored at any depth."""
-    assert is_vendored(".lake/packages/mathlib/Mathlib/Basic.lean")
-    assert is_vendored("sub/lake-packages/x/X.lean")
-    assert not is_vendored("Project/Lake.lean")
-
-
 def test_summarise_tree():
-    """Lean files are counted outside vendored directories."""
+    """Lean files are counted outside vendored directories, with their layout."""
     paths = [
         "Project.lean",
         "lakefile.lean",
@@ -34,19 +29,36 @@ def test_summarise_tree():
         "Project/Problem_0012.lean",
         "Mathlib/Data/Nat.lean",
         "Mathlib/Mathlib/Extra.lean",
+        "a/b/c/d/Deep.lean",
         ".lake/packages/batteries/Batteries.lean",
         "sub/lean-toolchain",
         "README.md",
     ]
     summary = summarise_tree(paths)
-    assert summary["lean_files"] == 5
+    assert summary["lean_files"] == 6
     assert summary["top_level_sources"] == {
         "Project": 2,
         "Mathlib": 2,
         "Project.lean": 1,
+        "a": 1,
     }
-    assert summary["registered_shares"] == {"mathlib": 0.4}
-    assert summary["numbered_file_share"] == 0.2
+    assert summary["directory_files"] == {
+        "Project": 2,
+        "Mathlib": 2,
+        "Mathlib/Data": 1,
+        "Mathlib/Mathlib": 1,
+        "a": 1,
+        "a/b": 1,
+        "a/b/c": 1,
+    }
+    assert summary["shallow_files"] == [
+        "Project.lean",
+        "Project/Basic.lean",
+        "Project/Problem_0012.lean",
+        "Mathlib/Data/Nat.lean",
+        "Mathlib/Mathlib/Extra.lean",
+    ]
+    assert summary["numbered_file_share"] == round(1 / 6, 3)
     assert summary["nested_toolchains"] == ["sub/lean-toolchain"]
     assert summary["vendored_directories"] == [".lake"]
 
@@ -56,198 +68,159 @@ def test_summarise_tree_without_lean_files():
     summary = summarise_tree(["README.md"])
     assert summary["lean_files"] == 0
     assert summary["numbered_file_share"] == 0.0
-
-
-def _declaration(name, kind="theorem", text="theorem x : True := trivial", **extra):
-    return {
-        "name": name,
-        "kind": kind,
-        "file": extra.pop("file", "A.lean"),
-        "generated": extra.pop("generated", False),
-        "parent": extra.pop("parent", None),
-        "signature_text": extra.pop("signature_text", f"{kind} {name} : True"),
-        "text": text,
-        "doc_text": extra.pop("doc_text", None),
-        "modifiers": extra.pop("modifiers", []),
-        "approximate": False,
-    }
-
-
-def test_summarise_declarations():
-    """Authored declarations, sorries, documents and numbered names are counted."""
-    declarations = [
-        _declaration("A.one", doc_text="/-- doc -/"),
-        _declaration("A.problem_12", text="theorem problem_12 : True := by sorry"),
-        _declaration("A.two", kind="def", text="def two : Nat := 2"),
-        _declaration("A.mk", kind="constructor", generated=True),
-        _declaration("A.field", kind="field", parent=0, file="B.lean"),
-        _declaration("A.hidden", modifiers=["private"], file="B.lean"),
-        _declaration("A.notation", kind="notation"),
-    ]
-    summary = summarise_declarations(declarations, samples=2, sample_characters=50)
-    assert summary["declarations"] == 6
-    assert summary["indexed_declarations"] == 4
-    assert summary["generated_declarations"] == 1
-    assert summary["theorems"] == 3
-    assert summary["sorries"] == 1
-    assert summary["documented"] == 1
-    assert summary["numbered_name_share"] == round(1 / 6, 3)
-    assert summary["max_file_declarations"] == 4
-    assert summary["samples"] == ["theorem A.one : True", "def A.two : True"]
-
-
-def test_sample_statements_truncates_and_skips_children():
-    """Statements are one line, truncated, and never nested declarations."""
-    declarations = [
-        _declaration("A.long", signature_text="theorem long :\n  " + "a ∧ " * 40 + "b"),
-        _declaration("A.child", parent=0),
-    ]
-    sample = sample_statements(declarations, count=5, limit=30)
-    assert len(sample) == 1
-    assert len(sample[0]) == 30 and sample[0].endswith("...")
-    assert "\n" not in sample[0]
-    assert sample_statements([], 3, 30) == []
-
-
-class FakeParser:
-    """A parser that rejects any batch containing ``Bad.lean``."""
-
-    def parse_files(self, paths, root, text):
-        """Return one theorem per file."""
-        if any(path.name == "Bad.lean" for path in paths):
-            raise ValueError("cannot read")
-        return [[_declaration(f"{path.stem}.x", file=path.name)] for path in paths]
-
-
-def test_parse_lean_files_skips_unreadable_files(tmp_path, monkeypatch):
-    """A rejected file is counted, the rest of its chunk is parsed one by one."""
-    for name in ("A.lean", "Bad.lean", "C.lean", "lakefile.lean"):
-        (tmp_path / name).write_text("")
-    monkeypatch.setattr(sources, "_load_parser", FakeParser)
-    summary = DeclarationSummary(samples=5, sample_characters=50)
-    assert parse_lean_files(tmp_path, summary, max_files=2) == 1
-    assert summary.result()["declarations"] == 2
-    assert summary.result()["samples"] == ["theorem A.x : True", "theorem C.x : True"]
-
-
-def test_chunks_bound_files_and_bytes(tmp_path):
-    """Chunks respect both limits, and an oversized file stands alone."""
-    sizes = {"A.lean": 3, "B.lean": 3, "C.lean": 3, "D.lean": 20, "E.lean": 1}
-    paths = []
-    for name, size in sizes.items():
-        path = tmp_path / name
-        path.write_text("x" * size)
-        paths.append(path)
-    chunks = list(sources._chunks(paths, max_files=2, max_bytes=8))
-    assert [[path.name for path in chunk] for chunk in chunks] == [
-        ["A.lean", "B.lean"],
-        ["C.lean"],
-        ["D.lean"],
-        ["E.lean"],
-    ]
-
-
-def _git(directory: Path, *arguments: str) -> str:
-    command = ["git", "-c", "user.name=t", "-c", "user.email=t@example.org", *arguments]
-    return subprocess.run(
-        command, cwd=directory, capture_output=True, text=True, check=True
-    ).stdout.strip()
-
-
-def _serve(repository: Path, object_format: str = "sha1") -> str:
-    """Commit everything in a directory and let local fetches ask for the commit."""
-    _git(repository, "init", "--quiet", f"--object-format={object_format}")
-    _git(repository, "config", "uploadpack.allowAnySHA1InWant", "true")
-    _git(repository, "config", "uploadpack.allowFilter", "true")
-    _git(repository, "add", "--force", ".")
-    _git(repository, "commit", "--quiet", "-m", "initial")
-    return _git(repository, "rev-parse", "HEAD")
-
-
-def test_fetch_tree_reads_sha256_repositories(tmp_path, monkeypatch):
-    """A 64-digit commit is fetched into a SHA-256 clone."""
-    monkeypatch.setattr(sources, "_GIT_SAFETY", ["-c", "core.hooksPath=/dev/null"])
-    repository = tmp_path / "origin"
-    repository.mkdir()
-    (repository / "A.lean").write_text("theorem a : True := trivial\n")
-    revision = _serve(repository, "sha256")
-    assert len(revision) == 64
-    paths = sources.fetch_tree(str(repository), revision, tmp_path / "clone")
-    assert paths == ["A.lean"]
+    assert summary["directory_files"] == {}
 
 
 @pytest.fixture
-def local_repository(tmp_path, monkeypatch) -> tuple[Path, str]:
-    """Create a committed Lean repository that local fetches may read."""
-    monkeypatch.setattr(sources, "_GIT_SAFETY", ["-c", "core.hooksPath=/dev/null"])
-    repository = tmp_path / "origin"
-    (repository / "Project").mkdir(parents=True)
-    (repository / ".lake" / "packages" / "dep").mkdir(parents=True)
-    (repository / "Project.lean").write_text("import Project.Basic\n")
-    (repository / "lakefile.lean").write_text("def build : Nat := 0\n")
-    (repository / "Project" / "Basic.lean").write_text(
-        "/-- One. -/\ntheorem one : 1 = 1 := rfl\n\ndef two : Nat := 2\n"
-        "theorem todo : 2 = 2 := by\n  sorry\n"
+def project(tmp_path):
+    """A committed Lean project with a vendored dependency and hostile entries."""
+    secret = tmp_path / "secret-outside.txt"
+    secret.write_text("theorem leaked_token : True := trivial\n")
+    origin = tmp_path / "origin"
+    (origin / "Project").mkdir(parents=True)
+    (origin / ".lake" / "packages" / "dep").mkdir(parents=True)
+    (origin / "x.lean").mkdir()
+    (origin / "Project.lean").write_text("import Project.Basic\n")
+    (origin / "lakefile.lean").write_text("def build : Nat := 0\n")
+    (origin / "Project" / "Basic.lean").write_text(
+        "theorem one : 1 = 1 := rfl\n\ndef two : Nat := 2\n"
+        "theorem todo : 2 = 2 := by sorry\n"
     )
-    (repository / ".lake" / "packages" / "dep" / "Dep.lean").write_text(
+    (origin / ".lake" / "packages" / "dep" / "Dep.lean").write_text(
         "theorem vendored : True := trivial\n"
     )
-    (repository / "README.md").write_text("Project\n")
-    return repository, _serve(repository)
+    (origin / "x.lean" / "payload.bin").write_bytes(os.urandom(20_000))
+    os.symlink(str(secret), origin / "Evil.lean")
+    (origin / "README.md").write_text("Project\n")
+    address, commit = serve(origin)
+    return address, commit
 
 
-def test_inspect_repository(local_repository, tmp_path):
-    """A local repository is fetched, parsed and deleted."""
-    pytest.importorskip("lean_source_parser")
-    repository, revision = local_repository
-    work = tmp_path / "work" / "clone"
-    summary = inspect_repository(str(repository), revision, work, DiscoverySettings())
-    assert summary["revision"] == revision
+def _inspect(project, tmp_path, settings=None, keep=False, worker=None):
+    address, commit = project
+    return inspect_repository(
+        address,
+        commit,
+        tmp_path / "work" / "clone",
+        settings or DiscoverySettings(),
+        keep=keep,
+        runner=LOCAL_RUNNER,
+        worker_command=worker or fake_worker(tmp_path),
+    )
+
+
+def test_inspect_repository(project, tmp_path):
+    """A repository is fetched, parsed in a child and deleted; links are not read."""
+    summary = _inspect(project, tmp_path)
+    assert summary["revision"] == project[1]
     assert summary["lean_files"] == 2
+    assert summary["top_level_sources"] == {"Project.lean": 1, "Project": 1}
     assert summary["vendored_directories"] == [".lake"]
+    assert summary["skipped_links"] == 1
+    assert summary["declarations"] == 3
+    assert summary["sorries"] == 1
+    assert summary["unreadable_files"] == 0
+    assert not any("leaked_token" in sample for sample in summary["samples"])
+    assert not any("vendored" in sample for sample in summary["samples"])
+    assert summary["source_bytes"] > 0 and summary["fetched_bytes"] > 0
+    assert summary["fetch_seconds"] >= 0 and summary["parse_seconds"] >= 0
+    assert "refused" not in summary
+    assert not (tmp_path / "work" / "clone").exists()
+
+
+def test_kept_clone_holds_only_the_lean_files(project, tmp_path):
+    """Nothing but the listed Lean files is written; git checks nothing out."""
+    _inspect(project, tmp_path, keep=True)
+    clone = tmp_path / "work" / "clone"
+    sources = clone / "sources"
+    files = sorted(
+        path.relative_to(sources).as_posix()
+        for path in sources.rglob("*")
+        if path.is_file()
+    )
+    assert files == ["Project.lean", "Project/Basic.lean"]
+    assert not any(path.is_symlink() for path in clone.rglob("*"))
+    assert sorted(path.name for path in (clone / "repository").iterdir()) == [".git"]
+
+
+def test_real_parser_reads_a_fetched_repository(project, tmp_path):
+    """With the parser installed, the default worker parses the fetched files."""
+    pytest.importorskip("lean_source_parser")
+    address, commit = project
+    summary = inspect_repository(
+        address, commit, tmp_path / "clone", DiscoverySettings(), runner=LOCAL_RUNNER
+    )
     assert summary["declarations"] == 3
     assert summary["indexed_declarations"] == 3
-    assert summary["sorries"] == 1
-    assert summary["documented"] == 1
-    assert summary["unreadable_files"] == 0
-    assert summary["checkout_bytes"] > 0 and summary["fetched_bytes"] > 0
-    assert summary["fetch_seconds"] >= 0 and summary["parse_seconds"] >= 0
-    assert not work.exists()
 
 
-def test_inspect_repository_skips_parsing_large_repositories(
-    local_repository, tmp_path
-):
-    """Repositories over the file limit are listed but not parsed."""
-    repository, revision = local_repository
-    work = tmp_path / "clone"
-    settings = DiscoverySettings(max_lean_files=1)
-    summary = inspect_repository(str(repository), revision, work, settings, keep=True)
-    assert summary["lean_files"] == 2
+@pytest.mark.parametrize(
+    ("limits", "reason"),
+    [
+        ({"max_tree_paths": 3}, "tree-too-large"),
+        ({"max_listing_bytes": 50}, "tree-too-large"),
+        ({"max_lean_files": 1}, "too-many-files"),
+        ({"max_file_bytes": 30}, "file-too-large"),
+        ({"max_source_bytes": 90}, "sources-too-large"),
+    ],
+)
+def test_limits_refuse_the_commit_without_parsing(project, tmp_path, limits, reason):
+    """A repository over a limit gets a refused summary and is never parsed."""
+    worker = script_worker(tmp_path, "never.py", "raise SystemExit(9)\n")
+    summary = _inspect(
+        project, tmp_path, DiscoverySettings(**limits), keep=True, worker=worker
+    )
+    assert summary["refused"] == reason
     assert summary["declarations"] == 0
-    assert work.exists()
+    assert summary["summary_version"]
+    assert not (tmp_path / "work" / "clone" / "sources").exists()
 
 
-def test_inspect_repository_reports_fetch_failure(tmp_path):
-    """A repository that cannot be fetched is recorded with an error."""
-    summary = inspect_repository(
-        str(tmp_path / "missing"), "0" * 40, tmp_path / "clone", DiscoverySettings()
+def test_one_blob_at_many_paths_is_refused(tmp_path):
+    """A small download that would expand on disk is refused before writing."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    git(origin, "init", "--quiet")
+    blob = git(origin, "hash-object", "-w", "--stdin", stdin="-- padding\n" * 20_000)
+    entries = [("100644", "blob", blob, f"F{index}.lean") for index in range(200)]
+    project = serve_tree(origin, entries)
+    settings = DiscoverySettings(max_source_bytes=5_000_000)
+    summary = _inspect(project, tmp_path, settings, keep=True)
+    assert summary["refused"] == "sources-too-large"
+    assert summary["lean_files"] == 200
+    assert not (tmp_path / "work" / "clone" / "sources").exists()
+
+
+def test_fetch_failure_is_raised_not_summarised(tmp_path):
+    """A repository that cannot be fetched raises; there is no summary to store."""
+    missing = (tmp_path / "missing").as_uri()
+    with pytest.raises(SourceFailure) as raised:
+        inspect_repository(
+            missing,
+            "0" * 40,
+            tmp_path / "clone",
+            DiscoverySettings(),
+            runner=LOCAL_RUNNER,
+        )
+    assert raised.value.reason == "fetch-failed"
+    assert not (tmp_path / "clone").exists()
+
+
+def test_shipped_runner_refuses_local_repositories(project, tmp_path):
+    """Without the test runner, a ``file`` address never reaches git."""
+    address, commit = project
+    with pytest.raises(SourceFailure, match="not a GitHub HTTPS address"):
+        inspect_repository(address, commit, tmp_path / "clone", DiscoverySettings())
+
+
+def test_parser_crash_is_a_failure_of_one_repository(project, tmp_path):
+    """A worker that aborts raises a failure and leaves the caller alive."""
+    worker = script_worker(
+        tmp_path,
+        "abort.py",
+        "import os, signal\nos.kill(os.getpid(), signal.SIGABRT)\n",
     )
-    assert summary["error"] == "fetch-failed"
-    assert "fetch" in summary["detail"]
-
-
-def test_inspect_repository_reports_read_failure(
-    local_repository, tmp_path, monkeypatch
-):
-    """A checkout that cannot be read is recorded with an error."""
-
-    def unreadable(directory, summary):
-        raise PermissionError("denied")
-
-    monkeypatch.setattr(sources, "parse_lean_files", unreadable)
-    repository, revision = local_repository
-    summary = inspect_repository(
-        str(repository), revision, tmp_path / "clone", DiscoverySettings()
-    )
-    assert summary["error"] == "read-failed"
+    with pytest.raises(SourceFailure) as raised:
+        _inspect(project, tmp_path, worker=worker)
+    assert raised.value.reason == "parse-crashed"
+    assert not (tmp_path / "work" / "clone").exists()
