@@ -2,6 +2,9 @@
 Description=Build and send a new LeanExplore index version
 Wants=network-online.target
 After=network-online.target
+# Tells a person when the run ended without reporting itself: killed, out of
+# memory, or timed out.
+OnFailure=lean-explore-index-failure@%n.service
 
 [Service]
 Type=oneshot
@@ -10,16 +13,20 @@ Group=lean-index
 EnvironmentFile=/etc/lean-explore/index-build.env
 # Hook for package discovery. A discovery step that writes a registry file can
 # run here, before the build: the build reads the file when it exists and
-# skips it when it does not (see "Registry files" in the README). The leading
-# "-" keeps a failed discovery from stopping the build, which then reads the
-# file the last successful discovery wrote.
+# leaves it out when it does not (see "Registry files" in the README). The
+# leading "-" keeps a failed discovery from stopping the build, which then
+# reads the file the last successful discovery wrote.
 #ExecStartPre=-/srv/lean-explore/engine/.venv/bin/python -m your_discovery_module --output /srv/lean-explore/index-build/discovered.json
 ExecStart=/srv/lean-explore/engine/.venv/bin/python -m lean_explore.extract.daily build /etc/lean-explore/index-build.json
 # 75 means another run holds the lock.
 SuccessExitStatus=75
-TimeoutStartSec=12h
+# A night's run takes minutes to a few hours. The first run, which describes
+# whatever has no description yet, can take more than a day; see "First run"
+# in the README before relying on this limit.
+TimeoutStartSec=36h
 Nice=10
 IOSchedulingClass=idle
+MemoryHigh=24G
 MemoryMax=32G
 NoNewPrivileges=yes
 PrivateTmp=yes

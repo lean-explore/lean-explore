@@ -1,13 +1,31 @@
 [Unit]
 Description=Embed, index and switch to a received LeanExplore index version
+# Tells a person when the run ended without reporting itself: killed, out of
+# memory, or timed out. The run itself reports a version it gives up on.
+OnFailure=lean-explore-index-failure@%n.service
 
 [Service]
 Type=oneshot
-# The user the backend runs as: it owns the index and may run the switch command.
-User=lean-explore
+# The user the backend runs as: it owns the index root, receives the
+# transfers, and may run the switch command.
+User=backend-user
 EnvironmentFile=/etc/lean-explore/index-publish.env
 ExecStart=/srv/lean-explore/engine/.venv/bin/python -m lean_explore.extract.daily publish /etc/lean-explore/index-publish.json
-# 75 means another run holds the lock.
-SuccessExitStatus=75
-TimeoutStartSec=6h
+# 75 means another run holds the lock. 4 means an attempt failed and the
+# next run repeats it; the run reports the version itself when it gives up.
+SuccessExitStatus=75 4
+# Embedding a night's new descriptions takes minutes on a GPU. Embedding
+# every description, as after a change of model or on a CPU, takes many
+# hours: do that by hand (see "First run" in the README) or raise this.
+TimeoutStartSec=24h
 Nice=10
+IOSchedulingClass=idle
+# This host also runs the backend. Building the indices needs memory, and
+# without a limit the kernel may kill the backend to find it: the limit and
+# the score make this run the one that is stopped. Set the limit below what
+# the host can spare beside the backend.
+MemoryHigh=12G
+MemoryMax=16G
+OOMScoreAdjust=500
+NoNewPrivileges=yes
+PrivateTmp=yes
