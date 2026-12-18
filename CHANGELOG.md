@@ -39,6 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   complete.
 - Extraction logs, per package, how many of its declarations another
   package already has.
+- Scheduled index update: `python -m lean_explore.extract.daily build`
+  fetches every package, updates one extraction in place, describes what
+  lacks a description (up to a `max_generated` limit checked before the first
+  request), and writes and sends a version with a manifest; `publish` verifies
+  a received version, reuses the live version's embeddings, builds the
+  indices, switches a `current` link, checks the backend and rolls back on
+  failure. `rollback` and `status` are for operators. systemd units and
+  example settings are in `deploy/daily-index/`.
+- `LEAN_EXPLORE_DATA_DIR` may be a symbolic link; it is resolved once at
+  import, so a running process stays on the version it started with.
 - Search styles: `fusion`, `reranker` (the default, unchanged), `tree`,
   `tree+reranker` and `tree+jev`, chosen per search with a `ranking` argument
   on `SearchEngine.search`, `Service.search`, the MCP search tools, the API
