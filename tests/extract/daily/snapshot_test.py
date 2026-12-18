@@ -30,8 +30,16 @@ def test_snapshot_is_a_whole_copy_without_embeddings(tmp_path):
             "FROM declarations ORDER BY name"
         ).fetchall()
     assert copied == [("A", "About A.", None), ("B", None, None)]
-    assert database_counts(database) == {"declarations": 2, "described": 1}
-    assert database_counts(tmp_path / "copy.db") == {"declarations": 2, "described": 1}
+    assert database_counts(database) == {
+        "declarations": 2,
+        "described": 1,
+        "undescribed": 1,
+    }
+    assert database_counts(tmp_path / "copy.db") == {
+        "declarations": 2,
+        "described": 1,
+        "undescribed": 1,
+    }
 
 
 def test_first_version_is_all_new(tmp_path):

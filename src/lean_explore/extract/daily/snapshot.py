@@ -32,7 +32,7 @@ WHERE new.module IS NOT old.module OR new.docstring IS NOT old.docstring
 _NEWLY_DESCRIBED = """
 SELECT count(*) FROM declarations AS new
 LEFT JOIN previous.declarations AS old ON old.name = new.name
-WHERE new.informalization IS NOT NULL
+WHERE nullif(new.informalization, '') IS NOT NULL
   AND new.informalization IS NOT old.informalization
 """
 
@@ -42,6 +42,17 @@ def read_only_uri(database: Path) -> str:
     return f"{database.resolve().as_uri()}?mode=ro"
 
 
+def _counts(connection: sqlite3.Connection) -> dict[str, int]:
+    total, described = connection.execute(
+        "SELECT count(*), count(nullif(informalization, '')) FROM declarations"
+    ).fetchone()
+    return {
+        "declarations": total,
+        "described": described,
+        "undescribed": total - described,
+    }
+
+
 def database_counts(database: Path) -> dict[str, int]:
     """Count the declarations of a database and those with a description.
 
@@ -49,13 +60,57 @@ def database_counts(database: Path) -> dict[str, int]:
         database: The database file.
 
     Returns:
-        ``declarations`` and ``described``.
+        ``declarations``, ``described`` and ``undescribed``. An empty
+        description counts as none.
     """
     with closing(sqlite3.connect(read_only_uri(database), uri=True)) as connection:
-        total, described = connection.execute(
-            "SELECT count(*), count(informalization) FROM declarations"
-        ).fetchone()
-    return {"declarations": total, "described": described}
+        return _counts(connection)
+
+
+def describe_database(database: Path, previous: Path | None) -> dict[str, int]:
+    """Count a database and how it differs from the previous version's.
+
+    Every number is read in one transaction, so together they describe one
+    state of the database.
+
+    Args:
+        database: The database to describe.
+        previous: The previous version's database, or None before the first.
+
+    Returns:
+        What ``database_counts`` and ``compare_databases`` return, in one.
+    """
+    with closing(sqlite3.connect(read_only_uri(database), uri=True)) as connection:
+        connection.isolation_level = None
+        if previous is not None:
+            connection.execute(
+                "ATTACH DATABASE ? AS previous", (read_only_uri(previous),)
+            )
+        connection.execute("BEGIN")
+        counts = _counts(connection)
+        return {**counts, **_changes(connection, previous is not None, counts)}
+
+
+def _changes(
+    connection: sqlite3.Connection, has_previous: bool, counts: dict[str, int]
+) -> dict[str, int]:
+    """Count the changes against the attached previous database, if any."""
+    if not has_previous:
+        return {
+            "added": counts["declarations"],
+            "changed": 0,
+            "removed": 0,
+            "newly_described": counts["described"],
+        }
+    queries = {
+        "added": _ADDED,
+        "changed": _CHANGED,
+        "removed": _REMOVED,
+        "newly_described": _NEWLY_DESCRIBED,
+    }
+    return {
+        name: connection.execute(query).fetchone()[0] for name, query in queries.items()
+    }
 
 
 def compare_databases(database: Path, previous: Path | None) -> dict[str, int]:
@@ -72,26 +127,12 @@ def compare_databases(database: Path, previous: Path | None) -> dict[str, int]:
         ``newly_described`` ones, which have a description the previous
         version did not have.
     """
-    if previous is None:
-        counts = database_counts(database)
-        return {
-            "added": counts["declarations"],
-            "changed": 0,
-            "removed": 0,
-            "newly_described": counts["described"],
-        }
-    queries = {
-        "added": _ADDED,
-        "changed": _CHANGED,
-        "removed": _REMOVED,
-        "newly_described": _NEWLY_DESCRIBED,
-    }
     with closing(sqlite3.connect(read_only_uri(database), uri=True)) as connection:
-        connection.execute("ATTACH DATABASE ? AS previous", (read_only_uri(previous),))
-        return {
-            name: connection.execute(query).fetchone()[0]
-            for name, query in queries.items()
-        }
+        if previous is not None:
+            connection.execute(
+                "ATTACH DATABASE ? AS previous", (read_only_uri(previous),)
+            )
+        return _changes(connection, previous is not None, _counts(connection))
 
 
 def snapshot_database(database: Path, destination: Path) -> None:
@@ -104,6 +145,9 @@ def snapshot_database(database: Path, destination: Path) -> None:
     with closing(sqlite3.connect(read_only_uri(database), uri=True)) as connection:
         connection.execute("VACUUM INTO ?", (str(destination),))
     with closing(sqlite3.connect(destination)) as copy:
+        # The build server's record of failed requests is not part of a version.
+        copy.execute("DROP TABLE IF EXISTS description_attempts")
+        copy.commit()
         embedded = copy.execute(
             "SELECT count(*) FROM declarations "
             "WHERE informalization_embedding IS NOT NULL"

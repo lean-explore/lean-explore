@@ -29,7 +29,7 @@ from lean_explore.extract.informalize.pipeline import InformalizationBudgetError
 from lean_explore.extract.lock import ExtractionBusyError, run_lock
 from tests.extract.builders import FakeTextGenerator, describe
 from tests.extract.daily.conftest import DECLARATIONS, at, lean_file, requires_rsync
-from tests.extract.source.fixtures import commit_files, git
+from tests.extract.source.fixtures import commit_files, git, make_repository
 
 pytestmark = pytest.mark.usefixtures("line_parser")
 
@@ -85,6 +85,9 @@ async def test_first_build_makes_a_version_with_a_manifest(build_settings, packa
         "changed": 0,
         "removed": 0,
         "newly_described": DECLARATIONS,
+        "undescribed": 0,
+        "sent": DECLARATIONS,
+        "given_up": 0,
     }
     assert set(manifest.files) == {"lean_explore.db"}
     assert verify_files(result.directory, manifest) == []
@@ -126,6 +129,9 @@ async def test_second_build_counts_and_describes_only_what_changed(
         "changed": 1,
         "removed": 0,
         "newly_described": 1,
+        "undescribed": 0,
+        "sent": 2,
+        "given_up": 0,
     }
     before = rows(first.directory / "lean_explore.db")
     after = rows(second.directory / "lean_explore.db")
@@ -267,7 +273,178 @@ async def test_failed_transfer_is_retried_by_the_next_run(
     result = await build(replace(build_settings, transfer=working), 2, model)
 
     assert result.status == "unchanged" and model.requests == []
-    assert (incoming / "lean_explore.db").is_file()
-    assert json.loads((incoming / "manifest.json").read_text())["version"] == FIRST
+    assert (incoming / FIRST / "lean_explore.db").is_file()
+    received = json.loads((incoming / FIRST / "manifest.json").read_text())
+    assert received["version"] == FIRST
     sent = load_state(build_settings.work_directory / "state.json").sent_version
     assert sent == FIRST
+
+
+def described(settings) -> dict[str, bool]:
+    """Say which declarations of the working database have a description."""
+    layout = WorkLayout(settings.work_directory)
+    stored = rows(layout.extraction / "lean_explore.db")
+    return {name: row[1] is not None for name, row in stored.items()}
+
+
+async def test_limit_is_checked_before_a_changed_description_is_cleared(
+    build_settings, package
+):
+    """A night over the limit leaves every description where it was."""
+    await build(build_settings, 1)
+    values = {index: index + 100 for index in range(DECLARATIONS)}
+    commit_files(package, {"Demo.lean": lean_file(values)}, "Change all")
+    capped = replace(build_settings, informalize=InformalizeOptions(max_generated=2))
+
+    for day in (2, 3):
+        with pytest.raises(InformalizationBudgetError, match="5 declarations"):
+            await build(capped, day)
+
+    assert all(described(build_settings).values())
+    state = load_state(build_settings.work_directory / "state.json")
+    assert state.version == FIRST and state.generated == [["2026-12-01", 5]]
+    result = await build(build_settings, 4)
+    assert result.status == "built" and result.counts["changed"] == DECLARATIONS
+    assert all(described(build_settings).values())
+
+
+async def test_limit_over_several_days_counts_what_earlier_runs_sent(
+    build_settings, package
+):
+    """The runs of a window may together send only so much."""
+    windowed = InformalizeOptions(
+        max_generated=None, window_days=3, max_generated_in_window=6
+    )
+    settings = replace(build_settings, informalize=windowed)
+    first = await build(settings, 1)
+    change_package(package)
+
+    with pytest.raises(InformalizationBudgetError) as raised:
+        await build(settings, 3)
+
+    assert first.counts["sent"] == DECLARATIONS
+    assert (raised.value.needed, raised.value.allowed) == (2, 1)
+    assert all(described(settings).values())
+    later = await build(settings, 4)
+    assert later.status == "built" and later.counts["sent"] == 2
+    state = load_state(settings.work_directory / "state.json")
+    assert state.generated == [["2026-12-04", 2]]
+
+
+async def test_partial_outage_holds_the_version_and_stops_asking(build_settings):
+    """Too many undescribed declarations make no version, and cost three tries."""
+    failing = {f"d{index}" for index in range(1, DECLARATIONS)}
+    sent = []
+    for day in (1, 2, 3, 4):
+        model = FakeTextGenerator(empty_for=failing)
+        result = await build(build_settings, day, model)
+        sent.append(result.counts["sent"])
+        assert result.status == "held" and result.version is None
+        assert "4 of 5 declarations lack a description" in result.note
+
+    assert sent == [5, 4, 4, 0] and result.counts["given_up"] == 4
+    assert not (build_settings.work_directory / "builds").exists()
+    assert described(build_settings) == {"d0": True} | dict.fromkeys(failing, False)
+
+    shipped = await build(build_settings, 5, allow_undescribed=True)
+    assert shipped.status == "built" and shipped.counts["undescribed"] == 4
+    assert read_manifest(shipped.directory).counts["given_up"] == 4
+
+    asked_again = FakeTextGenerator()
+    recovered = await build(build_settings, 6, asked_again, retry_descriptions=True)
+    assert sorted(asked_again.order) == sorted(failing)
+    assert recovered.status == "built" and recovered.counts["undescribed"] == 0
+
+
+async def test_few_undescribed_declarations_do_not_hold_a_version(build_settings):
+    """Below the share the settings allow, the version is made."""
+    lenient = InformalizeOptions(max_generated=None, max_undescribed_fraction=0.2)
+    settings = replace(build_settings, informalize=lenient)
+
+    result = await build(settings, 1, FakeTextGenerator(empty_for={"d4"}))
+
+    assert result.status == "built"
+    assert (result.counts["undescribed"], result.counts["described"]) == (1, 4)
+
+
+async def test_total_outage_does_not_stop_source_changes_from_shipping(
+    build_settings, package
+):
+    """A model that answers nothing costs the new descriptions, not the version."""
+    lenient = InformalizeOptions(max_generated=None, max_undescribed_fraction=0.5)
+    settings = replace(build_settings, informalize=lenient)
+    await build(settings, 1)
+    change_package(package)
+    silent = FakeTextGenerator(empty_for={"d3", "extra"})
+
+    second = await build(settings, 2, silent)
+    third = await build(settings, 3, FakeTextGenerator(empty_for={"d3", "extra"}))
+
+    assert second.status == "built" and second.counts["added"] == 1
+    assert (second.counts["undescribed"], second.counts["sent"]) == (2, 2)
+    assert third.status == "unchanged"
+
+
+async def test_changed_source_is_asked_for_again_after_being_given_up(
+    build_settings, package
+):
+    """Giving up is about one text; a new text gets its own attempts."""
+    lenient = InformalizeOptions(
+        max_generated=None, max_undescribed_fraction=1.0, max_attempts=1
+    )
+    settings = replace(build_settings, informalize=lenient)
+    await build(settings, 1, FakeTextGenerator(empty_for={"d3"}))
+    quiet = FakeTextGenerator()
+    await build(settings, 2, quiet, force=True)
+    assert quiet.requests == []
+
+    change_package(package)
+    model = FakeTextGenerator()
+    result = await build(settings, 3, model)
+
+    assert sorted(model.order) == ["d3", "extra"]
+    assert result.counts["undescribed"] == 0 == result.counts["given_up"]
+
+
+async def test_package_that_cannot_be_fetched_is_named_in_the_manifest(
+    build_settings, package, registry_file, tmp_path
+):
+    """One repository that is gone does not stop the build."""
+    other = make_repository(
+        tmp_path / "origins" / "other", {"Other.lean": "def o : Nat := 1\n"}
+    )
+    document = json.loads(registry_file.read_text())
+    document["packages"].append({**document["packages"][0], "name": "other"})
+    document["packages"][1]["repo"] = other.as_uri()
+    registry_file.write_text(json.dumps(document))
+    await build(build_settings, 1)
+    other.rename(tmp_path / "gone")
+    change_package(package)
+
+    result = await build(build_settings, 2)
+
+    details = read_manifest(result.directory).details
+    assert list(details["not_fetched"]) == ["other"] and details["left_out"] == {}
+    assert result.counts["declarations"] == DECLARATIONS + 2
+    assert result.counts["removed"] == 0
+
+    package.rename(tmp_path / "gone-too")
+    with pytest.raises(RuntimeError, match="No package could be fetched"):
+        await build(build_settings, 3)
+
+
+async def test_version_is_named_after_the_start_of_its_run(build_settings):
+    """The name does not depend on how long the build took."""
+    result = await build(build_settings, 1)
+    assert result.version == FIRST
+    assert read_manifest(result.directory).created_at > "2026-12-01T03:00:00"
+
+
+async def test_attempt_records_are_not_part_of_a_version(build_settings):
+    """The build server's bookkeeping stays in the working database."""
+    result = await build(build_settings, 1, allow_undescribed=True)
+    with closing(sqlite3.connect(result.directory / "lean_explore.db")) as connection:
+        tables = {
+            name for (name,) in connection.execute("SELECT name FROM sqlite_master")
+        }
+    assert "description_attempts" not in tables and "declarations" in tables

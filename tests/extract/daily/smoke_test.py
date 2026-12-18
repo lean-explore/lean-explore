@@ -77,6 +77,9 @@ async def test_three_builds_of_a_local_package(build_settings, package):
         "changed": 1,
         "removed": 0,
         "newly_described": 0,
+        "undescribed": 4,
+        "sent": 0,
+        "given_up": 0,
     }
     assert read_manifest(third.directory).packages[0]["commit"] == commit
 

@@ -18,6 +18,9 @@ from lean_explore.extract.daily.versions import VERSION_PATTERN
 MANIFEST_NAME = "manifest.json"
 """File name of the manifest inside a version directory."""
 
+DATABASE_NAME = "lean_explore.db"
+"""File name of the working database and of a version's database."""
+
 MANIFEST_FORMAT_VERSION = 1
 """Value of the manifest's ``format`` field that this module writes and reads."""
 
@@ -33,15 +36,19 @@ class Manifest:
         previous_version: The version this one was built against, if any.
         created_at: ISO 8601 time the build finished.
         packages: For each package: name, repo, ref, commit and licence.
-        counts: Declaration counts of the build: ``declarations`` and
-            ``described`` in all, and ``added``, ``changed``, ``removed`` and
-            ``newly_described`` against the previous version. Publication
-            adds ``vectors`` and ``names``.
+        counts: Declaration counts of the build: ``declarations``,
+            ``described`` and ``undescribed`` in all; ``added``, ``changed``,
+            ``removed`` and ``newly_described`` against the previous
+            version; ``sent``, the declarations the model was asked to
+            describe, and ``given_up``, those it is no longer asked for.
+            Publication adds ``vectors`` and ``names``.
         files: Size and SHA-256 of each file, by path relative to the
             directory.
         stage: ``built`` after the build, ``published`` once embeddings and
             indices were added.
-        details: Anything else worth keeping.
+        details: Anything else worth keeping: the prompt version, the
+            packages that could not be fetched or were left out, and, once
+            published, the embedding model and dimension.
         format: Manifest format version.
     """
 
