@@ -13,15 +13,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   JSON files in place of the built-in list, merging a curated file with one a
   discovery tool writes. `registry/packages.json` reproduces the built-in
   list and `registry/packages.schema.json` describes the format. A registry
-  package is read from its sources and never built. See
-  `docs/extraction-pipeline.md`.
+  package is read from its sources and never built. The first file is read
+  strictly; in a later file a malformed entry is skipped and logged, its
+  repositories must be on an allowed host (`--registry-allowed-hosts`,
+  `github.com` by default), and its entries cannot take the name or a module
+  prefix of a curated or built-in package. See `docs/extraction-pipeline.md`.
 - A package configuration can pin the branch, tag or commit to extract
   (`git_ref`) and name the files to index with path globs (`include`).
-- `extract --update` tells packages apart by the repository in each
-  declaration's source link, so packages without module prefixes, or with
-  modules of the same name, keep their own rows.
-- Extraction logs, per package, how many declarations were skipped because
-  an earlier package already has the name.
+- `extract --update` records which package each declaration was read from,
+  in a new `declaration_packages` table that an existing database gets on
+  its first run. Packages without module prefixes, or with modules of the
+  same name, keep their own rows, and a name that two packages declare stays
+  with the package that has it. Rows stored before the table existed are
+  told apart by module prefix, as before.
+- `extract --update --prune-removed` deletes the declarations and clones of
+  packages that are no longer in the registry, unless that is more than
+  `--prune-max-fraction` of the index or a registry file could not be read.
+  Without the flag they are kept, as before, and the log says how many
+  there are.
+- Fetching several source packages goes on when one of them fails: that
+  package keeps the checkout it had, and `lean/fetch-report.json` says which
+  packages failed and why. Packages are fetched a few at a time
+  (`--fetch-parallel`), each git command has a time limit
+  (`--fetch-timeout`), and a new clone is moved into place only when
+  complete.
+- Extraction logs, per package, how many of its declarations another
+  package already has.
 - Search styles: `fusion`, `reranker` (the default, unchanged), `tree`,
   `tree+reranker` and `tree+jev`, chosen per search with a `ranking` argument
   on `SearchEngine.search`, `Service.search`, the MCP search tools, the API
