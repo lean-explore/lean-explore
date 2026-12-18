@@ -4,12 +4,15 @@ The embedding fixtures import the embeddings module only when used: it needs
 sentence-transformers, which a run of the parser tests alone may not have.
 """
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from lean_explore.config import Config
 from lean_explore.extract import update as update_module
+from lean_explore.extract.packages.config import PackageConfig
+from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from tests.extract.builders import FakeEmbeddingClient
 from tests.extract.update_builders import VERSIONS
 
@@ -29,6 +32,15 @@ def previous_runs(tmp_path, monkeypatch) -> tuple[Path, Path]:
     monkeypatch.setattr(Config, "DATA_DIRECTORY", data_directory)
     monkeypatch.setattr(Config, "CACHE_DIRECTORY", cache_directory)
     return data_directory, cache_directory
+
+
+@pytest.fixture
+def registry() -> Iterator[dict[str, PackageConfig]]:
+    """Give the package registry to a test that replaces it, and restore it."""
+    built_in = dict(PACKAGE_REGISTRY)
+    yield PACKAGE_REGISTRY
+    PACKAGE_REGISTRY.clear()
+    PACKAGE_REGISTRY.update(built_in)
 
 
 @pytest.fixture

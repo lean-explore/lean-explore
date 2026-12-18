@@ -115,6 +115,21 @@ def test_package_files_selects_package_modules(package):
     assert package_files(package, _include_pkg) == [package / "Pkg" / "A.lean"]
 
 
+def test_package_files_leaves_out_links_that_leave_the_checkout(package, tmp_path):
+    """A repository cannot have a file of the machine read as its own."""
+    secret = tmp_path / "secret.lean"
+    secret.write_text("def secret := 1\n", encoding="utf-8")
+    (package / "Pkg" / "Leak.lean").symlink_to(secret)
+    (package / "Pkg" / "Alias.lean").symlink_to(package / "Other" / "B.lean")
+    (package / "Pkg" / "Linked").symlink_to(tmp_path, target_is_directory=True)
+
+    unconfined = package_files(package, _include_pkg)
+    confined = package_files(package, _include_pkg, repository_root=package)
+
+    assert package / "Pkg" / "Leak.lean" in unconfined
+    assert confined == [package / "Pkg" / "A.lean", package / "Pkg" / "Alias.lean"]
+
+
 @pytest.mark.parametrize(
     ("changes", "stored"),
     [

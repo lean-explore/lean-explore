@@ -26,7 +26,6 @@ import logging
 import shutil
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from functools import cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -37,10 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from lean_explore.extract._cache import chunked
 from lean_explore.extract.docgen.parser import extract_all_packages
 from lean_explore.extract.docgen.writer import declaration_values
-from lean_explore.extract.packages.registry import (
-    PACKAGE_REGISTRY,
-    package_of_module,
-)
+from lean_explore.extract.packages.registry import PACKAGE_REGISTRY, package_lookup
 from lean_explore.extract.staleness import clear_stale_descriptions, pages
 from lean_explore.extract.types import Declaration
 from lean_explore.extract.versions import (
@@ -189,14 +185,14 @@ async def _compare(
         parsed: The parsed declarations, by name.
         present: Registry names of the packages that were parsed.
     """
-    package = cache(package_of_module)
+    package = package_lookup()
     changes = _Changes()
     seen: set[str] = set()
     rows = select(DBDeclaration.id, DBDeclaration.name, *_EXTRACTED_COLUMNS)
     async for identifier, name, *stored in pages(session, rows):
         seen.add(name)
         if name not in parsed:
-            if package(stored[0]) in present:
+            if package(stored[0], stored[3]) in present:
                 changes.removed.append(name)
             continue
         values = declaration_values(parsed[name])
@@ -344,6 +340,12 @@ class UpdateRefusedError(RuntimeError):
     """The fetched sources cannot be what the database should be made to match."""
 
 
+def _packages_of(parsed: dict[str, Declaration]) -> set[str | None]:
+    """Return the packages the parsed declarations were read from."""
+    package = package_lookup()
+    return {package(row.module, row.source_link) for row in parsed.values()}
+
+
 def _present_packages(
     versions: dict[str, str], parsed: dict[str, Declaration]
 ) -> set[str]:
@@ -352,11 +354,8 @@ def _present_packages(
     Those are the packages with fetched sources and any other package that
     declarations were extracted from.
     """
-    package = cache(package_of_module)
     present = {name for name in versions if name != PROMPT_KEY}
-    present.update(
-        name for declaration in parsed.values() if (name := package(declaration.module))
-    )
+    present.update(name for name in _packages_of(parsed) if name)
     return present
 
 
@@ -384,11 +383,10 @@ async def _check_sources(
                 f"The sources of {', '.join(missing)}, which {name} depends on, "
                 "are not fetched; fetch them before updating"
             )
-    package = cache(package_of_module)
-    parsed_from = {package(declaration.module) for declaration in parsed.values()}
-    modules = await session.execute(select(DBDeclaration.module).distinct())
-    stored_in = {package(module) for (module,) in modules}
-    empty = sorted((present & stored_in) - parsed_from)
+    package = package_lookup()
+    rows = select(DBDeclaration.id, DBDeclaration.module, DBDeclaration.source_link)
+    stored_in = {package(*row[1:]) async for row in pages(session, rows)}
+    empty = sorted((present & stored_in) - _packages_of(parsed))
     if empty:
         raise UpdateRefusedError(
             f"No declarations were read from {', '.join(empty)}, which the "

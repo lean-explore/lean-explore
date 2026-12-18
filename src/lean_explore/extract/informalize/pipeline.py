@@ -86,13 +86,22 @@ def _package_ranks(packages: Sequence[str]) -> dict[str, int]:
     """Give each selected package its place in the order it was named in.
 
     Raises:
-        ValueError: If a name is not a registered package.
+        ValueError: If a name is not a registered package, or the package
+            has no module prefixes, which are what selects its declarations.
     """
     unknown = [name for name in packages if name not in PACKAGE_REGISTRY]
     if unknown:
         raise ValueError(
             f"Unknown package(s) {', '.join(unknown)}; "
             f"registered: {', '.join(PACKAGE_REGISTRY)}"
+        )
+    unselectable = [
+        name for name in packages if not PACKAGE_REGISTRY[name].module_prefixes
+    ]
+    if unselectable:
+        raise ValueError(
+            f"Package(s) {', '.join(unselectable)} have no module prefixes "
+            "and cannot be selected by name"
         )
     ranks: dict[str, int] = {}
     for name in packages:

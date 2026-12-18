@@ -6,15 +6,19 @@ Covers doc-gen4 output format detection and the end-to-end
 
 import json
 import logging
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from lean_explore.extract.docgen import parser
 from lean_explore.extract.docgen.parser import (
     _detect_docgen_format,
     extract_declarations,
 )
+from lean_explore.extract.packages.config import PackageConfig
+from lean_explore.extract.types import Declaration
 from lean_explore.models import Declaration as DBDeclaration
 from tests.extract.docgen.fixtures import (
     MATHLIB_URL,
@@ -178,3 +182,38 @@ class TestExtractDeclarations:
             await extract_declarations(async_db_engine)
 
         assert await _stored_rows(async_db_engine) == []
+
+
+def test_names_another_package_already_has_are_counted(monkeypatch, caplog, registry):
+    """The log says how many declarations of each package are skipped."""
+
+    def declaration(name: str, module: str) -> Declaration:
+        return Declaration(
+            name=name,
+            module=module,
+            docstring=None,
+            source_text=f"def {name} := 0",
+            source_link=f"https://example.com/{module}",
+            dependencies=None,
+        )
+
+    extracted = {
+        "lean": [declaration("Nat.add", "Init")],
+        "batteries": [declaration("Nat.add", "Batteries"), declaration("b", "B")],
+        "mathlib": [declaration("b", "Mathlib"), declaration("Nat.add", "Mathlib")],
+    }
+    registry.clear()
+    for name in extracted:
+        registry[name] = PackageConfig(name=name, git_url="u", module_prefixes=[])
+    monkeypatch.setattr(
+        parser, "_extract_package", lambda root, name, known: extracted[name]
+    )
+
+    with caplog.at_level(logging.WARNING, logger="lean_explore.extract"):
+        declarations = parser.extract_all_packages(Path("lean"))
+
+    assert len(declarations) == 5
+    assert "[batteries] 1 declarations skipped" in caplog.text
+    assert "[mathlib] 2 declarations skipped" in caplog.text
+    assert "(for example b, Nat.add)" in caplog.text
+    assert "[lean]" not in caplog.text

@@ -145,6 +145,31 @@ def _extract_package(
     return declarations
 
 
+def _log_names_taken(
+    package_name: str, declarations: list[Declaration], known_names: Collection[str]
+) -> None:
+    """Log how many of a package's declarations an earlier package has.
+
+    A declaration name is stored once. When two packages declare one name,
+    the package extracted first keeps it and the other's declaration is
+    skipped where the rows are written.
+
+    Args:
+        package_name: Registry name of the package just extracted.
+        declarations: Its declarations.
+        known_names: Names extracted from the packages before it.
+    """
+    taken = [row.name for row in declarations if row.name in known_names]
+    if taken:
+        logger.warning(
+            "[%s] %d declarations skipped: another package already has the "
+            "name (for example %s)",
+            package_name,
+            len(taken),
+            ", ".join(taken[:3]),
+        )
+
+
 def extract_all_packages(lean_root: Path) -> list[Declaration]:
     """Extract declarations from every package workspace in dependency order.
 
@@ -163,6 +188,7 @@ def extract_all_packages(lean_root: Path) -> list[Declaration]:
     known_names: set[str] = set()
     for package_name in get_extraction_order():
         declarations = _extract_package(lean_root, package_name, known_names)
+        _log_names_taken(package_name, declarations, known_names)
         known_names.update(declaration.name for declaration in declarations)
         all_declarations.extend(declarations)
 

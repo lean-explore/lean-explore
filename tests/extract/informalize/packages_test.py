@@ -3,6 +3,7 @@
 import pytest
 
 from lean_explore.extract.informalize.pipeline import informalize_declarations
+from lean_explore.extract.packages.config import PackageConfig
 from tests.extract.builders import (
     FakeTextGenerator,
     create_database,
@@ -137,3 +138,16 @@ async def test_other_references_are_not_served_from_the_cache(
 
     assert sorted(model.order[asked_before:]) == ["HAdd.hAdd", "User"]
     assert stored["Eq"].informalization is not None
+
+
+async def test_package_without_module_prefixes_cannot_be_selected(
+    tmp_path, previous_runs, model, registry
+):
+    """Its declarations are not told from others by their module."""
+    registry["found"] = PackageConfig(
+        name="found", git_url="https://example.org/f", module_prefixes=[]
+    )
+
+    with pytest.raises(ValueError, match="no module prefixes"):
+        await _informalize(tmp_path, [make_declaration("A")], model, packages=["found"])
+    assert model.order == []
