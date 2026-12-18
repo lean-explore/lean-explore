@@ -1,0 +1,268 @@
+"""Run git on repositories that nobody has vetted.
+
+Every git command on a discovered repository goes through ``GitRunner``. It
+gives git a configuration and an environment of its own, so that nothing the
+user or the machine has configured applies and no credential or API key of the
+calling process is visible to git or to anything git starts:
+
+- no system or user configuration, no credential helper, no prompt;
+- only HTTPS as a transport (and local files when a test asks for them);
+- no hooks, no file system monitor, no submodules, no LFS or other filters, and
+  symbolic links written as plain files;
+- no download that git starts on its own: a missing object is an error;
+- a time limit, and optionally a size limit on a directory, after which the
+  whole process group is killed.
+"""
+
+import contextlib
+import logging
+import os
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
+SAFETY_CONFIGURATION = (
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.symlinks=false",
+    "core.attributesFile=/dev/null",
+    "core.askPass=",
+    "credential.helper=",
+    "protocol.allow=never",
+    "protocol.https.allow=always",
+    "submodule.recurse=false",
+    "fetch.recurseSubmodules=false",
+    "filter.lfs.smudge=",
+    "filter.lfs.clean=",
+    "filter.lfs.process=",
+    "filter.lfs.required=false",
+    "gc.auto=0",
+    "maintenance.auto=false",
+    "advice.detachedHead=false",
+)
+"""Configuration passed with ``-c`` to every command, in this order."""
+
+_INHERITED_VARIABLES = (
+    "PATH",
+    "TMPDIR",
+    "SYSTEMROOT",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+)
+"""The only variables of the calling process that git sees."""
+
+_POLL_SECONDS = 0.2
+_STDERR_CHARACTERS = 300
+
+
+class FetchError(RuntimeError):
+    """A git command that failed or ran out of time."""
+
+
+class SizeLimitExceeded(FetchError):
+    """A git command that was killed because it wrote too much."""
+
+
+def git_environment() -> dict[str, str]:
+    """Build the environment of a git command.
+
+    Returns:
+        A few inherited variables (path, temporary directory, proxy and
+        certificate settings) and the variables that switch off user and system
+        configuration, prompts, LFS downloads and lazy fetches. Nothing else of
+        the calling process is passed on.
+    """
+    environment = {
+        name: os.environ[name] for name in _INHERITED_VARIABLES if name in os.environ
+    }
+    environment.update(
+        HOME=os.devnull,
+        XDG_CONFIG_HOME=os.devnull,
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_SYSTEM=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_ATTR_NOSYSTEM="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_ASKPASS="",
+        GIT_LFS_SKIP_SMUDGE="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_OPTIONAL_LOCKS="0",
+        LC_ALL="C",
+    )
+    return environment
+
+
+def directory_bytes(directory: Path) -> int:
+    """Return the total size of the files below a directory, links not followed."""
+    total = 0
+    for root, _, names in os.walk(directory):
+        for name in names:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(root, name)).st_size
+    return total
+
+
+def _kill(process: subprocess.Popen) -> None:
+    """Kill a running process and everything it started."""
+    # A process that was already waited for has given its identifier back,
+    # and the system may have handed it to an unrelated process group.
+    if process.poll() is not None:
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        if hasattr(os, "killpg"):
+            os.killpg(process.pid, signal.SIGKILL)
+        else:
+            process.kill()
+
+
+@dataclass(frozen=True)
+class GitRunner:
+    """Run git commands with the safety configuration.
+
+    Attributes:
+        timeout_seconds: Time one command may take.
+        allow_file_protocol: Also allow fetching from local repositories. Only
+            tests set this; everything else stays as shipped.
+    """
+
+    timeout_seconds: float = 600.0
+    allow_file_protocol: bool = False
+
+    def command(self, arguments: list[str]) -> list[str]:
+        """Return the full command line of a git command."""
+        configuration = list(SAFETY_CONFIGURATION)
+        if self.allow_file_protocol:
+            configuration.append("protocol.file.allow=always")
+        flags = [part for item in configuration for part in ("-c", item)]
+        return ["git", *flags, *arguments]
+
+    def _start(
+        self, arguments: list[str], directory: Path, **pipes: Any
+    ) -> subprocess.Popen:
+        """Start a git command in a process group of its own."""
+        return subprocess.Popen(
+            self.command(arguments),
+            cwd=directory,
+            env=git_environment(),
+            start_new_session=True,
+            **pipes,
+        )
+
+    def run(
+        self,
+        arguments: list[str],
+        directory: Path,
+        stdin: bytes | None = None,
+        size_limit: tuple[Path, int] | None = None,
+    ) -> bytes:
+        """Run a git command and return its standard output.
+
+        Args:
+            arguments: Arguments after ``git``.
+            directory: Directory to run in.
+            stdin: Bytes for the command's standard input.
+            size_limit: A directory and the most bytes it may hold while the
+                command runs.
+
+        Returns:
+            The command's standard output.
+
+        Raises:
+            SizeLimitExceeded: If the directory grew past its limit.
+            FetchError: If git fails or runs out of time.
+        """
+        process = self._start(
+            arguments,
+            directory,
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        deadline = time.monotonic() + self.timeout_seconds
+        pending = stdin
+        while True:
+            try:
+                output, errors = process.communicate(pending, timeout=_POLL_SECONDS)
+                break
+            except subprocess.TimeoutExpired:
+                pending = None
+                self._enforce(process, arguments, deadline, size_limit)
+        if process.returncode != 0:
+            message = errors.decode("utf-8", "replace").strip()[:_STDERR_CHARACTERS]
+            raise FetchError(f"git {arguments[0]} failed: {message}")
+        # A fast command can finish between two checks of the directory.
+        if size_limit and directory_bytes(size_limit[0]) > size_limit[1]:
+            raise SizeLimitExceeded(
+                f"git {arguments[0]} wrote more than {size_limit[1]} bytes"
+            )
+        return output
+
+    def _enforce(
+        self,
+        process: subprocess.Popen,
+        arguments: list[str],
+        deadline: float,
+        size_limit: tuple[Path, int] | None,
+    ) -> None:
+        """Kill a running command that is over its time or size limit."""
+        error: FetchError | None = None
+        if time.monotonic() > deadline:
+            error = FetchError(f"git {arguments[0]} timed out")
+        elif size_limit and directory_bytes(size_limit[0]) > size_limit[1]:
+            error = SizeLimitExceeded(
+                f"git {arguments[0]} was writing more than {size_limit[1]} bytes"
+            )
+        if error is None:
+            return
+        _kill(process)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.communicate(timeout=5)
+        raise error
+
+    @contextlib.contextmanager
+    def stream(
+        self, arguments: list[str], directory: Path, stdin: Path | None = None
+    ) -> Iterator[subprocess.Popen]:
+        """Start a git command whose output the caller reads as it comes.
+
+        The command is killed when the block ends, so the caller may stop
+        reading at any point, and when the time limit passes.
+
+        Args:
+            arguments: Arguments after ``git``.
+            directory: Directory to run in.
+            stdin: File the command reads as its standard input.
+
+        Yields:
+            The running process; read its ``stdout``.
+        """
+        with contextlib.ExitStack() as stack:
+            source = stack.enter_context(stdin.open("rb")) if stdin else None
+            process = self._start(
+                arguments,
+                directory,
+                stdin=source if source else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            timer = threading.Timer(self.timeout_seconds, _kill, [process])
+            timer.start()
+            try:
+                yield process
+            finally:
+                timer.cancel()
+                _kill(process)
+                if process.stdout:
+                    process.stdout.close()
+                process.wait()
