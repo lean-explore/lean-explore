@@ -98,3 +98,44 @@ def test_pinned_ref_and_globs_change_the_version(change):
     assert versions._read_as(changed) == versions._read_as(
         dataclasses.replace(configuration, **change)
     )
+
+
+def test_every_built_in_package_keeps_the_digest_recorded_before(registry):
+    """An extraction made earlier is not read again because of new settings."""
+    for configuration in PACKAGE_REGISTRY.values():
+        settings = [
+            configuration.git_url,
+            configuration.module_prefixes,
+            configuration.source_subdirectory,
+        ]
+        digest = hashlib.sha256(json.dumps(settings).encode()).hexdigest()[:12]
+        assert versions._read_as(configuration) == digest
+
+
+def test_other_dependencies_change_the_version():
+    """A package given other context files is read again."""
+    configuration = PACKAGE_REGISTRY["flt"]
+    changed = dataclasses.replace(configuration, depends_on=["mathlib", "batteries"])
+    found = dataclasses.replace(configuration, name="found", curated=False)
+    alone = dataclasses.replace(found, depends_on=[])
+
+    assert versions._read_as(changed) != versions._read_as(configuration)
+    assert versions._read_as(found) != versions._read_as(alone)
+
+
+def test_clone_without_a_commit_is_not_fetched(tmp_path):
+    """What a failed fetch left behind has no version."""
+    (tmp_path / "mathlib" / "source").mkdir(parents=True)
+    git(tmp_path / "mathlib" / "source", "init", "-q")
+    fetched = make_repository(tmp_path / "flt" / "source", {"A.lean": "def a := 1\n"})
+
+    found = current_versions(tmp_path)
+
+    assert set(found) == {"flt", PROMPT_KEY}
+    assert found["flt"].startswith(git(fetched, "rev-parse", "HEAD") + " ")
+
+
+def test_clone_that_git_cannot_read_is_incomplete(tmp_path):
+    """A broken clone is not taken for a whole checkout."""
+    (tmp_path / "flt" / "source").mkdir(parents=True)
+    assert incomplete_checkouts(tmp_path, ["flt"]) == ["flt"]

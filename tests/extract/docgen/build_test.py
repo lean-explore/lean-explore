@@ -280,16 +280,18 @@ class TestRunDocGen4:
         )
         monkeypatch.setattr(
             build,
-            "fetch_package_sources",
-            lambda config, root: recorded_run.append(("fetch", config.name, root)),
+            "fetch_sources",
+            lambda configs, root: recorded_run.append(
+                ("fetch", [config.name for config in configs], root)
+            ),
         )
 
         await run_doc_gen4(["mathlib", "flt"])
 
         assert recorded_run == [
+            ("fetch", ["flt"], build.Path("ws")),
             ("setup", "mathlib"),
             ("lake", "mathlib"),
-            ("fetch", "flt", build.Path("ws")),
         ]
 
     async def test_defaults_to_extraction_order(self, recorded_run):
