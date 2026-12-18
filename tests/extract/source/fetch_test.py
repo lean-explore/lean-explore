@@ -104,3 +104,60 @@ def test_fetch_uses_version_strategy_ref(origin, tmp_path, monkeypatch):
 
     assert directory == tmp_path / "lean" / "pkg" / "source"
     assert read_commit(directory) == git(origin, "rev-parse", "v1")
+
+
+def _pinned(origin, git_ref):
+    return PackageConfig(
+        name="pkg", git_url=origin.as_uri(), module_prefixes=["Pkg"], git_ref=git_ref
+    )
+
+
+def test_pinned_ref_takes_the_place_of_the_version_strategy(origin, monkeypatch):
+    """A package that pins a ref is not asked for its branch or newest tag."""
+    monkeypatch.setattr(fetch, "fetch_latest_tag", lambda git_url: "v9")
+    assert package_ref(_pinned(origin, "v1")) == "v1"
+
+
+def test_fetch_at_a_pinned_commit(origin, tmp_path):
+    """A commit is checked out in a new clone and in one that has moved on."""
+    first = git(origin, "rev-parse", "HEAD")
+    second = commit_files(origin, {"Pkg/B.lean": "def b := 2\n"}, "Add B")
+    lean_root = tmp_path / "lean"
+
+    directory = fetch_package_sources(_pinned(origin, first), lean_root)
+    assert read_commit(directory) == first
+    assert not (directory / "Pkg" / "B.lean").exists()
+
+    fetch_package_sources(_pinned(origin, second), lean_root)
+    assert read_commit(directory) == second
+    fetch_package_sources(_pinned(origin, first), lean_root)
+    assert read_commit(directory) == first
+
+
+def test_fetch_at_a_pinned_branch_and_tag(origin, tmp_path):
+    """A pinned branch follows the branch; a pinned tag stays at the tag."""
+    tagged = git(origin, "rev-parse", "v1")
+    git(origin, "branch", "stable")
+    head = commit_files(origin, {"Pkg/B.lean": "def b := 2\n"}, "Add B")
+
+    branch = fetch_package_sources(_pinned(origin, "main"), tmp_path / "a")
+    tag = fetch_package_sources(_pinned(origin, "v1"), tmp_path / "b")
+    stable = fetch_package_sources(_pinned(origin, "stable"), tmp_path / "c")
+
+    assert read_commit(branch) == head
+    assert read_commit(tag) == read_commit(stable) == tagged
+
+
+@pytest.mark.parametrize(
+    ("address", "git_ref"),
+    [("{origin}", "--upload-pack=touch x"), ("--upload-pack=x", "main")],
+)
+def test_option_like_ref_or_address_never_reaches_git(
+    origin, tmp_path, address, git_ref
+):
+    """Neither can be read by git as one of its options."""
+    with pytest.raises(ValueError, match="Refusing"):
+        checkout_sources(
+            address.format(origin=origin.as_uri()), git_ref, tmp_path / "clone"
+        )
+    assert not (tmp_path / "clone").exists()

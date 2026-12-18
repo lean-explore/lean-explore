@@ -7,6 +7,8 @@ extraction method enums for Lean packages to extract.
 from dataclasses import dataclass, field
 from enum import Enum
 
+from lean_explore.extract.packages.globs import matches_any
+
 
 class VersionStrategy(Enum):
     """Strategy for selecting which version of a package to extract."""
@@ -57,10 +59,31 @@ class PackageConfig:
     ``Init``, ``Std`` and ``Lean`` under ``src``.
     """
 
-    def should_include_module(self, module_name: str) -> bool:
-        """Check if a module belongs to this package based on prefixes.
+    include: list[str] = field(default_factory=list)
+    """Path globs, relative to the repository root, of the files to index.
 
-        Uses exact match or prefix + "." to avoid "Lean" matching "LeanSearchClient".
+    Empty means no path filter. When set, a module must match one of them as
+    well as the module prefixes, if any are given, and Lake's ``lakefile`` is
+    never a module of the package.
+    """
+
+    git_ref: str | None = None
+    """Branch, tag or full commit hash to extract.
+
+    None leaves the choice to the version strategy.
+    """
+
+    def module_path(self, module_name: str) -> str:
+        """Return a module's file path relative to the repository root."""
+        directory = self.source_subdirectory.strip("/")
+        relative = module_name.replace(".", "/") + ".lean"
+        return f"{directory}/{relative}" if directory else relative
+
+    def has_module_prefix(self, module_name: str) -> bool:
+        """Check a module against the package's module prefixes.
+
+        A prefix matches exactly or followed by ".", so "Lean" does not match
+        "LeanSearchClient".
 
         Args:
             module_name: Fully qualified module name (e.g., 'Mathlib.Data.List').
@@ -72,3 +95,24 @@ class PackageConfig:
             module_name == prefix or module_name.startswith(prefix + ".")
             for prefix in self.module_prefixes
         )
+
+    def should_include_module(self, module_name: str) -> bool:
+        """Check if a module belongs to this package.
+
+        Without path globs that is decided by the module prefixes. With
+        them, the module's file must match a glob, and a prefix too if the
+        package has any.
+
+        Args:
+            module_name: Fully qualified module name (e.g., 'Mathlib.Data.List').
+
+        Returns:
+            True if the package indexes the module.
+        """
+        if not self.include:
+            return self.has_module_prefix(module_name)
+        if module_name == "lakefile":
+            return False
+        if not matches_any(self.module_path(module_name), self.include):
+            return False
+        return not self.module_prefixes or self.has_module_prefix(module_name)

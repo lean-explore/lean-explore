@@ -1,5 +1,11 @@
 """Tests for what an in-place update is made from."""
 
+import dataclasses
+import hashlib
+import json
+
+import pytest
+
 from lean_explore.extract import versions
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.extract.versions import (
@@ -68,3 +74,27 @@ def test_sparse_checkout_is_incomplete(tmp_path):
 
     assert not (repository / "Pkg" / "B.lean").exists()
     assert incomplete_checkouts(tmp_path, ["flt"]) == ["flt"]
+
+
+def test_default_package_keeps_its_recorded_digest():
+    """A package without globs or a pinned ref is read as it always was."""
+    configuration = PACKAGE_REGISTRY["mathlib"]
+    settings = [configuration.git_url, ["Mathlib"], ""]
+    digest = hashlib.sha256(json.dumps(settings).encode()).hexdigest()[:12]
+
+    assert versions._read_as(configuration) == digest
+
+
+@pytest.mark.parametrize(
+    "change", [{"git_ref": "v4.1.0"}, {"include": ["Mathlib/Data/**"]}]
+)
+def test_pinned_ref_and_globs_change_the_version(change):
+    """A package read at another ref or from other files is read again."""
+    configuration = PACKAGE_REGISTRY["mathlib"]
+
+    changed = dataclasses.replace(configuration, **change)
+
+    assert versions._read_as(changed) != versions._read_as(configuration)
+    assert versions._read_as(changed) == versions._read_as(
+        dataclasses.replace(configuration, **change)
+    )

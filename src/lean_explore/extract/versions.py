@@ -55,13 +55,18 @@ def _read_as(configuration: PackageConfig) -> str:
 
     The address appears in every source link, and the prefixes and the
     subdirectory decide which files are modules, so a change to any of them
-    needs the package read again although its commit is the same.
+    needs the package read again although its commit is the same. So do
+    the path globs and a pinned ref, which only some packages have: they are
+    left out of the digest of a package without them, whose digest is then
+    the one recorded before they existed.
     """
-    settings = [
+    settings: list[object] = [
         configuration.git_url,
         configuration.module_prefixes,
         configuration.source_subdirectory,
     ]
+    if configuration.include or configuration.git_ref:
+        settings += [configuration.include, configuration.git_ref]
     return hashlib.sha256(json.dumps(settings).encode()).hexdigest()[:12]
 
 
