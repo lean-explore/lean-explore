@@ -30,7 +30,7 @@ stored descriptions are still checked against it.
 import json
 import logging
 from collections import Counter
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -339,6 +339,7 @@ async def update_declarations(
     lean_root: Path = Path("lean"),
     index_directory: Path | None = None,
     prune: Prune = Prune(),
+    before_commit: Callable[[AsyncSession], Awaitable[None]] | None = None,
 ) -> UpdateSummary:
     """Bring the database's declarations up to date with the fetched sources.
 
@@ -356,6 +357,9 @@ async def update_declarations(
             fails leaves no indices, never indices for another database.
         prune: Whether to remove the declarations and clones of packages
             that are no longer in the registry.
+        before_commit: Called with the session once everything is written
+            and before it is committed. If it raises, nothing of the update
+            is kept, no index is removed, and the error is passed on.
 
     Returns:
         What the update changed.
@@ -385,6 +389,8 @@ async def update_declarations(
             summary = await _apply(
                 session, declarations, versions, state, refused, prune
             )
+        if before_commit is not None:
+            await before_commit(session)
         if index_directory is not None:
             if summary.outdates_indices:
                 remove_search_indices(index_directory)

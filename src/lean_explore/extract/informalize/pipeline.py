@@ -19,7 +19,7 @@ and sent to the model several per request (see ``generation``).
 """
 
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from pathlib import Path
 
 from sqlalchemy import ColumnElement, and_, case, create_engine, or_, select
@@ -385,6 +385,7 @@ async def informalize_declarations(
     generator: TextGenerator | None = None,
     packages: Sequence[str] = (),
     max_generated: int | None = None,
+    exclude: Collection[str] = (),
 ) -> None:
     """Generate informalizations for declarations missing them.
 
@@ -411,6 +412,8 @@ async def informalize_declarations(
             is checked once the reused descriptions are stored and before
             the first request, so a run that would exceed it sends nothing.
             None sets no limit.
+        exclude: Names of declarations to leave without a description, such
+            as those the model has failed on too often.
 
     Raises:
         ValueError: If the provider or a package is unknown or ``group_size``
@@ -436,6 +439,7 @@ async def informalize_declarations(
 
     async with AsyncSession(search_db_engine, expire_on_commit=False) as session:
         targets = await _load_targets(session, limit, ranks)
+        targets = [target for target in targets if target.name not in exclude]
         if not targets:
             return
         await _ensure_fingerprint_table(session)

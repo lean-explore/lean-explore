@@ -12,7 +12,10 @@ import pytest
 from lean_explore.config import Config
 from lean_explore.extract import update as update_module
 from lean_explore.extract.packages.config import PackageConfig
-from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
+from lean_explore.extract.packages.registry import (
+    PACKAGE_REGISTRY,
+    UNREAD_REGISTRY_FILES,
+)
 from tests.extract.builders import FakeEmbeddingClient
 from tests.extract.update_builders import VERSIONS
 
@@ -38,9 +41,11 @@ def previous_runs(tmp_path, monkeypatch) -> tuple[Path, Path]:
 def registry() -> Iterator[dict[str, PackageConfig]]:
     """Give the package registry to a test that replaces it, and restore it."""
     built_in = dict(PACKAGE_REGISTRY)
+    UNREAD_REGISTRY_FILES.clear()
     yield PACKAGE_REGISTRY
     PACKAGE_REGISTRY.clear()
     PACKAGE_REGISTRY.update(built_in)
+    UNREAD_REGISTRY_FILES.clear()
 
 
 @pytest.fixture
