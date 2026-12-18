@@ -1,92 +1,78 @@
 """Publish a received version on the serving server: embed, index, switch.
 
-One run looks at the incoming directory. If it holds a complete version that
-is not yet published, the run copies it into ``staging``, checks every file
-against the manifest, reuses the embedding of every description the live
-version already embedded, embeds the rest, builds the search indices, checks
-them, and makes the version live by moving it into ``versions`` and
-switching the ``current`` link. It then runs the switch command, which makes
-the backend load ``current``, and waits for the health URL. If either fails,
-``current`` goes back to the version that was live and the switch command
-runs again.
+One run looks at the incoming directory, where each received version has a
+directory of its name. If the newest complete one is not yet published, the
+run copies it into ``staging``, checks every file against the manifest and
+the database against the live version, reuses the embedding of every
+description the live version embedded with the same model, embeds the rest,
+builds the search indices, loads them as the backend does, and makes the
+version live (see ``switching``).
+
+A journal records how far a publication got (see ``journal``). A run that
+finds one left by a run that died undoes it first. Every attempt on a
+version is counted; a version that fails for good, or too often, is marked
+and left alone until a person runs ``publish --retry``, and a person is told
+once.
 """
 
-import json
 import logging
-import math
 import shutil
-import sqlite3
-import struct
-import subprocess
-import time
-import urllib.request
-from collections.abc import Callable
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
-from sqlalchemy.ext.asyncio import create_async_engine
-
+from lean_explore.extract.daily.checks import (
+    DATABASE_NAME,
+    PublishError,
+    check_indices,
+    check_received,
+)
+from lean_explore.extract.daily.journal import (
+    Journal,
+    advance,
+    clear_journal,
+    count_attempt,
+    failure_marker,
+    forget_attempts,
+    manifest_key,
+    mark_failed,
+    read_journal,
+)
 from lean_explore.extract.daily.manifest import (
+    MANIFEST_NAME,
     Manifest,
     read_manifest,
     verify_files,
     write_manifest,
 )
 from lean_explore.extract.daily.settings import PublishSettings
-from lean_explore.extract.daily.snapshot import database_counts, read_only_uri
+from lean_explore.extract.daily.staging import (
+    EMBEDDING_DETAIL,
+    carry_forward,
+    embed_and_index,
+    stage_received,
+)
+from lean_explore.extract.daily.switching import (
+    PublishOptions,
+    go_back,
+    go_live,
+    probe_before_switch,
+)
 from lean_explore.extract.daily.versions import (
     STAGING_DIRECTORY,
+    VERSION_PATTERN,
     Switch,
     current_version,
+    looks_like_index_root,
     previous_version,
     prune,
-    publish,
-    undo_publish,
     version_directory,
-)
-from lean_explore.extract.embeddings import generate_embeddings
-from lean_explore.extract.index import (
-    build_bm25_indices,
-    build_embedding_view,
-    build_faiss_indices,
-    build_text_index,
+    withdraw,
 )
 from lean_explore.extract.lock import run_lock
-from lean_explore.extract.resolve import database_url_for
-from lean_explore.extract.update import TEXT_INDEX
-from lean_explore.search.indexes import SearchIndexes
 
 logger = logging.getLogger(__name__)
 
-DATABASE_NAME = "lean_explore.db"
-"""File name of a version's database."""
-
-FAILED_DIRECTORY = "failed"
-"""Directory of the index root that marks versions whose publication failed."""
-
-SWITCH_TIMEOUT_SECONDS = 300
-"""Longest the switch command may run."""
-
-_EMBEDDED = "informalization_embedding IS NOT NULL"
-
-
-class PublishError(RuntimeError):
-    """A received version could not be published."""
-
-
-@dataclass(frozen=True)
-class PublishOptions:
-    """How one publish run behaves.
-
-    Attributes:
-        retry: Publish a version whose publication failed before.
-        health_check: Called with the health URL and timeout after a switch;
-            defaults to polling the URL.
-    """
-
-    retry: bool = False
-    health_check: Callable[[str, int], None] | None = None
+__all__ = ["PublishError", "PublishOptions", "PublishResult", "run_publish"]
 
 
 @dataclass
@@ -106,261 +92,198 @@ class PublishResult:
     counts: dict[str, int] | None = None
 
 
-def stage_received(incoming: Path, root: Path, manifest: Manifest) -> Path:
-    """Copy the files a received version lists into a fresh staging directory.
+def received_versions(incoming: Path) -> list[Path]:
+    """Return the complete received versions, oldest first.
 
-    The incoming copy stays, as the basis of the next transfer. A file in
-    the incoming directory that the manifest does not list is not part of
-    the version and is left there.
-
-    Args:
-        incoming: The directory the version was received in.
-        root: The index root.
-        manifest: The received manifest.
-
-    Returns:
-        The staging directory, named after the version.
+    A version is complete when its directory has a manifest, which the
+    build server sends last.
     """
-    staging = root / STAGING_DIRECTORY / manifest.version
-    shutil.rmtree(root / STAGING_DIRECTORY, ignore_errors=True)
-    staging.mkdir(parents=True)
-    for relative in manifest.files:
-        source = incoming / relative
-        if source.is_file():
-            (staging / relative).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, staging / relative)
-    return staging
-
-
-def _scalar(database: Path, query: str) -> object:
-    """Return the first value of the first row of a query, or None."""
-    with closing(sqlite3.connect(read_only_uri(database), uri=True)) as connection:
-        row = connection.execute(query).fetchone()
-    return None if row is None else row[0]
-
-
-def _check_vector_search(indexes: SearchIndexes, database: Path) -> None:
-    """Look one stored embedding up in the FAISS index, which must find it.
-
-    Raises:
-        PublishError: If the best match is not as close as the vector is to
-            itself.
-    """
-    stored = _scalar(
-        database,
-        "SELECT informalization_embedding FROM declarations "
-        f"WHERE {_EMBEDDED} ORDER BY id LIMIT 1",
+    if not incoming.is_dir():
+        return []
+    return sorted(
+        entry
+        for entry in incoming.iterdir()
+        if VERSION_PATTERN.fullmatch(entry.name)
+        and entry.is_dir()
+        and not entry.is_symlink()
+        and (entry / MANIFEST_NAME).is_file()
     )
-    if not isinstance(stored, bytes):
-        return
-    sample = list(struct.unpack(f"{len(stored) // 4}f", stored))
-    # Probing every list, the stored vector scores its own norm against
-    # itself, so the best score can only be lower if the index lost it.
-    found = indexes.semantic_candidates(sample, 1)
-    norm = math.sqrt(sum(value * value for value in sample))
-    if not found or max(found.values()) < 0.999 * norm:
-        raise PublishError("FAISS does not find a stored vector")
 
 
-def check_indices(directory: Path) -> dict[str, int]:
-    """Check that a version's indices cover its database and answer a query.
-
-    Args:
-        directory: The version directory, with the database and the indices.
-
-    Returns:
-        The number of vectors and of names indexed.
+def reconcile(settings: PublishSettings, options: PublishOptions) -> None:
+    """Undo a publication that an earlier run did not finish.
 
     Raises:
-        PublishError: If an index is missing, short or does not find a
-            stored vector.
-    """
-    database = directory / DATABASE_NAME
-    try:
-        indexes = SearchIndexes(directory, faiss_nprobe=0)
-    except FileNotFoundError as error:
-        raise PublishError(f"An index was not built: {error}") from error
-    if not (directory / TEXT_INDEX).is_dir():
-        raise PublishError("The text index was not built")
-    expected = _scalar(database, f"SELECT count(*) FROM declarations WHERE {_EMBEDDED}")
-    if indexes.faiss_index.ntotal != expected or len(indexes.faiss_id_map) != expected:
-        raise PublishError(
-            f"FAISS holds {indexes.faiss_index.ntotal} vectors, not {expected}"
-        )
-    names = len(json.loads(indexes.bm25_ids_map_path.read_text()))
-    if names != database_counts(database)["declarations"]:
-        raise PublishError(f"BM25 indexes {names} names, not every declaration")
-    _check_vector_search(indexes, database)
-    return {"vectors": indexes.faiss_index.ntotal, "names": names}
-
-
-async def embed_and_index(
-    staging: Path, settings: PublishSettings, live_database: Path | None
-) -> None:
-    """Add embeddings to a staged database and build its search indices.
-
-    The indices are those the extraction pipeline's index step builds: FAISS
-    over the embeddings, BM25 over the names, the text index, and the
-    additional embedding view when its environment variable asks for one.
-
-    Args:
-        staging: The staged version directory.
-        settings: Publish settings.
-        live_database: The live version's database, whose embeddings are
-            reused, or None to embed every description.
-    """
-    engine = create_async_engine(database_url_for(staging))
-    try:
-        await generate_embeddings(
-            engine,
-            model_name=settings.resolved_embedding_model,
-            batch_size=settings.embedding_batch_size,
-            max_seq_length=settings.embedding_max_seq_length,
-            devices=settings.embedding_devices,
-            cache_databases=[live_database] if live_database else [],
-        )
-        await build_faiss_indices(engine, output_directory=staging)
-        await build_bm25_indices(engine, output_directory=staging)
-        await build_text_index(engine, output_directory=staging)
-        await build_embedding_view(engine, output_directory=staging)
-    finally:
-        await engine.dispose()
-
-
-def wait_until_healthy(url: str, timeout_seconds: int) -> None:
-    """Poll a URL until it answers 200.
-
-    Args:
-        url: The health URL.
-        timeout_seconds: How long to keep trying.
-
-    Raises:
-        PublishError: If it does not answer 200 within the timeout.
-    """
-    deadline = time.monotonic() + timeout_seconds
-    last_error: Exception | None = None
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(url, timeout=60) as response:
-                if response.status == 200:
-                    return
-        except Exception as error:  # Any failure means not ready yet.
-            last_error = error
-        time.sleep(5)
-    raise PublishError(f"{url} did not answer within {timeout_seconds} s: {last_error}")
-
-
-def run_switch_command(command: list[str] | None) -> None:
-    """Make the backend load the ``current`` version.
-
-    Args:
-        command: The command, as an argument list, or None.
-
-    Raises:
-        PublishError: If the command fails.
-    """
-    if not command:
-        logger.warning(
-            "No switch command is set; the backend loads the new version "
-            "when it next restarts"
-        )
-        return
-    try:
-        subprocess.run(command, check=True, timeout=SWITCH_TIMEOUT_SECONDS)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise PublishError(f"Switch command failed: {error}") from error
-
-
-def switch_or_roll_back(
-    settings: PublishSettings, staging: Path, options: PublishOptions
-) -> Switch:
-    """Make a staged version live, and go back if the backend does not serve it.
-
-    Args:
-        settings: Publish settings.
-        staging: The completed version directory.
-        options: Run options.
-
-    Returns:
-        The switch that was made.
-
-    Raises:
-        PublishError: After going back, if the backend failed on the new
-            version.
+        PublishError: If that run had moved the links, and so perhaps
+            restarted the backend on the version. The version is marked as
+            failed and the error, which is final, says where things stand.
     """
     root = settings.index_root
-    previous = previous_version(root)
-    switch = publish(root, staging)
+    journal = read_journal(root)
+    if journal is None:
+        shutil.rmtree(root / STAGING_DIRECTORY, ignore_errors=True)
+        return
+    if journal.reached("healthy"):
+        clear_journal(root)
+        return
+    version, step = journal.version, journal.step
+    told = journal.reached("linked") or current_version(root) == version
+    if not told:
+        withdraw(root, version, journal.before, journal.previous)
+        shutil.rmtree(root / STAGING_DIRECTORY, ignore_errors=True)
+        clear_journal(root)
+        logger.warning("Undid a publication of %s interrupted at %s", version, step)
+        return
+    outcome = go_back(settings, options, journal)
+    reason = f"A publication of {version} was interrupted at step {step}. {outcome}"
+    mark_failed(root, version, reason)
+    raise PublishError(reason, final=True)
+
+
+def _read_received(root: Path, received: Path) -> Manifest | None:
+    """Read a received manifest; one that cannot be read is reported once.
+
+    Raises:
+        PublishError: The first time a malformed manifest is seen. It is
+            marked by its content, and later runs return None for it.
+    """
     try:
-        run_switch_command(settings.switch_command)
-        if settings.health_url:
-            check = options.health_check or wait_until_healthy
-            check(settings.health_url, settings.health_timeout_seconds)
-    except PublishError as error:
-        undo_publish(root, switch, previous)
-        if switch.before is not None:
-            run_switch_command(settings.switch_command)
-        raise PublishError(f"Rolled back to {switch.before}: {error}") from error
-    return switch
+        manifest = read_manifest(received)
+        if manifest.version != received.name:
+            raise ValueError(
+                f"it names version {manifest.version} in directory {received.name}"
+            )
+        return manifest
+    except (ValueError, OSError) as error:
+        key = manifest_key(received / MANIFEST_NAME)
+        if failure_marker(root, key).exists():
+            logger.info("Leaving the malformed manifest in %s alone", received)
+            return None
+        reason = f"The manifest in {received} cannot be used: {error}"
+        mark_failed(root, key, reason)
+        raise PublishError(reason, final=True) from error
 
 
-def failure_marker(root: Path, version: str) -> Path:
-    """Return the file that marks a version whose publication failed."""
-    return root / FAILED_DIRECTORY / version
-
-
-def _received_version(settings: PublishSettings, retry: bool) -> Manifest | None:
-    """Return the manifest of a received version that still needs publishing."""
-    root = settings.index_root
-    try:
-        manifest = read_manifest(settings.incoming)
-    except FileNotFoundError:
-        return None
-    if version_directory(root, manifest.version).exists():
-        return None
-    marker = failure_marker(root, manifest.version)
+def _wanted(root: Path, manifest: Manifest, retry: bool) -> bool:
+    """Tell whether a received version still needs publishing."""
+    version = manifest.version
+    if version_directory(root, version).exists():
+        return False
+    live = current_version(root)
+    if live is not None and version < live:
+        logger.info("Received version %s is older than the live %s", version, live)
+        return False
+    marker = failure_marker(root, version)
     if marker.exists() and not retry:
-        logger.info(
-            "Version %s failed before; publish --retry to try again", manifest.version
-        )
-        return None
-    return manifest
+        logger.info("Version %s failed before; publish --retry to try again", version)
+        return False
+    if marker.exists():
+        marker.unlink()
+        forget_attempts(root)
+    return True
 
 
 async def _publish_received(
-    settings: PublishSettings, options: PublishOptions, manifest: Manifest
+    settings: PublishSettings,
+    options: PublishOptions,
+    received: Path,
+    manifest: Manifest,
 ) -> PublishResult:
     """Stage, verify, embed, index and switch to one received version."""
     root = settings.index_root
-    live = current_version(root)
-    live_database = None
-    if live is not None and settings.reuse_embeddings:
-        live_database = version_directory(root, live) / DATABASE_NAME
+    before = current_version(root)
+    journal = Journal(manifest.version, before, previous_version(root))
+    journal = advance(root, journal, "intent")
+    probe_before_switch(settings, options)
+    live = None if before is None else version_directory(root, before)
     # The staged copy is what gets verified, so a transfer that starts while
     # it is being copied makes the checksums fail instead of mixing versions.
-    staging = stage_received(settings.incoming, root, manifest)
+    staging = stage_received(received, root, manifest)
     problems = verify_files(staging, manifest)
     if problems:
         raise PublishError(
             f"Version {manifest.version} is damaged: {'; '.join(problems)}"
         )
-    await embed_and_index(staging, settings, live_database)
-    manifest.counts.update(check_indices(staging))
+    live_database = None if live is None else live / DATABASE_NAME
+    check_received(
+        staging, manifest, live_database, settings.max_shrink_fraction, options.force
+    )
+    carry_forward(staging, live, settings.carry_forward)
+    journal = advance(root, journal, "staged")
+    manifest.details[EMBEDDING_DETAIL] = await embed_and_index(staging, settings, live)
+    manifest.counts.update(check_indices(staging, settings.require_embedding_view))
     manifest.stage = "published"
     write_manifest(staging, manifest)
-    switch = switch_or_roll_back(settings, staging, options)
-    prune(root, settings.keep_versions)
+    journal = advance(root, journal, "indexed")
+    switch = go_live(settings, options, staging, journal)
+    clear_journal(root)
+    shutil.rmtree(root / STAGING_DIRECTORY, ignore_errors=True)
+    forget_attempts(root)
     return PublishResult("published", manifest.version, switch, manifest.counts)
+
+
+def _clean_up(settings: PublishSettings, published: str) -> None:
+    """Delete old versions and the received copies that are no longer needed.
+
+    A failure here is logged: the version is live and healthy, and what is
+    left behind is deleted by a later run.
+    """
+    try:
+        prune(settings.index_root, settings.keep_versions)
+        for received in received_versions(settings.incoming):
+            if received.name < published:
+                shutil.rmtree(received)
+    except OSError as error:
+        logger.error("Could not delete old versions: %s", error)
+
+
+def _give_up(root: Path, version: str, reason: str, cause: Exception | None) -> None:
+    """Mark a version as failed and raise the final error for it."""
+    mark_failed(root, version, reason)
+    raise PublishError(reason, final=True) from cause
+
+
+async def _attempt(
+    settings: PublishSettings,
+    options: PublishOptions,
+    received: Path,
+    manifest: Manifest,
+) -> PublishResult:
+    """Count an attempt on a version and make it; mark the version when done for.
+
+    Raises:
+        PublishError: Final if the version is now marked as failed.
+    """
+    root, version, limit = settings.index_root, manifest.version, settings.max_attempts
+    made = count_attempt(root, version)
+    if made > limit:
+        reason = (
+            f"Version {version} was not published in {limit} attempts, each of "
+            "which ended without a result (killed, out of memory or timed out?)"
+        )
+        _give_up(root, version, reason, None)
+    try:
+        return await _publish_received(settings, options, received, manifest)
+    except Exception as error:
+        journal = read_journal(root)
+        if journal is not None:
+            # Whatever the failed attempt left in place is taken back; after
+            # a failed switch that is already done and the journal is gone.
+            withdraw(root, version, journal.before, journal.previous)
+            clear_journal(root)
+        shutil.rmtree(root / STAGING_DIRECTORY, ignore_errors=True)
+        if getattr(error, "final", False) or made >= limit:
+            _give_up(root, version, f"{error} (attempt {made} of {limit})", error)
+        raise PublishError(
+            f"Attempt {made} of {limit} on version {version} failed and will "
+            f"be repeated: {error}"
+        ) from error
 
 
 async def run_publish(
     settings: PublishSettings, options: PublishOptions
 ) -> PublishResult:
     """Run the publish stage once.
-
-    A version whose publication failed is marked and left alone by later
-    runs until one is started with ``retry``, so a timer does not repeat the
-    same failure.
 
     Args:
         settings: Publish settings.
@@ -371,19 +294,25 @@ async def run_publish(
 
     Raises:
         ExtractionBusyError: If another publish run is in progress.
-        ValueError: If the received manifest is malformed.
-        PublishError: If the received files do not match their manifest, the
-            indices fail their check, or the backend fails on the new version.
+        PublishError: If a version could not be published. With ``final``
+            set, the version is marked as failed and later runs leave it
+            alone; otherwise the next run tries again.
     """
     root = settings.index_root
     with run_lock(root, "index publish"):
-        manifest = _received_version(settings, options.retry)
-        if manifest is None:
+        if looks_like_index_root(settings.incoming):
+            raise PublishError(
+                f"{settings.incoming} holds published versions; it cannot be "
+                "the incoming directory",
+                final=True,
+            )
+        reconcile(settings, options)
+        received = received_versions(settings.incoming)
+        if not received:
             return PublishResult("nothing")
-        try:
-            return await _publish_received(settings, options, manifest)
-        except Exception as error:
-            marker = failure_marker(root, manifest.version)
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.write_text(f"{error}\n", encoding="utf-8")
-            raise
+        manifest = _read_received(root, received[-1])
+        if manifest is None or not _wanted(root, manifest, options.retry):
+            return PublishResult("nothing")
+        result = await _attempt(settings, options, received[-1], manifest)
+        _clean_up(settings, manifest.version)
+        return result

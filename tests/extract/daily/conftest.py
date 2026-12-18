@@ -10,13 +10,20 @@ so most build tests read the package with ``read_definition_lines`` instead;
 import json
 import re
 import shutil
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from lean_explore.extract import update as update_module
-from lean_explore.extract.daily.settings import BuildSettings, InformalizeOptions
+from lean_explore.extract.daily import publish as publish_module
+from lean_explore.extract.daily import staging as staging_module
+from lean_explore.extract.daily.settings import (
+    BuildSettings,
+    InformalizeOptions,
+    PublishSettings,
+)
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.extract.packages.workspace import get_extraction_order
 from lean_explore.extract.source.fetch import read_commit, source_directory
@@ -67,6 +74,7 @@ def read_definition_lines(lean_root: Path) -> list[Declaration]:
                             source_text=line,
                             source_link=f"{base}{relative}#L{number}-L{number}",
                             dependencies=None,
+                            package=name,
                         )
                     )
     return declarations
@@ -103,3 +111,34 @@ def build_settings(tmp_path, registry_file, registry, previous_runs) -> BuildSet
         allow_file_urls=True,
         informalize=InformalizeOptions(max_generated=None),
     )
+
+
+@pytest.fixture
+def settings(tmp_path) -> PublishSettings:
+    """Publish settings whose switch command records each call."""
+    calls = tmp_path / "switches.log"
+    command = [sys.executable, "-c", f"open({str(calls)!r}, 'a').write('x')"]
+    return PublishSettings(
+        index_root=tmp_path / "index",
+        embedding_model="model-a",
+        switch_command=command,
+        health_url="http://backend.invalid/health",
+    )
+
+
+@pytest.fixture
+def indexed(monkeypatch) -> list[Path | None]:
+    """Replace the embedding and index step; record the database it may reuse."""
+    reused: list[Path | None] = []
+
+    async def embed_and_index(staging, settings, live):
+        reused.append(staging_module.reusable_database(settings, live))
+        (staging / "indexed").write_text("yes")
+        return staging_module.embedding_record(staging / "lean_explore.db", settings)
+
+    def check_indices(staging, require_view=False):
+        return {"names": 2}
+
+    monkeypatch.setattr(publish_module, "embed_and_index", embed_and_index)
+    monkeypatch.setattr(publish_module, "check_indices", check_indices)
+    return reused
