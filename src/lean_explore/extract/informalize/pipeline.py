@@ -59,6 +59,7 @@ from lean_explore.models import (
 from lean_explore.util.text_generation import TextGenerator, create_text_generator
 
 __all__ = [
+    "InformalizationBudgetError",
     "InformalizationResult",
     "Target",
     "informalize_declarations",
@@ -72,6 +73,25 @@ DEFAULT_GROUP_SIZE = 8
 Eight to sixteen measured as accurate as one per request with a model that
 follows the output format, at a fraction of the cost.
 """
+
+
+class InformalizationBudgetError(RuntimeError):
+    """More declarations need a description than a run may send to the model.
+
+    Attributes:
+        needed: Declarations that need a request.
+        allowed: Most declarations the run may send.
+    """
+
+    def __init__(self, needed: int, allowed: int) -> None:
+        """Record the two counts and say what to do about them."""
+        self.needed = needed
+        self.allowed = allowed
+        super().__init__(
+            f"{needed} declarations need a description, more than the "
+            f"{allowed} this run may send to the model; nothing was sent. "
+            "Raise the limit to describe them"
+        )
 
 
 async def _ensure_fingerprint_table(session: AsyncSession) -> None:
@@ -364,6 +384,7 @@ async def informalize_declarations(
     limit: int | None = None,
     generator: TextGenerator | None = None,
     packages: Sequence[str] = (),
+    max_generated: int | None = None,
 ) -> None:
     """Generate informalizations for declarations missing them.
 
@@ -386,10 +407,16 @@ async def informalize_declarations(
             that is repeated, for a failure or for names missing from an
             answer, can follow requests of a later package. Empty describes
             every declaration.
+        max_generated: Most declarations that may be sent to the model. It
+            is checked once the reused descriptions are stored and before
+            the first request, so a run that would exceed it sends nothing.
+            None sets no limit.
 
     Raises:
         ValueError: If the provider or a package is unknown or ``group_size``
             is not positive.
+        InformalizationBudgetError: If more declarations need a request than
+            ``max_generated`` allows.
         RuntimeError: If the provider cannot be set up, rejects the requests
             for a reason no retry can fix, or describes none of the
             declarations.
@@ -415,6 +442,8 @@ async def informalize_declarations(
         remaining = await _apply_cache_phase(
             session, targets, cache, commit_batch_size, ranks
         )
+        if max_generated is not None and len(remaining) > max_generated:
+            raise InformalizationBudgetError(len(remaining), max_generated)
         if remaining:
             own = generator is None
             if generator is None:

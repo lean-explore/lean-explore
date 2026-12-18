@@ -11,6 +11,10 @@ advisory:
   must not have another run check out a different commit under it.
 - The embeddings of an extraction, while they are generated. Two runs, each
   with its own model, would otherwise store embeddings of two sizes.
+
+A scheduled run, such as a daily index build, also holds the directory it
+works in from start to end, so that a run started while the last one is
+still going does nothing.
 """
 
 import logging
@@ -25,6 +29,9 @@ LOCK_FILENAME = ".lock"
 
 EMBEDDINGS_LOCK_FILENAME = ".embeddings.lock"
 """Name of the file locked while an extraction's embeddings are generated."""
+
+RUN_LOCK_FILENAME = ".run.lock"
+"""Name of the file a scheduled run locks in the directory it works in."""
 
 
 class ExtractionBusyError(RuntimeError):
@@ -117,4 +124,28 @@ def sources_lock(lean_root: Path) -> Iterator[None]:
         "wait for it to finish or stop it first"
     )
     with _directory_lock(lean_root, True, busy):
+        yield
+
+
+@contextmanager
+def run_lock(directory: Path, run: str) -> Iterator[None]:
+    """Hold a directory for one scheduled run, so that two never overlap.
+
+    The kernel drops the lock with the process, so a run that crashes
+    leaves nothing behind that would stop the next one.
+
+    Args:
+        directory: Directory the run works in; it is created if it does not
+            exist.
+        run: What the run is, for the message, such as ``index build``.
+
+    Yields:
+        Nothing; the lock is held inside the ``with`` block.
+
+    Raises:
+        ExtractionBusyError: If another such run holds the directory.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    busy = f"Another {run} is running in {directory}; this one does nothing"
+    with _directory_lock(directory, True, busy, RUN_LOCK_FILENAME):
         yield

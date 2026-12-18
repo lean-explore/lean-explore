@@ -413,6 +413,7 @@ async def generate_embeddings(
     max_seq_length: int = 512,
     embedding_server_url: str | None = None,
     devices: Sequence[str] = (),
+    cache_databases: Sequence[Path] | None = None,
 ) -> None:
     """Generate embeddings for all declarations.
 
@@ -430,6 +431,9 @@ async def generate_embeddings(
         devices: Devices to load the model on, each taking batches in turn:
             names such as ``"cuda:0"``, or ``("all",)`` for every visible CUDA
             device. By default one device is selected automatically.
+        cache_databases: The databases to copy embeddings of the same text
+            from, in place of every database found under the data and cache
+            directories. Empty copies none.
 
     Raises:
         ValueError: If the settings are invalid, the model reports no size or
@@ -438,7 +442,9 @@ async def generate_embeddings(
     """
     _check_settings(embedding_server_url, devices, batch_size)
     logger.info("Discovering existing databases for embedding cache...")
-    caches = _load_embedding_caches(discover_database_files())
+    if cache_databases is None:
+        cache_databases = discover_database_files()
+    caches = _load_embedding_caches(list(cache_databases))
 
     async with AsyncSession(engine, expire_on_commit=False) as session:
         rows = await _rows_needing_embeddings(session, limit)
