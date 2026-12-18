@@ -1,0 +1,14 @@
+{
+  "index_root": "/srv/lean-explore/index",
+  "incoming_directory": null,
+  "keep_versions": 3,
+  "embedding_model": null,
+  "embedding_batch_size": 250,
+  "embedding_max_seq_length": 512,
+  "embedding_devices": [],
+  "reuse_embeddings": true,
+  "switch_command": ["/usr/local/bin/switch-index.sh"],
+  "health_url": "http://127.0.0.1:8000/health",
+  "health_timeout_seconds": 900,
+  "notify_command": ["/etc/lean-explore/notify.sh"]
+}

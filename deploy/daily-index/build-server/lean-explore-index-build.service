@@ -1,0 +1,28 @@
+[Unit]
+Description=Build and send a new LeanExplore index version
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=lean-index
+Group=lean-index
+EnvironmentFile=/etc/lean-explore/index-build.env
+# Hook for package discovery. A discovery step that writes a registry file can
+# run here, before the build: the build reads the file when it exists and
+# skips it when it does not (see "Registry files" in the README). The leading
+# "-" keeps a failed discovery from stopping the build, which then reads the
+# file the last successful discovery wrote.
+#ExecStartPre=-/srv/lean-explore/engine/.venv/bin/python -m your_discovery_module --output /srv/lean-explore/index-build/discovered.json
+ExecStart=/srv/lean-explore/engine/.venv/bin/python -m lean_explore.extract.daily build /etc/lean-explore/index-build.json
+# 75 means another run holds the lock.
+SuccessExitStatus=75
+TimeoutStartSec=12h
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=32G
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/lean-explore/index-build

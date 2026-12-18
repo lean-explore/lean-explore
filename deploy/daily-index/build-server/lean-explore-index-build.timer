@@ -1,0 +1,10 @@
+[Unit]
+Description=Build a new LeanExplore index version every day
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 UTC
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

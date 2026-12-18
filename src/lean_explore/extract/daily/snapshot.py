@@ -1,0 +1,115 @@
+"""Copy the working database into a version, and say how two versions differ.
+
+The build run keeps one database that it updates in place. A version is a
+copy of it taken with SQLite's ``VACUUM INTO``, which reads one consistent
+state of the database and writes a compact file. The copy holds no
+embeddings: the serving server makes them, from the descriptions.
+"""
+
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+_ADDED = """
+SELECT count(*) FROM declarations AS new
+WHERE NOT EXISTS (SELECT 1 FROM previous.declarations AS old WHERE old.name = new.name)
+"""
+
+_REMOVED = """
+SELECT count(*) FROM previous.declarations AS old
+WHERE NOT EXISTS (SELECT 1 FROM declarations AS new WHERE new.name = old.name)
+"""
+
+_CHANGED = """
+SELECT count(*) FROM declarations AS new
+JOIN previous.declarations AS old ON old.name = new.name
+WHERE new.module IS NOT old.module OR new.docstring IS NOT old.docstring
+   OR new.source_text IS NOT old.source_text
+   OR new.dependencies IS NOT old.dependencies
+"""
+"""A source link is left out: it changes with every commit of its package."""
+
+_NEWLY_DESCRIBED = """
+SELECT count(*) FROM declarations AS new
+LEFT JOIN previous.declarations AS old ON old.name = new.name
+WHERE new.informalization IS NOT NULL
+  AND new.informalization IS NOT old.informalization
+"""
+
+
+def read_only_uri(database: Path) -> str:
+    """Return the URI that opens a database file without changing it."""
+    return f"{database.resolve().as_uri()}?mode=ro"
+
+
+def database_counts(database: Path) -> dict[str, int]:
+    """Count the declarations of a database and those with a description.
+
+    Args:
+        database: The database file.
+
+    Returns:
+        ``declarations`` and ``described``.
+    """
+    with closing(sqlite3.connect(read_only_uri(database), uri=True)) as connection:
+        total, described = connection.execute(
+            "SELECT count(*), count(informalization) FROM declarations"
+        ).fetchone()
+    return {"declarations": total, "described": described}
+
+
+def compare_databases(database: Path, previous: Path | None) -> dict[str, int]:
+    """Count how a database differs from that of the previous version.
+
+    Args:
+        database: The database to describe.
+        previous: The previous version's database, or None before the first
+            version, when every declaration is new.
+
+    Returns:
+        ``added`` and ``removed`` declarations, by name; ``changed`` ones,
+        whose module, docstring, source or dependencies differ; and
+        ``newly_described`` ones, which have a description the previous
+        version did not have.
+    """
+    if previous is None:
+        counts = database_counts(database)
+        return {
+            "added": counts["declarations"],
+            "changed": 0,
+            "removed": 0,
+            "newly_described": counts["described"],
+        }
+    queries = {
+        "added": _ADDED,
+        "changed": _CHANGED,
+        "removed": _REMOVED,
+        "newly_described": _NEWLY_DESCRIBED,
+    }
+    with closing(sqlite3.connect(read_only_uri(database), uri=True)) as connection:
+        connection.execute("ATTACH DATABASE ? AS previous", (read_only_uri(previous),))
+        return {
+            name: connection.execute(query).fetchone()[0]
+            for name, query in queries.items()
+        }
+
+
+def snapshot_database(database: Path, destination: Path) -> None:
+    """Write a consistent, compact copy of a database without its embeddings.
+
+    Args:
+        database: The working database.
+        destination: The file to create; it must not exist.
+    """
+    with closing(sqlite3.connect(read_only_uri(database), uri=True)) as connection:
+        connection.execute("VACUUM INTO ?", (str(destination),))
+    with closing(sqlite3.connect(destination)) as copy:
+        embedded = copy.execute(
+            "SELECT count(*) FROM declarations "
+            "WHERE informalization_embedding IS NOT NULL"
+        ).fetchone()[0]
+        if embedded:
+            # A working database started from a published one has them.
+            copy.execute("UPDATE declarations SET informalization_embedding = NULL")
+            copy.commit()
+            copy.execute("VACUUM")
