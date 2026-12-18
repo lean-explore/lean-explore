@@ -23,7 +23,8 @@ SECOND = "https://example.org/owner/second"
 def declared(name: str, repository: str, commit: str = "c1", **fields):
     """Build a declaration of module ``Main`` read from a repository."""
     link = f"{repository}/blob/{commit}/Main.lean#L1-L1"
-    return parsed(name, module="Main", source_link=link, **fields)
+    package = repository.rsplit("/", 1)[-1]
+    return parsed(name, module="Main", source_link=link, package=package, **fields)
 
 
 @pytest.fixture

@@ -217,3 +217,51 @@ def test_names_another_package_already_has_are_counted(monkeypatch, caplog, regi
     assert "[mathlib] 2 declarations skipped" in caplog.text
     assert "(for example b, Nat.add)" in caplog.text
     assert "[lean]" not in caplog.text
+
+
+def test_found_package_is_given_the_names_of_its_dependencies_alone(
+    monkeypatch, registry
+):
+    """A curated package sees every earlier name; a found one what it imports."""
+
+    def declaration(name: str) -> Declaration:
+        return Declaration(
+            name=name,
+            module="M",
+            docstring=None,
+            source_text="",
+            source_link="",
+            dependencies=None,
+        )
+
+    def package(name: str, depends_on=(), curated=True) -> PackageConfig:
+        return PackageConfig(
+            name=name,
+            git_url="u",
+            module_prefixes=[],
+            depends_on=list(depends_on),
+            curated=curated,
+        )
+
+    registry.clear()
+    registry["base"] = package("base")
+    registry["library"] = package("library", ["base"])
+    registry["other"] = package("other")
+    registry["alone"] = package("alone", curated=False)
+    registry["user"] = package("user", ["library", "unregistered"], curated=False)
+    given: dict[str, set[str]] = {}
+
+    def extract(root, name, known):
+        given[name] = set(known)
+        return [declaration(f"{name}.x")]
+
+    monkeypatch.setattr(parser, "_extract_package", extract)
+
+    declarations = parser.extract_all_packages(Path("lean"))
+
+    assert given["other"] == {"base.x", "library.x"}
+    assert given["alone"] == set()
+    assert given["user"] == {"base.x", "library.x"}
+    assert [row.package for row in declarations] == list(registry)
+    only = parser.extract_all_packages(Path("lean"), ["base", "alone"])
+    assert [row.package for row in only] == ["base", "alone"]

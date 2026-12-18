@@ -12,10 +12,14 @@ import pytest
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.extract.packages.registry_file import install_registry_files
 from lean_explore.extract.packages.workspace import get_extraction_order
-from lean_explore.extract.source.fetch import fetch_package_sources
+from lean_explore.extract.source.fetch import (
+    FETCH_SETTINGS,
+    fetch_package_sources,
+    fetch_sources,
+)
 from lean_explore.extract.update import update_declarations
 from tests.extract.builders import create_database, load_by_name
-from tests.extract.source.fixtures import commit_files, make_repository
+from tests.extract.source.fixtures import commit_files, git, make_repository
 
 FIRST_MAIN = """/-- Doubles a number. -/
 def double (n : Nat) : Nat := n + n
@@ -105,4 +109,61 @@ async def test_two_packages_with_one_module_and_one_name(lean_root, tmp_path, ca
     assert rows["double"].id == identifiers["double"]
     assert "/origins/second/blob/" in rows["double"].source_link
     assert rows["double"].docstring == "Doubles a number, again. "
+    await engine.dispose()
+
+
+@pytest.fixture
+def found_root(tmp_path, registry, previous_runs, monkeypatch):
+    """A curated package and two that a discovery tool found, all fetched."""
+    pytest.importorskip("lean_source_parser")
+    monkeypatch.setattr(FETCH_SETTINGS, "allow_file_urls", True)
+    files = []
+    sources = {
+        "kept": "def Kept.a : Nat := 1\n",
+        "one": "def main : Nat := 1\ndef One.a : Nat := 1\n",
+        "two": "def main : Nat := 2\n",
+    }
+    for index, names in enumerate((["kept"], ["one", "two"])):
+        entries = []
+        for name in names:
+            origin = make_repository(
+                tmp_path / "origins" / name, {"Main.lean": sources[name]}
+            )
+            entries.append(
+                {"name": name, "repo": origin.as_uri(), "ref": "HEAD", "licence": "MIT"}
+            )
+        files.append(tmp_path / f"registry{index}.json")
+        files[-1].write_text(json.dumps({"version": 1, "packages": entries}))
+    install_registry_files(files, allow_file_urls=True, allowed_hosts=None)
+    return tmp_path / "lean"
+
+
+def _fetch_all(lean_root):
+    return fetch_sources(
+        [PACKAGE_REGISTRY[n] for n in get_extraction_order()], lean_root
+    )
+
+
+async def test_found_packages_fail_and_empty_out_on_their_own(found_root, tmp_path):
+    """One repository that vanishes or empties does not hold up the others."""
+    engine = await create_database(tmp_path / "run" / "lean_explore.db", [])
+    _fetch_all(found_root)
+    await update_declarations(engine, found_root)
+    rows = await load_by_name(engine)
+    assert set(rows) == {"Kept.a", "main", "One.a"}
+    assert "/origins/one/blob/" in rows["main"].source_link
+
+    origins = tmp_path / "origins"
+    commit_files(origins / "kept", {"Main.lean": "def Kept.b : Nat := 2\n"}, "Rename")
+    git(origins / "one", "rm", "-q", "Main.lean")
+    commit_files(origins / "one", {"README.md": "moved\n"}, "Drop Lean")
+    (origins / "two").rename(origins / "two-deleted")
+
+    report = _fetch_all(found_root)
+    summary = await update_declarations(engine, found_root)
+
+    assert set(report.failed) == {"two"}
+    assert [name for name, _ in summary.refused] == ["one"]
+    assert set(await load_by_name(engine)) == {"Kept.b", "main", "One.a"}
+    assert (await update_declarations(engine, found_root)).skipped
     await engine.dispose()

@@ -8,7 +8,13 @@ parsed again and the stored rows are made to match, by declaration name.
   link, docstring and dependencies are replaced when they differ.
 - A new declaration is inserted with an id that no declaration has had, and
   one that is gone is deleted, but only from packages that were parsed: a
-  package whose sources are missing keeps its rows.
+  package whose sources are missing keeps its rows. Which package a row
+  belongs to is recorded with it (see ``lean_explore.extract.ownership``).
+- A package whose checkout cannot be trusted stops the update if somebody
+  curated it, and is left out on its own if a discovery tool found it (see
+  ``lean_explore.extract.update_sources``).
+- The rows of a package that is no longer in the registry stay, unless the
+  caller asks for them to be removed and they are few enough.
 - A description stays while the statement it was made from, the definitions
   that were quoted for it and the declarations its statement refers to are
   unchanged. Otherwise the description and its embedding are cleared, so the
@@ -23,78 +29,81 @@ stored descriptions are still checked against it.
 
 import json
 import logging
-import shutil
-from collections.abc import Iterable, Sequence
+from collections import Counter
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
-from sqlalchemy import Table, bindparam, delete, func, insert, select, update
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from lean_explore.extract._cache import chunked
 from lean_explore.extract.docgen.parser import extract_all_packages
 from lean_explore.extract.docgen.writer import declaration_values
-from lean_explore.extract.packages.registry import PACKAGE_REGISTRY, package_lookup
+from lean_explore.extract.ownership import (
+    choose_declarations,
+    load_owners,
+    package_by_prefix,
+    package_of,
+    record_owners,
+)
+from lean_explore.extract.packages.registry import (
+    PACKAGE_REGISTRY,
+    UNREAD_REGISTRY_FILES,
+)
+from lean_explore.extract.prune import (
+    Prune,
+    remove_unregistered_clones,
+    to_prune,
+    unregistered_count,
+)
+from lean_explore.extract.search_indices import (
+    INDEX_FILES,
+    TEXT_INDEX,
+    remove_search_indices,
+    remove_text_index,
+)
 from lean_explore.extract.staleness import clear_stale_descriptions, pages
 from lean_explore.extract.types import Declaration
+from lean_explore.extract.update_rows import (
+    EXTRACTED_COLUMNS,
+    NEXT_ID_KEY,
+    insert_rows,
+    next_id,
+    record_state,
+    stored_state,
+    write_contexts,
+    write_rows,
+)
+from lean_explore.extract.update_sources import (
+    UpdateRefusedError,
+    check_dependencies,
+    refuse_empty,
+    refuse_incomplete,
+    refuse_without_dependencies,
+)
 from lean_explore.extract.versions import (
-    PROMPT_KEY,
     all_versioned,
     commits,
     current_versions,
     incomplete_checkouts,
 )
 from lean_explore.models import Declaration as DBDeclaration
-from lean_explore.models import (
-    ExtractionState,
-    InformalizationInput,
-    StatementContext,
-)
+from lean_explore.models import DeclarationPackage
 
 logger = logging.getLogger(__name__)
 
-NEXT_ID_KEY = "(next declaration id)"
-"""State key of the smallest id that no declaration has had.
-
-SQLite gives a new row the largest id in the table plus one, which is the id
-of the last row again once that row has been deleted. An id identifies a
-declaration to everything outside the database, so it must not come back
-for another one.
-"""
-
-INDEX_FILES = (
-    "informalization_faiss.index",
-    "informalization_faiss_ids_map.json",
-    "bm25_ids_map.json",
-    "bm25_name_raw",
-    "bm25_name_spaced",
-    "text_index",
-    "embedding_view",
-)
-"""The search indices of an extraction, which refer to declarations by id."""
-
-TEXT_INDEX = "text_index"
-"""The index that also reads sources, docstrings, modules and dependencies."""
-
-_DECLARATIONS = cast(Table, DBDeclaration.__table__)
-_CONTEXTS = cast(Table, StatementContext.__table__)
-_FINGERPRINTS = cast(Table, InformalizationInput.__table__)
-_STATE = cast(Table, ExtractionState.__table__)
-"""The tables, for statements that run once per row of a list.
-
-Such a statement is written against the table: the ORM would try to keep
-loaded objects in step with it, which it cannot do for these.
-"""
-
-_EXTRACTED_COLUMNS = (
-    DBDeclaration.module,
-    DBDeclaration.docstring,
-    DBDeclaration.source_text,
-    DBDeclaration.source_link,
-    DBDeclaration.dependencies,
-)
+__all__ = [
+    "INDEX_FILES",
+    "NEXT_ID_KEY",
+    "TEXT_INDEX",
+    "Prune",
+    "UpdateRefusedError",
+    "UpdateSummary",
+    "remove_search_indices",
+    "remove_text_index",
+    "update_declarations",
+]
 
 
 @dataclass(frozen=True)
@@ -107,8 +116,14 @@ class UpdateSummary:
         changed: Declarations whose extracted columns were replaced.
         reindexed: Those of them whose module, docstring, source or
             dependencies changed, which the text index reads.
-        removed: Declarations deleted.
+        removed: Declarations deleted because their package no longer
+            declares them.
         stale: Descriptions cleared because their inputs changed.
+        pruned: Declarations deleted because their package is no longer in
+            the registry.
+        orphaned: Declarations of packages no longer in the registry that
+            were kept.
+        refused: The packages left out of the update, each with the reason.
     """
 
     skipped: bool = False
@@ -117,11 +132,14 @@ class UpdateSummary:
     reindexed: int = 0
     removed: int = 0
     stale: int = 0
+    pruned: int = 0
+    orphaned: int = 0
+    refused: tuple[tuple[str, str], ...] = ()
 
     @property
     def outdates_indices(self) -> bool:
         """Whether the search indices no longer match the database."""
-        return bool(self.added or self.removed or self.stale)
+        return bool(self.added or self.removed or self.stale or self.pruned)
 
     @property
     def outdates_text_index(self) -> bool:
@@ -147,20 +165,6 @@ class _Changes:
     """Names whose statement now refers to other declarations than before."""
 
 
-async def _stored_state(session: AsyncSession) -> dict[str, str]:
-    """Load what the last update recorded."""
-    result = await session.execute(select(ExtractionState.key, ExtractionState.value))
-    return {key: value for key, value in result}
-
-
-def _first_by_name(declarations: Iterable[Declaration]) -> dict[str, Declaration]:
-    """Key the declarations by name; a name declared twice keeps the first."""
-    by_name: dict[str, Declaration] = {}
-    for declaration in declarations:
-        by_name.setdefault(declaration.name, declaration)
-    return by_name
-
-
 def _references(dependencies: str | None) -> list[str]:
     """Return the declarations a stored dependency list names, in its order.
 
@@ -171,7 +175,11 @@ def _references(dependencies: str | None) -> list[str]:
 
 
 async def _compare(
-    session: AsyncSession, parsed: dict[str, Declaration], present: set[str]
+    session: AsyncSession,
+    parsed: dict[str, Declaration],
+    present: Collection[str],
+    owners: dict[str, str],
+    by_prefix: Callable[[str], str | None],
 ) -> _Changes:
     """Compare the stored rows with the parsed declarations.
 
@@ -184,24 +192,25 @@ async def _compare(
         session: Async database session.
         parsed: The parsed declarations, by name.
         present: Registry names of the packages that were parsed.
+        owners: The recorded package of each stored declaration, by name.
+        by_prefix: Finds the package of a row that has none recorded.
     """
-    package = package_lookup()
     changes = _Changes()
     seen: set[str] = set()
-    rows = select(DBDeclaration.id, DBDeclaration.name, *_EXTRACTED_COLUMNS)
+    rows = select(DBDeclaration.id, DBDeclaration.name, *EXTRACTED_COLUMNS)
     async for identifier, name, *stored in pages(session, rows):
         seen.add(name)
         if name not in parsed:
-            if package(stored[0], stored[3]) in present:
+            if (owners.get(name) or by_prefix(stored[0])) in present:
                 changes.removed.append(name)
             continue
         values = declaration_values(parsed[name])
-        new = [values[column.key] for column in _EXTRACTED_COLUMNS]
+        new = [values[column.key] for column in EXTRACTED_COLUMNS]
         if new != stored:
             changes.changed.append({"row_id": identifier, **values})
             changes.reindexed += any(
                 column is not DBDeclaration.source_link and value != old
-                for column, value, old in zip(_EXTRACTED_COLUMNS, new, stored)
+                for column, value, old in zip(EXTRACTED_COLUMNS, new, stored)
             )
             if _references(values["dependencies"]) != _references(stored[-1]):
                 changes.rebound.add(name)
@@ -211,233 +220,125 @@ async def _compare(
     return changes
 
 
-async def _execute_many(
-    session: AsyncSession, statement: Any, rows: Sequence[dict[str, Any]]
-) -> None:
-    """Run a statement once per row, a batch at a time."""
-    for batch in chunked(rows, 1000):
-        await session.execute(statement, list(batch))
-
-
-async def _next_id(session: AsyncSession, state: dict[str, str]) -> int:
-    """Return the smallest id that no declaration has had.
-
-    It is read before anything is deleted: the recorded value covers the
-    rows that earlier updates deleted, and the largest id in the table
-    covers those this update is about to.
-    """
-    largest = (await session.execute(select(func.max(DBDeclaration.id)))).scalar()
-    return max(int(state.get(NEXT_ID_KEY, 0)), (largest or 0) + 1)
-
-
-async def _insert_rows(
-    session: AsyncSession, added: list[Declaration], next_id: int
-) -> None:
-    """Insert the new declarations with the ids from ``next_id`` on."""
-    await _execute_many(
-        session,
-        insert(_DECLARATIONS),
-        [
-            {"id": next_id + offset, **declaration_values(declaration)}
-            for offset, declaration in enumerate(added)
-        ],
+async def _packages_stored(
+    session: AsyncSession,
+    owners: dict[str, str],
+    by_prefix: Callable[[str], str | None],
+) -> set[str | None]:
+    """Return the packages that have stored declarations."""
+    unrecorded = select(DBDeclaration.module).where(
+        DBDeclaration.name.notin_(select(DeclarationPackage.name))
     )
-
-
-async def _write_rows(session: AsyncSession, changes: _Changes) -> None:
-    """Replace the changed declaration rows and delete those that are gone."""
-    replace = update(_DECLARATIONS).where(_DECLARATIONS.c.id == bindparam("row_id"))
-    await _execute_many(
-        session,
-        replace.values(
-            {column.key: bindparam(column.key) for column in _EXTRACTED_COLUMNS}
-        ),
-        [{k: v for k, v in row.items() if k != "name"} for row in changes.changed],
-    )
-    gone = [{"gone": name} for name in changes.removed]
-    for table in (_DECLARATIONS, _CONTEXTS, _FINGERPRINTS):
-        await _execute_many(
-            session, delete(table).where(table.c.name == bindparam("gone")), gone
-        )
-
-
-async def _write_contexts(
-    session: AsyncSession, parsed: dict[str, Declaration]
-) -> None:
-    """Make the stored statement contexts match the parsed declarations."""
-    result = await session.execute(
-        select(StatementContext.name, StatementContext.context, StatementContext.note)
-    )
-    stored = {name: (context, note) for name, context, note in result}
-    replaced, gone = [], []
-    for name, declaration in parsed.items():
-        wanted = (declaration.statement_context, declaration.statement_note)
-        if not declaration.statement_context:
-            if name in stored:
-                gone.append({"gone": name})
-        elif stored.get(name) != wanted:
-            replaced.append({"name": name, "context": wanted[0], "note": wanted[1]})
-    upsert = sqlite_insert(_CONTEXTS)
-    await _execute_many(
-        session,
-        upsert.on_conflict_do_update(
-            index_elements=["name"],
-            set_={"context": upsert.excluded.context, "note": upsert.excluded.note},
-        ),
-        replaced,
-    )
-    await _execute_many(
-        session,
-        delete(_CONTEXTS).where(_CONTEXTS.c.name == bindparam("gone")),
-        gone,
-    )
-
-
-async def _record_state(session: AsyncSession, state: dict[str, str]) -> None:
-    """Replace the recorded state with that of this update."""
-    await session.execute(delete(_STATE))
-    await session.execute(
-        insert(_STATE),
-        [{"key": key, "value": value} for key, value in state.items()],
-    )
-
-
-def remove_search_indices(directory: Path) -> None:
-    """Remove an extraction's search indices.
-
-    Search only uses an extraction that has all of them, so until they are
-    built again it falls back to an earlier extraction instead of looking up
-    ids that the database no longer has.
-
-    Args:
-        directory: Directory of the extraction.
-    """
-    for name in INDEX_FILES:
-        path = directory / name
-        if path.is_dir():
-            shutil.rmtree(path)
-        else:
-            path.unlink(missing_ok=True)
-    logger.info("Removed the search indices of %s; run --index to rebuild", directory)
-
-
-def remove_text_index(directory: Path) -> None:
-    """Remove an extraction's text index, leaving its other indices.
-
-    The tree search styles then fall back until it is built again.
-
-    Args:
-        directory: Directory of the extraction.
-    """
-    for name in (TEXT_INDEX, "embedding_view"):  # The view is outdated with it.
-        path = directory / name
-        if path.is_dir():
-            shutil.rmtree(path)
-            logger.info("Removed the %s of %s; run --index to rebuild", name, directory)
-
-
-class UpdateRefusedError(RuntimeError):
-    """The fetched sources cannot be what the database should be made to match."""
-
-
-def _packages_of(parsed: dict[str, Declaration]) -> set[str | None]:
-    """Return the packages the parsed declarations were read from."""
-    package = package_lookup()
-    return {package(row.module, row.source_link) for row in parsed.values()}
+    modules = await session.execute(unrecorded.distinct())
+    return set(owners.values()) | {by_prefix(module) for (module,) in modules}
 
 
 def _present_packages(
-    versions: dict[str, str], parsed: dict[str, Declaration]
-) -> set[str]:
-    """Return the packages whose stored rows the parse speaks for.
+    readable: Collection[str],
+    declarations: list[Declaration],
+    by_prefix: Callable[[str], str | None],
+) -> tuple[set[str], Counter[str | None]]:
+    """Return the packages the parse speaks for, and what was read from each.
 
-    Those are the packages with fetched sources and any other package that
-    declarations were extracted from.
+    The packages are those with readable sources and any other package that
+    declarations were extracted from. The declarations are counted as they
+    were read, before a name that two packages declare is given to one.
     """
-    present = {name for name in versions if name != PROMPT_KEY}
-    present.update(name for name in _packages_of(parsed) if name)
-    return present
-
-
-async def _check_sources(
-    session: AsyncSession, present: set[str], parsed: dict[str, Declaration]
-) -> None:
-    """Refuse an update from sources that are plainly incomplete.
-
-    Raises:
-        UpdateRefusedError: If a package was read without one that it
-            depends on, so that its references to that package could not be
-            resolved; or if a package that has stored declarations was read
-            to none at all, as a checkout with its source directory missing
-            is. Deleting a package's every row is not something to do on
-            that evidence.
-    """
-    for name in sorted(present):
-        missing = [
-            dependency
-            for dependency in PACKAGE_REGISTRY[name].depends_on
-            if dependency in PACKAGE_REGISTRY and dependency not in present
-        ]
-        if missing:
-            raise UpdateRefusedError(
-                f"The sources of {', '.join(missing)}, which {name} depends on, "
-                "are not fetched; fetch them before updating"
-            )
-    package = package_lookup()
-    rows = select(DBDeclaration.id, DBDeclaration.module, DBDeclaration.source_link)
-    stored_in = {package(*row[1:]) async for row in pages(session, rows)}
-    empty = sorted((present & stored_in) - _packages_of(parsed))
-    if empty:
-        raise UpdateRefusedError(
-            f"No declarations were read from {', '.join(empty)}, which the "
-            "database has declarations of; check that the checkout is complete"
-        )
+    read_from = Counter(package_of(row, by_prefix) for row in declarations)
+    present = set(readable)
+    present.update(name for name in read_from if name)
+    return present, read_from
 
 
 async def _apply(
     session: AsyncSession,
-    parsed: dict[str, Declaration],
+    declarations: list[Declaration],
     versions: dict[str, str],
     state: dict[str, str],
+    refused: dict[str, str],
+    prune: Prune,
 ) -> UpdateSummary:
     """Write an update inside the caller's transaction."""
-    present = _present_packages(versions, parsed)
-    await _check_sources(session, present, parsed)
-    next_id = await _next_id(session, state)
-    changes = await _compare(session, parsed, present)
-    await _write_rows(session, changes)
-    await _insert_rows(session, changes.added, next_id)
-    await _write_contexts(session, parsed)
+    by_prefix = package_by_prefix()
+    owners = await load_owners(session)
+    readable = [name for name in commits(versions) if name not in refused]
+    present, read_from = _present_packages(readable, declarations, by_prefix)
+    check_dependencies(present)
+    stored_in = await _packages_stored(session, owners, by_prefix)
+    refused.update(refuse_empty(present, stored_in, read_from))
+    present.difference_update(refused)
+    parsed = choose_declarations(declarations, owners)
+    first_unused = await next_id(session, state)
+    changes = await _compare(session, parsed, present, owners, by_prefix)
+    pruned, orphaned = await to_prune(session, owners, parsed, prune)
+    await write_rows(session, changes.changed, changes.removed + pruned)
+    await insert_rows(session, changes.added, first_unused)
+    await write_contexts(session, parsed)
+    await record_owners(session, owners, parsed, changes.removed + pruned)
     stale = await clear_stale_descriptions(session, changes.rebound)
-    unused = next_id + len(changes.added)
-    await _record_state(session, versions | {NEXT_ID_KEY: str(unused)})
+    unused = first_unused + len(changes.added)
+    await record_state(session, versions | {NEXT_ID_KEY: str(unused)})
     return UpdateSummary(
         added=len(changes.added),
         changed=len(changes.changed),
         reindexed=changes.reindexed,
         removed=len(changes.removed),
         stale=stale,
+        pruned=len(pruned),
+        orphaned=orphaned,
+        refused=tuple(sorted(refused.items())),
     )
 
 
-async def _apply_prompt_change(
-    session: AsyncSession, versions: dict[str, str], state: dict[str, str]
+async def _apply_without_parsing(
+    session: AsyncSession, versions: dict[str, str], state: dict[str, str], prune: Prune
 ) -> UpdateSummary:
-    """Check the stored descriptions against a new prompt version.
+    """Check the stored descriptions, and prune, when no package has moved.
 
     Nothing is parsed: the declarations are at the commits they were read
-    at, and only what a description is made from has changed.
+    at. What a description is made from has changed when the prompt version
+    is new, or when a declaration it quotes is pruned.
     """
+    owners = await load_owners(session)
+    pruned, orphaned = await to_prune(session, owners, {}, prune)
+    await write_rows(session, [], pruned)
+    await record_owners(session, owners, {}, pruned)
     stale = await clear_stale_descriptions(session)
     kept = {NEXT_ID_KEY: state[NEXT_ID_KEY]} if NEXT_ID_KEY in state else {}
-    await _record_state(session, versions | kept)
-    return UpdateSummary(stale=stale)
+    await record_state(session, versions | kept)
+    return UpdateSummary(stale=stale, pruned=len(pruned), orphaned=orphaned)
+
+
+def _refused_before_parsing(
+    lean_root: Path, versions: dict[str, str]
+) -> dict[str, str]:
+    """Find the fetched packages that must not be read, and why.
+
+    Raises:
+        UpdateRefusedError: If the checkout of a curated package is not the
+            whole of its commit.
+    """
+    fetched = commits(versions)
+    refused = refuse_incomplete(incomplete_checkouts(lean_root, fetched))
+    refuse_without_dependencies(fetched, refused)
+    for name, reason in sorted(refused.items()):
+        logger.error("[%s] Left out of the update: %s", name, reason)
+    return refused
+
+
+def _parse(lean_root: Path, refused: dict[str, str]) -> list[Declaration]:
+    """Parse every registered package except those that must not be read."""
+    if not refused:
+        return extract_all_packages(lean_root)
+    wanted = [name for name in PACKAGE_REGISTRY if name not in refused]
+    return extract_all_packages(lean_root, wanted)
 
 
 async def update_declarations(
     engine: AsyncEngine,
     lean_root: Path = Path("lean"),
     index_directory: Path | None = None,
+    prune: Prune = Prune(),
 ) -> UpdateSummary:
     """Bring the database's declarations up to date with the fetched sources.
 
@@ -453,46 +354,52 @@ async def update_declarations(
             are removed when the update leaves them out of date. They are
             removed before the update is committed: an update that then
             fails leaves no indices, never indices for another database.
+        prune: Whether to remove the declarations and clones of packages
+            that are no longer in the registry.
 
     Returns:
         What the update changed.
 
     Raises:
         FileNotFoundError: If no declarations were extracted from any package.
-        UpdateRefusedError: If the fetched sources are plainly incomplete.
+        UpdateRefusedError: If the fetched sources of a curated package are
+            plainly incomplete.
     """
     versions = current_versions(lean_root)
-    incomplete = incomplete_checkouts(lean_root, commits(versions))
-    if incomplete:
-        raise UpdateRefusedError(
-            f"The checkout of {', '.join(incomplete)} is sparse or has missing "
-            "or modified files, so it is not what its commit holds; fetch it again"
-        )
     async with AsyncSession(engine) as session:
-        state = await _stored_state(session)
+        state = await stored_state(session)
     recorded = {key: value for key, value in state.items() if key != NEXT_ID_KEY}
     unmoved = all_versioned(versions) and commits(recorded) == commits(versions)
-    if unmoved and recorded == versions:
+    prunable = prune.enabled and await unregistered_count(engine)
+    if unmoved and recorded == versions and not prunable:
         logger.info("Every package is at its recorded commit; nothing to update")
         return UpdateSummary(skipped=True)
 
-    parsed = {} if unmoved else _first_by_name(extract_all_packages(lean_root))
+    refused = {} if unmoved else _refused_before_parsing(lean_root, versions)
+    declarations = [] if unmoved else _parse(lean_root, refused)
     async with AsyncSession(engine) as session, session.begin():
         if unmoved:
-            logger.info("Only the prompt version is new; checking the descriptions")
-            summary = await _apply_prompt_change(session, versions, state)
+            logger.info("No package has moved; checking the descriptions")
+            summary = await _apply_without_parsing(session, versions, state, prune)
         else:
-            summary = await _apply(session, parsed, versions, state)
+            summary = await _apply(
+                session, declarations, versions, state, refused, prune
+            )
         if index_directory is not None:
             if summary.outdates_indices:
                 remove_search_indices(index_directory)
             elif summary.outdates_text_index:
                 remove_text_index(index_directory)
+    permitted = prune.enabled and not summary.orphaned and not UNREAD_REGISTRY_FILES
+    remove_unregistered_clones(lean_root, remove=permitted)
     logger.info(
-        "Update: %d added, %d changed, %d removed, %d descriptions cleared",
+        "Update: %d added, %d changed, %d removed, %d pruned, %d descriptions "
+        "cleared, %d packages left out",
         summary.added,
         summary.changed,
         summary.removed,
+        summary.pruned,
         summary.stale,
+        len(summary.refused),
     )
     return summary

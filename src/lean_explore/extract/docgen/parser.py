@@ -151,8 +151,9 @@ def _log_names_taken(
     """Log how many of a package's declarations an earlier package has.
 
     A declaration name is stored once. When two packages declare one name,
-    the package extracted first keeps it and the other's declaration is
-    skipped where the rows are written.
+    one of them keeps it and the other's declaration is skipped where the
+    rows are written: the package that already has the name stored, or
+    else the one extracted first.
 
     Args:
         package_name: Registry name of the package just extracted.
@@ -170,26 +171,75 @@ def _log_names_taken(
         )
 
 
-def extract_all_packages(lean_root: Path) -> list[Declaration]:
+def _dependency_names(
+    package_name: str, names_of: dict[str, list[str]]
+) -> frozenset[str]:
+    """Collect the names extracted from the packages a package depends on.
+
+    Args:
+        package_name: Registry name of the package.
+        names_of: The names extracted from each package so far.
+
+    Returns:
+        The names of every package it depends on, directly or through
+        another package.
+    """
+    from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
+
+    found: set[str] = set()
+    waiting = list(PACKAGE_REGISTRY[package_name].depends_on)
+    names: set[str] = set()
+    while waiting:
+        name = waiting.pop()
+        if name in found or name not in PACKAGE_REGISTRY:
+            continue
+        found.add(name)
+        names.update(names_of.get(name, ()))
+        waiting.extend(PACKAGE_REGISTRY[name].depends_on)
+    return frozenset(names)
+
+
+def extract_all_packages(
+    lean_root: Path, packages: Collection[str] | None = None
+) -> list[Declaration]:
     """Extract declarations from every package workspace in dependency order.
+
+    A curated package's signatures can refer to the names of every package
+    extracted before it. A package that a discovery tool found can refer to
+    those of the packages it depends on alone, which are the ones it can
+    import; a package without dependencies is then read without the names
+    of the whole index being handed to the parser for it.
 
     Args:
         lean_root: Root directory containing the package workspaces.
+        packages: Registry names of the packages to extract; None for every
+            registered package.
 
     Returns:
-        All extracted declarations, with auto-generated projections removed.
+        All extracted declarations, each with the package it was read from,
+        with auto-generated projections removed.
 
     Raises:
         FileNotFoundError: If no declarations were extracted from any package.
     """
+    from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
     from lean_explore.extract.packages.workspace import get_extraction_order
 
     all_declarations: list[Declaration] = []
     known_names: set[str] = set()
+    names_of: dict[str, list[str]] = {}
     for package_name in get_extraction_order():
-        declarations = _extract_package(lean_root, package_name, known_names)
+        if packages is not None and package_name not in packages:
+            continue
+        visible: Collection[str] = known_names
+        if not PACKAGE_REGISTRY[package_name].curated:
+            visible = _dependency_names(package_name, names_of)
+        declarations = _extract_package(lean_root, package_name, visible)
+        for declaration in declarations:
+            declaration.package = package_name
         _log_names_taken(package_name, declarations, known_names)
-        known_names.update(declaration.name for declaration in declarations)
+        names_of[package_name] = [declaration.name for declaration in declarations]
+        known_names.update(names_of[package_name])
         all_declarations.extend(declarations)
 
     if not all_declarations:

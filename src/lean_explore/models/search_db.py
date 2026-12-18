@@ -173,6 +173,27 @@ class ExtractionState(Base):
     """Its value at the end of the last update."""
 
 
+class DeclarationPackage(Base):
+    """The package each declaration was read from.
+
+    A module name does not say which package a declaration belongs to once
+    a package indexes every file of its repository: two of them can each
+    have a module ``Main``. An in-place update therefore records the
+    package with the name, and reads it back to decide which rows a
+    package that was parsed again speaks for. It is working data of the
+    extraction pipeline: search never reads it, and a declaration without
+    a row here was stored before packages were recorded.
+    """
+
+    __tablename__ = "declaration_packages"
+
+    name: Mapped[str] = mapped_column(Text, primary_key=True)
+    """Fully qualified Lean name of the declaration."""
+
+    package: Mapped[str] = mapped_column(Text, nullable=False)
+    """Registry name of the package the declaration was read from."""
+
+
 class Declaration(Base):
     """Represents a Lean declaration for search."""
 

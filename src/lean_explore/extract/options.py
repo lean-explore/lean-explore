@@ -7,7 +7,12 @@ from typing import Any, TypeVar, cast
 
 import click
 
-from lean_explore.extract.packages.registry_file import install_registry_files
+from lean_explore.extract.packages.registry_file import (
+    DEFAULT_ALLOWED_HOSTS,
+    install_registry_files,
+)
+from lean_explore.extract.prune import DEFAULT_PRUNE_FRACTION, Prune
+from lean_explore.extract.source.fetch import FETCH_SETTINGS
 
 CommandT = TypeVar("CommandT", bound=Callable[..., object])
 
@@ -94,6 +99,9 @@ _INFORMALIZE_OPTIONS = [
 REGISTRY_VARIABLE = "LEAN_EXPLORE_REGISTRY"
 """Environment variable naming the registry files, separated like ``PATH``."""
 
+REGISTRY_HOSTS_VARIABLE = "LEAN_EXPLORE_REGISTRY_HOSTS"
+"""Environment variable naming the hosts of ``--registry-allowed-hosts``."""
+
 _REGISTRY_OPTIONS = [
     click.option(
         "--registry",
@@ -101,13 +109,76 @@ _REGISTRY_OPTIONS = [
         type=click.Path(dir_okay=False, path_type=Path),
         envvar=REGISTRY_VARIABLE,
         help="Registry file listing the packages to extract, in place of the "
-        "built-in list. Repeatable, highest priority first; a missing file "
-        "after the first is skipped.",
+        "built-in list. Repeatable. The first is the curated file and must be "
+        "well formed; a later one is taken to be written by a discovery tool: "
+        "it is skipped while missing or unreadable, and so is each of its "
+        "entries that is malformed.",
     ),
     click.option(
         "--registry-allow-file-urls",
         is_flag=True,
         help="Let registry entries name file:// repositories of this machine",
+    ),
+    click.option(
+        "--registry-allowed-hosts",
+        default=",".join(DEFAULT_ALLOWED_HOSTS),
+        envvar=REGISTRY_HOSTS_VARIABLE,
+        show_default=True,
+        help="Comma-separated hosts that packages of a registry file after the "
+        "first may be fetched from",
+    ),
+    click.option(
+        "--fetch-parallel",
+        type=click.IntRange(min=1),
+        default=FETCH_SETTINGS.parallel,
+        show_default=True,
+        help="Packages fetched at once",
+    ),
+    click.option(
+        "--fetch-timeout",
+        type=click.FloatRange(min=1),
+        default=FETCH_SETTINGS.timeout_seconds,
+        show_default=True,
+        help="Seconds one git command may run before it is stopped",
+    ),
+    click.option(
+        "--fetch-max-megabytes",
+        type=click.IntRange(min=1),
+        default=FETCH_SETTINGS.max_repository_megabytes,
+        show_default=True,
+        help="Size a clone of a package that nobody curated may have",
+    ),
+    click.option(
+        "--fetch-max-files",
+        type=click.IntRange(min=1),
+        default=FETCH_SETTINGS.max_files,
+        show_default=True,
+        help="Files a commit of a package that nobody curated may hold",
+    ),
+    click.option(
+        "--fetch-max-lean-file-megabytes",
+        type=click.IntRange(min=1),
+        default=FETCH_SETTINGS.max_lean_file_megabytes,
+        show_default=True,
+        help="Size one .lean file of a package that nobody curated may have",
+    ),
+]
+
+_PRUNE_OPTIONS = [
+    click.option(
+        "--prune-removed",
+        is_flag=True,
+        help="With --update, delete the declarations and clones of packages "
+        "that are no longer in the registry (default: keep them and log how "
+        "many there are)",
+    ),
+    click.option(
+        "--prune-max-fraction",
+        type=click.FloatRange(min=0, max=1),
+        default=DEFAULT_PRUNE_FRACTION,
+        show_default=True,
+        help="Largest share of the stored declarations that --prune-removed "
+        "deletes in one run; past it nothing is deleted",
     ),
 ]
 
@@ -129,15 +200,44 @@ def informalize_options(command: CommandT) -> CommandT:
     return _add_options(command, _INFORMALIZE_OPTIONS)
 
 
-def registry_options(command: CommandT) -> CommandT:
-    """Add the options that replace the built-in package list, in order.
+def prune_options(command: CommandT) -> CommandT:
+    """Add the options that remove unregistered packages, in order.
 
-    The registry files they name are installed before the command runs, and
-    the command itself does not receive the options.
+    The command receives them as one ``prune`` argument.
+    """
+
+    @functools.wraps(command)
+    def with_prune(
+        *arguments: Any, prune_removed: bool, prune_max_fraction: float, **options: Any
+    ) -> object:
+        prune = Prune(enabled=prune_removed, max_fraction=prune_max_fraction)
+        return command(*arguments, prune=prune, **options)
+
+    return _add_options(cast(CommandT, with_prune), _PRUNE_OPTIONS)
+
+
+def _apply_fetch_options(options: dict[str, Any], allow_file_urls: bool) -> None:
+    """Take the fetch options out of a command's options and put them in effect."""
+    FETCH_SETTINGS.allow_file_urls = allow_file_urls
+    FETCH_SETTINGS.parallel = options.pop("fetch_parallel")
+    FETCH_SETTINGS.timeout_seconds = options.pop("fetch_timeout")
+    FETCH_SETTINGS.max_repository_megabytes = options.pop("fetch_max_megabytes")
+    FETCH_SETTINGS.max_files = options.pop("fetch_max_files")
+    FETCH_SETTINGS.max_lean_file_megabytes = options.pop(
+        "fetch_max_lean_file_megabytes"
+    )
+
+
+def registry_options(command: CommandT) -> CommandT:
+    """Add the options that say which packages to extract and how to fetch them.
+
+    The registry files they name are installed, and the fetch settings put
+    in effect, before the command runs; the command itself does not receive
+    the options.
 
     Raises:
-        click.UsageError: When the command is called, if a registry file is
-            missing or malformed.
+        click.UsageError: When the command is called, if the first registry
+            file is missing or malformed.
     """
 
     @functools.wraps(command)
@@ -145,10 +245,13 @@ def registry_options(command: CommandT) -> CommandT:
         *arguments: Any,
         registry: tuple[Path, ...],
         registry_allow_file_urls: bool,
+        registry_allowed_hosts: str,
         **options: Any,
     ) -> object:
+        _apply_fetch_options(options, registry_allow_file_urls)
+        hosts = [host.lower() for host in split_names(registry_allowed_hosts)]
         try:
-            install_registry_files(registry, registry_allow_file_urls)
+            install_registry_files(registry, registry_allow_file_urls, hosts)
         except (ValueError, FileNotFoundError) as error:
             raise click.UsageError(str(error)) from error
         return command(*arguments, **options)

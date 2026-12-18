@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from lean_explore.extract.docgen.writer import insert_declarations_batch
 from lean_explore.extract.types import Declaration
 from lean_explore.models import Declaration as DBDeclaration
-from lean_explore.models import StatementContext
+from lean_explore.models import DeclarationPackage, StatementContext
 
 
 def _declaration(index: int, dependencies: list[str] | None = None) -> Declaration:
@@ -94,6 +94,22 @@ class TestInsertDeclarationsBatch:
 
         result = await async_db_session.execute(select(StatementContext))
         assert result.scalars().all() == []
+
+    async def test_package_is_recorded_for_the_declaration_that_is_stored(
+        self, async_db_session
+    ):
+        """The first package to declare a name is recorded as having it."""
+        first = _declaration(0).model_copy(update={"package": "first"})
+        same_name = first.model_copy(update={"package": "second"})
+
+        await insert_declarations_batch(
+            async_db_session, [first, same_name, _declaration(1)]
+        )
+
+        result = await async_db_session.execute(select(DeclarationPackage))
+        assert [(row.name, row.package) for row in result.scalars()] == [
+            ("Test.Declaration0", "first")
+        ]
 
     async def test_empty_dependencies_stored_as_null(self, async_db_session):
         """Test that None and empty dependency lists are stored as NULL."""

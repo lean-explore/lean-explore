@@ -42,7 +42,7 @@ async def test_update_runs_in_place_of_parsing(tmp_path, recorded_steps, monkeyp
         sources_lock,
     )
 
-    async def update_step(engine, extraction_path):
+    async def update_step(engine, extraction_path, prune):
         recorded_steps.append(("_run_update_step", (engine, extraction_path), {}))
         with pytest.raises(ExtractionBusyError):
             with extraction_lock(tmp_path, exclusive=False):
