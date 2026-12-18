@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LeanExplore package registry",
+  "description": "Lean repositories that the extraction pipeline fetches and parses. Fields not listed here are kept and ignored.",
+  "type": "object",
+  "required": ["version", "packages"],
+  "properties": {
+    "version": {"const": 1},
+    "packages": {"type": "array", "items": {"$ref": "#/$defs/package"}}
+  },
+  "$defs": {
+    "package": {
+      "type": "object",
+      "required": ["name", "repo", "ref", "licence"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,99}$", "description": "Unique registry name. A name that an earlier registry file lists is skipped."},
+        "repo": {"type": "string", "pattern": "^https://\\S+$", "description": "Git URL of the repository. A repository that an earlier registry file lists is skipped."},
+        "ref": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/@+-]{0,199}$", "description": "HEAD for the default branch, latest-tag for the newest release tag, or a branch, tag or full commit hash."},
+        "licence": {"type": "string", "minLength": 1, "description": "SPDX licence identifier or expression. NOASSERTION, NONE and UNLICENSED entries are skipped."},
+        "toolchain": {"type": "string", "description": "Content of the repository's lean-toolchain file. Recorded, not used."},
+        "stars": {"type": "integer", "minimum": 0, "description": "Repository stars when the entry was written. Recorded, not used."},
+        "trusted": {"type": "boolean", "default": false, "description": "Whether somebody has read the package's build scripts. Recorded, not used: extraction reads sources and builds no package."},
+        "include": {"type": "array", "items": {"type": "string"}, "description": "Path globs, relative to the repository root, of the Lean files to index. ** matches any number of directories."},
+        "module_root": {"type": "string", "default": "", "description": "Directory, relative to the repository root, that module names are counted from."},
+        "module_prefixes": {"type": "array", "items": {"type": "string"}, "description": "Module name prefixes that belong to the package. Without prefixes and globs every Lean file is indexed."},
+        "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Registry names of the packages it imports. Their sources give notation and names to the parser."}
+      }
+    }
+  }
+}

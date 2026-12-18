@@ -1,9 +1,13 @@
-"""Command-line options of the embeddings step, and parsing of option values."""
+"""Command-line options shared by the extraction commands, and their parsing."""
 
+import functools
 from collections.abc import Callable
-from typing import TypeVar
+from pathlib import Path
+from typing import Any, TypeVar, cast
 
 import click
+
+from lean_explore.extract.packages.registry_file import install_registry_files
 
 CommandT = TypeVar("CommandT", bound=Callable[..., object])
 
@@ -45,12 +49,111 @@ _EMBEDDING_OPTIONS = [
     ),
 ]
 
+_INFORMALIZE_OPTIONS = [
+    click.option(
+        "--informalize-provider",
+        type=click.Choice(["openrouter", "codex", "codex-server", "claude"]),
+        default="openrouter",
+        help="Model provider: the OpenRouter API, or the Codex or Claude CLI",
+    ),
+    click.option(
+        "--informalize-model",
+        default=None,
+        help="Model for generating informalizations (default: the provider's)",
+    ),
+    click.option(
+        "--informalize-reasoning-effort",
+        default=None,
+        help="Reasoning effort to request (default: the provider's; none for codex)",
+    ),
+    click.option(
+        "--informalize-group-size",
+        type=click.IntRange(min=1),
+        default=8,
+        help="Declarations asked for in one request",
+    ),
+    click.option(
+        "--informalize-max-concurrent",
+        type=int,
+        default=10,
+        help="Maximum concurrent informalization requests",
+    ),
+    click.option(
+        "--informalize-packages",
+        default="",
+        help="Comma-separated packages to describe, in that order (default: all)",
+    ),
+    click.option(
+        "--informalize-limit",
+        type=int,
+        default=None,
+        help="Limit number of declarations to informalize (for testing)",
+    ),
+]
+
+REGISTRY_VARIABLE = "LEAN_EXPLORE_REGISTRY"
+"""Environment variable naming the registry files, separated like ``PATH``."""
+
+_REGISTRY_OPTIONS = [
+    click.option(
+        "--registry",
+        multiple=True,
+        type=click.Path(dir_okay=False, path_type=Path),
+        envvar=REGISTRY_VARIABLE,
+        help="Registry file listing the packages to extract, in place of the "
+        "built-in list. Repeatable, highest priority first; a missing file "
+        "after the first is skipped.",
+    ),
+    click.option(
+        "--registry-allow-file-urls",
+        is_flag=True,
+        help="Let registry entries name file:// repositories of this machine",
+    ),
+]
+
+
+def _add_options(command: CommandT, options: list) -> CommandT:
+    """Add options to a command so that its help lists them in order."""
+    for option in reversed(options):
+        command = option(command)
+    return command
+
 
 def embedding_options(command: CommandT) -> CommandT:
     """Add the options of the embeddings step to a command, in order."""
-    for option in reversed(_EMBEDDING_OPTIONS):
-        command = option(command)
-    return command
+    return _add_options(command, _EMBEDDING_OPTIONS)
+
+
+def informalize_options(command: CommandT) -> CommandT:
+    """Add the options of the informalization step to a command, in order."""
+    return _add_options(command, _INFORMALIZE_OPTIONS)
+
+
+def registry_options(command: CommandT) -> CommandT:
+    """Add the options that replace the built-in package list, in order.
+
+    The registry files they name are installed before the command runs, and
+    the command itself does not receive the options.
+
+    Raises:
+        click.UsageError: When the command is called, if a registry file is
+            missing or malformed.
+    """
+
+    @functools.wraps(command)
+    def with_registry(
+        *arguments: Any,
+        registry: tuple[Path, ...],
+        registry_allow_file_urls: bool,
+        **options: Any,
+    ) -> object:
+        try:
+            install_registry_files(registry, registry_allow_file_urls)
+        except (ValueError, FileNotFoundError) as error:
+            raise click.UsageError(str(error)) from error
+        return command(*arguments, **options)
+
+    return _add_options(cast(CommandT, with_registry), _REGISTRY_OPTIONS)
 
 
 def split_names(value: str) -> list[str]:

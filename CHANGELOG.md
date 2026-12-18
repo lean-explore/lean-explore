@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Registry files: `python -m lean_explore.extract --registry FILE`
+  (repeatable, or `LEAN_EXPLORE_REGISTRY`) reads the packages to extract from
+  JSON files in place of the built-in list, merging a curated file with one a
+  discovery tool writes. `registry/packages.json` reproduces the built-in
+  list and `registry/packages.schema.json` describes the format. A registry
+  package is read from its sources and never built. See
+  `docs/extraction-pipeline.md`.
+- A package configuration can pin the branch, tag or commit to extract
+  (`git_ref`) and name the files to index with path globs (`include`).
+- `extract --update` tells packages apart by the repository in each
+  declaration's source link, so packages without module prefixes, or with
+  modules of the same name, keep their own rows.
+- Extraction logs, per package, how many declarations were skipped because
+  an earlier package already has the name.
 - Search styles: `fusion`, `reranker` (the default, unchanged), `tree`,
   `tree+reranker` and `tree+jev`, chosen per search with a `ranking` argument
   on `SearchEngine.search`, `Service.search`, the MCP search tools, the API

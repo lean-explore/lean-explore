@@ -28,6 +28,8 @@ from lean_explore.extract.lock import (
 from lean_explore.extract.options import (
     embedding_devices_for,
     embedding_options,
+    informalize_options,
+    registry_options,
     split_names,
 )
 from lean_explore.extract.resolve import (
@@ -378,46 +380,9 @@ async def run_pipeline(
     default=None,
     help="Run FAISS index building step (uses latest extraction)",
 )
-@click.option(
-    "--informalize-provider",
-    type=click.Choice(["openrouter", "codex", "codex-server", "claude"]),
-    default="openrouter",
-    help="Model provider: the OpenRouter API, or the Codex or Claude CLI",
-)
-@click.option(
-    "--informalize-model",
-    default=None,
-    help="Model for generating informalizations (default: the provider's)",
-)
-@click.option(
-    "--informalize-reasoning-effort",
-    default=None,
-    help="Reasoning effort to request (default: the provider's; none for codex)",
-)
-@click.option(
-    "--informalize-group-size",
-    type=click.IntRange(min=1),
-    default=8,
-    help="Declarations asked for in one request",
-)
-@click.option(
-    "--informalize-max-concurrent",
-    type=int,
-    default=10,
-    help="Maximum concurrent informalization requests",
-)
-@click.option(
-    "--informalize-packages",
-    default="",
-    help="Comma-separated packages to describe, in that order (default: all)",
-)
-@click.option(
-    "--informalize-limit",
-    type=int,
-    default=None,
-    help="Limit number of declarations to informalize (for testing)",
-)
+@informalize_options
 @embedding_options
+@registry_options
 @click.option("--verbose", is_flag=True, help="Enable verbose logging")
 def main(
     run_doc_gen4: bool,

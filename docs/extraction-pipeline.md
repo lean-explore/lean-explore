@@ -334,6 +334,8 @@ commonly used flags:
 | `--embedding-batch-size` | `250` | Lower this if you hit OOM. |
 | `--embedding-max-seq-length` | `512` | Lower this to reduce memory. |
 | `--embedding-server-url` | none | Delegate embeddings to a separate process (e.g., `http://localhost:5001`) to keep GPU memory free elsewhere. |
+| `--registry` | the built-in list | Registry file listing the packages to extract; repeatable. Also read from `LEAN_EXPLORE_REGISTRY`. See [Registry files](#registry-files). |
+| `--registry-allow-file-urls` | off | Let registry entries name `file://` repositories of this machine. |
 | `--verbose` | off | Verbose logging. |
 
 *When you pass any stage flag explicitly, stages you did not mention default
@@ -394,6 +396,65 @@ Adding a package means adding a `PackageConfig` to the registry.
 A package can still be built and read from doc-gen4 output by leaving its
 `extraction` at `ExtractionMethod.DOCGEN` and creating a Lake workspace for it
 under `lean/<name>/`.
+
+## Registry files
+
+The package list can come from JSON files in place of the built-in registry:
+
+```bash
+python -m lean_explore.extract --run-doc-gen4 --update \
+    --registry registry/packages.json --registry /srv/discovered.json
+```
+
+`--registry` may be repeated, and `LEAN_EXPLORE_REGISTRY` names the files
+when the option is not given, separated like `PATH`. With neither, the
+built-in list is used, unchanged. `registry/packages.json` is the built-in
+list written as a registry file (a test keeps the two equal), and
+`registry/packages.schema.json` is the JSON schema of a registry file.
+
+A file is `{"version": 1, "packages": [...]}`. Each package is an object:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `name` | yes | Registry name: lower-case letters, digits, `.`, `_` and `-`. |
+| `repo` | yes | `https://` URL of the git repository. |
+| `ref` | yes | `HEAD` for the default branch, `latest-tag` for the newest release tag, or a branch, a tag or a full commit hash to pin. |
+| `licence` | yes | SPDX identifier or expression. A package whose licence is `NOASSERTION`, `NONE` or `UNLICENSED` is left out. |
+| `include` | no | Path globs, from the repository root, of the Lean files to index. `**` matches any number of directories. |
+| `module_root` | no | Directory, from the repository root, that module names are counted from. |
+| `module_prefixes` | no | Module name prefixes that belong to the package. |
+| `depends_on` | no | Registry names of the packages it imports; their sources give the parser notation and names. |
+| `toolchain`, `stars`, `trusted` | no | Recorded, not used. |
+
+Other fields are kept and ignored, so a tool that writes a registry can
+record more. A package with neither `include` nor `module_prefixes` indexes
+every `.lean` file of its repository except the lakefile; with both, a file
+must match both.
+
+The files are merged in the order given. The first must exist; a later one,
+such as the output of a discovery tool, is skipped while it is missing. A
+package whose name or repository an earlier file lists is skipped.
+
+What to expect from packages that nobody curated:
+
+- A registry package is always read from its sources. Nothing of it is built
+  or run, also when its entry says `trusted`.
+- Every field is checked before it reaches git or the file system: a ref or
+  a path that could be read as an option or lead out of the repository is
+  refused, and so is a `file://` repository unless
+  `--registry-allow-file-urls` is given. A file that a link in the
+  repository leads to outside the checkout is not read.
+- A declaration name is stored once. When two packages declare one name, the
+  package extracted first keeps it, and the log says how many declarations of
+  each later package were skipped for that reason.
+- Two packages can each have a module of one name, such as `Main`. A stored
+  declaration belongs to the package whose repository its source link names,
+  so an update deletes a declaration that is gone from the right package.
+- A package that is taken out of the registry files keeps its rows, like one
+  taken out of the built-in list (see
+  [Keep one extraction up to date](#keep-one-extraction-up-to-date)).
+- `--informalize-packages` selects declarations by module prefix, so it
+  cannot name a package without prefixes.
 
 ## Packages without a build
 
