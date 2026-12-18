@@ -1,21 +1,38 @@
 """Classify candidate repositories with a language model.
 
 The prompt holds a repository's metadata, a README excerpt and a sample of its
-declaration statements. The answer must be one JSON object, which
-``parse_answer`` validates; a malformed answer is sent back with the error and
-asked for again. A verdict is cached under a fingerprint of the prompt and is
-refreshed when the prompt changes or the verdict gets old.
+declaration statements. All of it comes from the repository, so every value is
+validated or stripped of control characters first, and the whole of it is put
+in one block between two marker lines that carry a random token chosen for the
+request. The instructions say that nothing inside the block is an instruction.
+
+The answer must be one JSON object, which ``parse_answer`` validates; a
+malformed answer is sent back with the error and asked for again. A verdict is
+cached under a fingerprint of the instructions, the model, the commit and the
+prompt, and is refreshed when any of them changes or the verdict gets old.
 """
 
+import functools
 import hashlib
 import json
 import re
+import secrets
 from dataclasses import asdict, dataclass
 from datetime import date
 from importlib import resources
 from typing import Any, Protocol
 
 from lean_explore.extract.discovery.filters import days_since
+from lean_explore.extract.discovery.sanitise import (
+    MAX_DESCRIPTION_CHARACTERS,
+    clean_block,
+    clean_count,
+    clean_licence,
+    clean_line,
+    clean_revision,
+    clean_toolchain,
+    clean_topics,
+)
 from lean_explore.extract.discovery.settings import DiscoverySettings
 
 CATEGORIES = (
@@ -49,6 +66,7 @@ MAX_REASON_CHARACTERS = 300
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 
 
+@functools.cache
 def system_prompt() -> str:
     """Return the classification instructions shipped with the package."""
     return (
@@ -123,7 +141,7 @@ def parse_answer(text: str) -> Verdict:
         area=_normalise_label(answer["area"], AREAS, "area"),
         quality=quality,
         index=answer["index"],
-        reason=" ".join(reason.split())[:MAX_REASON_CHARACTERS],
+        reason=clean_line(reason, MAX_REASON_CHARACTERS),
     )
 
 
@@ -139,9 +157,17 @@ def should_index(verdict: Verdict, settings: DiscoverySettings) -> bool:
 def _mathlib_line(probe: dict[str, Any]) -> str:
     """Describe the Mathlib dependency of a probe."""
     mathlib = probe.get("mathlib")
-    if not mathlib:
+    if not isinstance(mathlib, dict):
         return "not a dependency"
-    return mathlib.get("input_rev") or mathlib.get("rev", "")[:12] or "unpinned"
+    revision = clean_revision(mathlib.get("input_rev")) or clean_revision(
+        mathlib.get("rev")
+    )
+    return revision[:40] if revision else "unpinned"
+
+
+def _count(sources: dict[str, Any], name: str) -> int:
+    """Read a count of the source summary as a non-negative integer."""
+    return clean_count(sources.get(name))
 
 
 def describe_repository(
@@ -151,49 +177,110 @@ def describe_repository(
     settings: DiscoverySettings,
     today: date,
 ) -> tuple[str, str]:
-    """Write the user message of a classification prompt.
+    """Write the repository data of a classification prompt.
+
+    Every value is validated or cleaned here, whatever an earlier stage
+    stored, because the cache may hold records written before a check existed.
 
     Returns:
         The stable part (description, files, README, statements) and the
         volatile part (stars, forks, push date). Only the stable part enters
         the fingerprint, so a new star does not trigger a new classification.
     """
-    readme = (probe.get("readme") or "")[: settings.readme_characters] or "(none)"
-    samples = sources.get("samples") or []
+    readme = clean_block(probe.get("readme"), settings.readme_characters) or "(none)"
+    # Every README line is quoted, so none of them can pass for a field line.
+    quoted_readme = "\n".join(f"> {line}" for line in readme.split("\n"))
+    description = clean_line(record.get("description"), MAX_DESCRIPTION_CHARACTERS)
+    samples = [
+        clean_line(statement, settings.statement_characters)
+        for statement in (sources.get("samples") or [])[: settings.statement_samples]
+    ]
     stable = [
-        f"Repository: {record['full_name']}",
-        f"Description: {record.get('description') or '(none)'}",
-        f"Topics: {', '.join(record.get('topics') or []) or '(none)'}",
-        f"Licence: {record.get('licence')}",
-        f"Toolchain: {probe.get('toolchain')}; Mathlib: {_mathlib_line(probe)}",
-        f"Lean files: {sources.get('lean_files', 0)}; authored declarations: "
-        f"{sources.get('declarations', 0)} (theorems {sources.get('theorems', 0)}, "
-        f"{sources.get('sorries', 0)} of them ending in sorry; "
-        f"{sources.get('documented', 0)} with doc comments)",
-        f'README excerpt:\n"""\n{readme}\n"""',
+        f"Repository: {clean_line(record.get('full_name'), 150)}",
+        f"Description: {description or '(none)'}",
+        f"Topics: {', '.join(clean_topics(record.get('topics'))) or '(none)'}",
+        f"Licence: {clean_licence(record.get('licence')) or '(none)'}",
+        f"Toolchain: {clean_toolchain(probe.get('toolchain')) or '(unknown)'}; "
+        f"Mathlib: {_mathlib_line(probe)}",
+        f"Lean files: {_count(sources, 'lean_files')}; authored declarations: "
+        f"{_count(sources, 'declarations')} (theorems {_count(sources, 'theorems')}, "
+        f"{_count(sources, 'sorries')} of them ending in sorry; "
+        f"{_count(sources, 'documented')} with doc comments)",
+        f"README excerpt:\n{quoted_readme}",
         "Declaration sample:",
         *(f"- {statement}" for statement in samples),
     ]
     pushed_days = days_since(record.get("pushed_at"), today)
     volatile = (
-        f"Stars: {record.get('stars', 0)}; forks: {record.get('forks', 0)}; "
-        f"created: {(record.get('created_at') or '')[:10]}; last push "
+        f"Stars: {clean_count(record.get('stars'))}; "
+        f"forks: {clean_count(record.get('forks'))}; "
+        f"created: {clean_line(record.get('created_at'), 10)}; last push "
         f"{pushed_days} days ago; archived: {'yes' if record.get('archived') else 'no'}"
     )
     return "\n".join(stable), volatile
 
 
-def build_messages(stable: str, volatile: str) -> list[dict[str, str]]:
-    """Assemble the chat messages of one classification request."""
+def fence(data: str, token: str | None = None) -> str:
+    """Put repository data between two marker lines that carry a random token.
+
+    Args:
+        data: Everything in the prompt that comes from the repository.
+        token: Token to use, for tests; by default a new random one that does
+            not occur in the data.
+
+    Returns:
+        The user message: a line that names the token, the block and a closing
+        request.
+
+    Raises:
+        ValueError: If a given token occurs in the data.
+    """
+    if token is None:
+        token = secrets.token_hex(16)
+        while token in data:
+            token = secrets.token_hex(16)
+    elif token in data:
+        raise ValueError("The marker token occurs in the repository data")
+    return (
+        f"Marker token: {token}\n"
+        f"BEGIN REPOSITORY DATA {token}\n"
+        f"{data}\n"
+        f"END REPOSITORY DATA {token}\n"
+        "Classify the repository described by the data above. "
+        "Reply with the JSON object only."
+    )
+
+
+def build_messages(
+    stable: str, volatile: str, token: str | None = None
+) -> list[dict[str, str]]:
+    """Assemble the chat messages of one classification request.
+
+    Args:
+        stable: Stable part from ``describe_repository``.
+        volatile: Volatile part from ``describe_repository``.
+        token: Marker token, for tests; random by default.
+    """
     return [
         {"role": "system", "content": system_prompt()},
-        {"role": "user", "content": f"{stable}\n{volatile}"},
+        {"role": "user", "content": fence(f"{stable}\n{volatile}", token)},
     ]
 
 
-def fingerprint(stable: str) -> str:
-    """Hash the instructions and the stable part of a prompt."""
-    digest = hashlib.sha256((system_prompt() + "\0" + stable).encode("utf-8"))
+def fingerprint(stable: str, model: str | None, revision: str | None) -> str:
+    """Hash what a verdict was given for.
+
+    Args:
+        stable: Stable part of the repository data.
+        model: Model that classifies.
+        revision: Commit the data was read from.
+
+    Returns:
+        A hash of the instructions, the model, the commit and the data. A
+        verdict stored under another fingerprint is about something else.
+    """
+    parts = [system_prompt(), model or "", revision or "", stable]
+    digest = hashlib.sha256("\0".join(parts).encode("utf-8"))
     return digest.hexdigest()[:16]
 
 
@@ -240,7 +327,8 @@ async def classify_messages(
         if completion.usage:
             usage["prompt_tokens"] += completion.usage.prompt_tokens
             usage["completion_tokens"] += completion.usage.completion_tokens
-        answer = completion.choices[0].message.content or ""
+        choices = getattr(completion, "choices", None) or []
+        answer = (choices[0].message.content or "") if choices else ""
         try:
             return parse_answer(answer), usage
         except AnswerError as caught:

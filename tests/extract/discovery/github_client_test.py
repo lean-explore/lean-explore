@@ -2,10 +2,12 @@
 
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from lean_explore.extract.discovery.github_client import (
+    NO_RESPONSE,
     GithubClient,
     GithubError,
     parse_included_output,
@@ -28,11 +30,15 @@ class FakeGh:
         self.outputs = outputs
         self.commands: list[list[str]] = []
         self.sleeps: list[float] = []
+        self.timeouts: list[float | None] = []
 
     def run(self, command, input=None, **kwargs):
-        """Return the next output as a completed process."""
+        """Return the next output as a completed process, or raise it."""
         self.commands.append(command)
+        self.timeouts.append(kwargs.get("timeout"))
         stdout = self.outputs.pop(0)
+        if isinstance(stdout, Exception):
+            raise stdout
         return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="error")
 
     def client(self) -> GithubClient:
@@ -139,11 +145,40 @@ class TestRequests:
         with pytest.raises(GithubError):
             fake.client().get("x")
 
-    def test_no_output(self):
-        """A gh failure without HTTP output raises."""
-        fake = FakeGh([""])
-        with pytest.raises(GithubError, match="error"):
+    def test_no_output_is_retried_then_raised(self):
+        """A gh failure without HTTP output is tried again, then raises status 0."""
+        fake = FakeGh(["", "", ""])
+        with pytest.raises(GithubError, match="error") as raised:
             fake.client().get("x")
+        assert raised.value.status == NO_RESPONSE
+        assert len(fake.commands) == 3
+        assert fake.sleeps == [5.0, 10.0]
+
+    def test_no_output_then_success(self):
+        """A passing failure of gh does not fail the request."""
+        fake = FakeGh(["", _output(200, {"ok": True})])
+        assert fake.client().get("x").body == {"ok": True}
+
+    def test_every_command_has_a_timeout(self):
+        """A gh command that hangs is cut off and counts as no response."""
+        expired = subprocess.TimeoutExpired("gh", 60)
+        fake = FakeGh([expired, _output(200, {"ok": True})])
+        client = fake.client()
+        assert client.get("x").body == {"ok": True}
+        assert fake.timeouts == [60.0, 60.0]
+        assert client.request_count == 2
+
+    def test_request_count_is_safe_across_threads(self):
+        """Requests from several threads are all counted."""
+        client = GithubClient(
+            runner=lambda command, **kwargs: subprocess.CompletedProcess(
+                command, 0, stdout=_output(200, {}), stderr=""
+            ),
+            sleep=lambda seconds: None,
+        )
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: client.get("x"), range(400)))
+        assert client.request_count == 400
 
 
 class TestGraphql:
@@ -152,8 +187,13 @@ class TestGraphql:
     def test_data_and_node_errors(self):
         """Errors about single nodes leave the data usable."""
         body = {"data": {"nodes": [None]}, "errors": [{"message": "not found"}]}
-        fake = FakeGh([_output(200, body)])
-        assert fake.client().graphql("query", {"ids": ["x"]}) == {"nodes": [None]}
+        fake = FakeGh([_output(200, body), _output(200, body)])
+        client = fake.client()
+        assert client.graphql("query", {"ids": ["x"]}) == {"nodes": [None]}
+        assert client.graphql_with_errors("query", {"ids": ["x"]}) == (
+            {"nodes": [None]},
+            [{"message": "not found"}],
+        )
         assert fake.commands[0][-3:] == ["graphql", "--input", "-"]
 
     def test_errors_without_data(self):

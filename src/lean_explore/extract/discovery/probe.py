@@ -5,6 +5,11 @@ listing, ``lean-toolchain``, ``lake-manifest.json``, both lakefiles and
 ``README.md`` at the head of the default branch. A README with another name is
 read in a second query. A probe is current while the repository's push date is
 unchanged, so a rerun only probes repositories pushed since.
+
+A repository is recorded as missing only when GitHub says, for that node, that
+it was not found. A query that fails, or a node that comes back empty for any
+other reason, is a failed attempt: nothing is stored for the repository and it
+is probed again later.
 """
 
 import json
@@ -13,15 +18,35 @@ import re
 import time
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from typing import Any
 
-from lean_explore.extract.discovery.github_client import GithubClient, GithubError
+from lean_explore.extract.discovery.github_client import (
+    NO_RESPONSE,
+    GithubClient,
+    GithubError,
+)
+from lean_explore.extract.discovery.retries import (
+    SYSTEMIC_FAILURE_STREAK,
+    FailureLog,
+    StageOutcome,
+)
+from lean_explore.extract.discovery.sanitise import (
+    clean_commit,
+    clean_revision,
+    clean_toolchain,
+)
+from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.discovery.store import DiscoveryStore
 
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 25
 README_STORED_CHARACTERS = 4000
+_SPLIT_STATUSES = (502, 504)
+"""Statuses GitHub answers when a query is too large; the batch is halved."""
+
+_NOT_FOUND = "NOT_FOUND"
 _README_NAMES = ("readme.md", "readme", "readme.rst", "readme.org", "readme.txt")
 
 PROBE_QUERY = """
@@ -80,8 +105,8 @@ def mathlib_from_manifest(manifest_text: str | None) -> dict[str, str] | None:
         package = entry.get("git", entry) if isinstance(entry, dict) else {}
         if str(package.get("name", "")).lower() == "mathlib":
             return {
-                "rev": str(package.get("rev") or ""),
-                "input_rev": str(package.get("inputRev") or ""),
+                "rev": clean_revision(package.get("rev")) or "",
+                "input_rev": clean_revision(package.get("inputRev")) or "",
             }
     return None
 
@@ -96,11 +121,11 @@ def mathlib_from_lakefile(lean_text: str | None, toml_text: str | None) -> str |
     for pattern in (_LAKEFILE_LEAN_GIT, _LAKEFILE_LEAN_RESERVOIR):
         match = pattern.search(lean_text or "")
         if match:
-            return match.group(1) or ""
+            return clean_revision(match.group(1)) or ""
     for block in _TOML_REQUIRE.findall(toml_text or ""):
         values = dict(_TOML_FIELD.findall(block))
         if values.get("name", "").lower() == "mathlib":
-            return values.get("rev", "")
+            return clean_revision(values.get("rev")) or ""
     return None
 
 
@@ -116,7 +141,12 @@ def clean_readme(text: str | None, limit: int = README_STORED_CHARACTERS) -> str
 
 
 def normalise_probe(node: dict[str, Any], pushed_at: str | None) -> dict[str, Any]:
-    """Turn one GraphQL repository node into a probe record."""
+    """Turn one GraphQL repository node into a probe record.
+
+    The toolchain, the commit, the branch and the Mathlib revisions are kept
+    only when they have the expected form; the raw toolchain text is never
+    stored.
+    """
     branch = node.get("defaultBranchRef") or {}
     root = node.get("root") or {}
     entries = [entry["name"] for entry in root.get("entries") or []]
@@ -128,12 +158,14 @@ def normalise_probe(node: dict[str, Any], pushed_at: str | None) -> dict[str, An
     if mathlib is None and lakefile_mathlib is not None:
         mathlib = {"rev": "", "input_rev": lakefile_mathlib}
     readme = _text(node, "readme")
+    toolchain_text = (_text(node, "toolchain") or "").strip()
     return {
         "pushed_at": pushed_at,
-        "commit": (branch.get("target") or {}).get("oid"),
-        "branch": branch.get("name"),
+        "commit": clean_commit((branch.get("target") or {}).get("oid")),
+        "branch": clean_revision(branch.get("name")),
         "root_entries": entries,
-        "toolchain": (_text(node, "toolchain") or "").strip() or None,
+        "toolchain": clean_toolchain(toolchain_text),
+        "has_toolchain_file": bool(toolchain_text),
         "has_manifest": manifest_text is not None,
         "has_lakefile": bool({"lakefile.lean", "lakefile.toml"} & set(entries)),
         "has_leanpkg": "leanpkg.toml" in entries,
@@ -165,23 +197,50 @@ def _readme_query(names: list[str]) -> str:
     return f"query({parameters}) {{ {' '.join(fields)} }}"
 
 
+def _missing_positions(errors: list[dict[str, Any]]) -> set[int]:
+    """Return the positions in ``nodes`` that GitHub reports as not found."""
+    positions = set()
+    for error in errors:
+        path = error.get("path") or []
+        if error.get("type") == _NOT_FOUND and len(path) == 2 and path[0] == "nodes":
+            positions.add(path[1])
+    return positions
+
+
 def _fetch_batch(
     client: GithubClient, records: list[dict[str, Any]]
-) -> list[dict[str, Any] | None]:
-    """Probe a batch, halving it when GitHub times out on its size."""
+) -> list[dict[str, Any] | GithubError]:
+    """Probe a batch, halving it when GitHub times out on its size.
+
+    Returns:
+        For each record, in order: the repository node, ``{"missing": True}``
+        when GitHub reports the node as not found, or the error that kept the
+        repository from being read.
+    """
     try:
-        data = client.graphql(
+        data, errors = client.graphql_with_errors(
             PROBE_QUERY, {"ids": [record["node_id"] for record in records]}
         )
-        return list(data.get("nodes") or [None] * len(records))
     except GithubError as error:
-        if len(records) == 1 or error.status not in (0, 502, 504):
+        if len(records) == 1 or error.status not in _SPLIT_STATUSES:
             logger.warning("Probe failed for %d repositories: %s", len(records), error)
-            return [None] * len(records)
+            return [error] * len(records)
         middle = len(records) // 2
         return _fetch_batch(client, records[:middle]) + _fetch_batch(
             client, records[middle:]
         )
+    nodes = data.get("nodes")
+    if not isinstance(nodes, list) or len(nodes) != len(records):
+        return [GithubError(200, "the answer does not match the query")] * len(records)
+    missing = _missing_positions(errors)
+    return [
+        node
+        if isinstance(node, dict) and node
+        else {"missing": True}
+        if position in missing
+        else GithubError(200, "empty node without a not-found error")
+        for position, node in enumerate(nodes)
+    ]
 
 
 def _fetch_other_readmes(
@@ -210,52 +269,103 @@ def _fetch_other_readmes(
 
 
 def _probe_batch(
-    client: GithubClient, batch: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    """Probe one batch; a repository GitHub no longer serves is marked missing."""
-    nodes = _fetch_batch(client, batch)
-    probes = [
-        normalise_probe(node, record["pushed_at"])
-        if node
-        else {"pushed_at": record["pushed_at"], "missing": True}
-        for node, record in zip(nodes, batch)
+    client: GithubClient, batch: list[dict[str, Any]], log: FailureLog
+) -> list[dict[str, Any] | GithubError]:
+    """Probe one batch; each result is a probe record or an error."""
+    if log.aborted:
+        return []
+    results: list[dict[str, Any] | GithubError] = []
+    for node, record in zip(_fetch_batch(client, batch), batch):
+        if isinstance(node, GithubError):
+            results.append(node)
+        elif node.get("missing"):
+            results.append({"pushed_at": record["pushed_at"], "missing": True})
+        else:
+            results.append(normalise_probe(node, record["pushed_at"]))
+    probed = [
+        (result, record)
+        for result, record in zip(results, batch)
+        if isinstance(result, dict) and not result.get("missing")
     ]
-    _fetch_other_readmes(client, probes, batch)
-    return probes
+    _fetch_other_readmes(
+        client, [probe for probe, _ in probed], [record for _, record in probed]
+    )
+    return results
+
+
+def _save_batch(
+    store: DiscoveryStore,
+    log: FailureLog,
+    batch: list[dict[str, Any]],
+    results: list[dict[str, Any] | GithubError],
+) -> None:
+    """Store the probes of a batch and count the repositories that failed."""
+    failed = []
+    for result, record in zip(results, batch):
+        if isinstance(result, GithubError):
+            failed.append(((record["key"], record["pushed_at"]), result))
+        else:
+            store.save_stage("probes", record["key"], record["pushed_at"], result)
+            log.succeeded()
+    if failed:
+        log.failed(
+            [repository for repository, _ in failed],
+            "probe-failed",
+            str(failed[0][1]),
+        )
 
 
 def probe_repositories(
     client: GithubClient,
     store: DiscoveryStore,
     records: list[dict[str, Any]],
+    settings: DiscoverySettings,
     jobs: int = 4,
-) -> int:
+    abort_after: int = SYSTEMIC_FAILURE_STREAK,
+    now: datetime | None = None,
+) -> StageOutcome:
     """Probe repositories whose cached probe is missing or older than their push.
 
     Args:
         client: GitHub client.
         store: Discovery cache; probes are saved as each batch completes.
         records: Listed repositories to probe if needed.
+        settings: Discovery settings (attempts and backoff).
         jobs: Number of queries in flight at once.
+        abort_after: Failed batches in a row that stop the stage.
+        now: Time of the run; defaults to the current time.
 
     Returns:
-        The number of repositories probed.
+        How many repositories were probed and how many of them failed.
     """
     cached = store.stage("probes")
+    now = now or datetime.now(timezone.utc)
+    log = FailureLog(store, "probes", settings, now, abort_after)
     stale = [
         record
         for record in records
-        if record["key"] not in cached
-        or cached[record["key"]][0] != record["pushed_at"]
+        if (
+            record["key"] not in cached
+            or cached[record["key"]][0] != record["pushed_at"]
+        )
+        and log.may_attempt(record["key"], record["pushed_at"])
     ]
     logger.info("Probing %d of %d repositories", len(stale), len(records))
-    batches = [stale[i : i + BATCH_SIZE] for i in range(0, len(stale), BATCH_SIZE)]
+    batches = [
+        stale[start : start + BATCH_SIZE] for start in range(0, len(stale), BATCH_SIZE)
+    ]
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = {pool.submit(_probe_batch, client, batch): batch for batch in batches}
+        futures = {
+            pool.submit(_probe_batch, client, batch, log): batch for batch in batches
+        }
         for done, future in enumerate(as_completed(futures), start=1):
             batch = futures.pop(future)
-            for probe, record in zip(future.result(), batch):
-                store.save_stage("probes", record["key"], record["pushed_at"], probe)
+            try:
+                results = future.result()
+            except Exception as error:  # noqa: BLE001 - one batch must not end the stage
+                logger.warning("Probe of %d repositories raised %r", len(batch), error)
+                results = [GithubError(NO_RESPONSE, repr(error))] * len(batch)
+            _save_batch(store, log, batch, results)
             if done % 40 == 0:
                 logger.info("Probed %d of %d batches", done, len(batches))
-    return len(stale)
+    return log.close()

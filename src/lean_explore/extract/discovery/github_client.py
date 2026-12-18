@@ -2,14 +2,16 @@
 
 Every request runs ``gh api --include`` so that the status line and the rate
 limit headers can be read. The client waits when a rate limit is exhausted and
-retries server errors and secondary rate limits. It only sends GET requests and
-GraphQL queries; it never writes to GitHub.
+retries server errors, secondary rate limits and commands that time out or
+print nothing. It only sends GET requests and GraphQL queries; it never writes
+to GitHub.
 """
 
 import json
 import logging
 import os
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -20,6 +22,12 @@ logger = logging.getLogger(__name__)
 EXECUTABLE_ENVIRONMENT_VARIABLE = "LEAN_EXPLORE_GH"
 _RETRY_STATUSES = {500, 502, 503, 504}
 _DEFAULT_BACKOFF_SECONDS = 30.0
+_COMMAND_TIMEOUT_SECONDS = 60.0
+_NO_RESPONSE_BACKOFF_SECONDS = 5.0
+_NO_RESPONSE_ATTEMPTS = 3
+NO_RESPONSE = 0
+"""Status of a request that got no HTTP response: ``gh`` timed out, could not
+connect or is not signed in."""
 
 
 class GithubError(RuntimeError):
@@ -83,38 +91,71 @@ class GithubClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.time,
         max_attempts: int = 6,
+        timeout_seconds: float = _COMMAND_TIMEOUT_SECONDS,
     ):
         """Configure the client.
 
         Args:
             executable: The ``gh`` command; defaults to ``LEAN_EXPLORE_GH`` or
-                ``gh``. From WSL, ``gh.exe`` reaches a Windows installation.
+                ``gh``.
             runner: Function with the signature of ``subprocess.run``.
             sleep: Function that waits a number of seconds.
             clock: Function that returns the current Unix time.
             max_attempts: Attempts per request before giving up.
+            timeout_seconds: Time one ``gh`` command may take.
         """
         self.executable = executable or os.getenv(EXECUTABLE_ENVIRONMENT_VARIABLE, "gh")
         self.runner = runner
         self.sleep = sleep
         self.clock = clock
         self.max_attempts = max_attempts
+        self.timeout_seconds = timeout_seconds
         self.request_count = 0
+        self._count_lock = threading.Lock()
 
     def _run(self, arguments: list[str], stdin: str | None) -> GithubResponse:
-        """Run one ``gh api`` command and parse what it printed."""
-        completed = self.runner(
-            [self.executable, "api", "--include", *arguments],
-            input=stdin,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
-        )
-        self.request_count += 1
+        """Run one ``gh api`` command and parse what it printed.
+
+        Raises:
+            GithubError: With status ``NO_RESPONSE`` if the command times out
+                or prints no HTTP response.
+        """
+        with self._count_lock:
+            self.request_count += 1
+        try:
+            completed = self.runner(
+                [self.executable, "api", "--include", *arguments],
+                input=stdin,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+                timeout=self.timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise GithubError(
+                NO_RESPONSE, f"gh timed out after {self.timeout_seconds:.0f} s"
+            ) from error
         if not completed.stdout.startswith("HTTP/"):
-            raise GithubError(0, completed.stderr.strip() or "no output from gh")
+            message = completed.stderr.strip()[:300] or "no output from gh"
+            raise GithubError(NO_RESPONSE, message)
         return parse_included_output(completed.stdout)
+
+    def _run_with_retry(
+        self, arguments: list[str], stdin: str | None
+    ) -> GithubResponse:
+        """Run a command, trying again a few times when it gets no response."""
+        attempts = min(self.max_attempts, _NO_RESPONSE_ATTEMPTS)
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._run(arguments, stdin)
+            except GithubError as error:
+                if error.status != NO_RESPONSE or attempt == attempts:
+                    raise
+                delay = _NO_RESPONSE_BACKOFF_SECONDS * 2 ** (attempt - 1)
+                logger.warning("%s; retrying in %.0f s", error, delay)
+                self.sleep(delay)
+        raise GithubError(NO_RESPONSE, "no attempts made")
 
     def _wait_seconds(self, response: GithubResponse) -> float | None:
         """Return how long to wait before retrying, or None to stop retrying."""
@@ -155,7 +196,7 @@ class GithubClient:
             GithubError: If the request fails or keeps failing.
         """
         for attempt in range(1, self.max_attempts + 1):
-            response = self._run(arguments, stdin)
+            response = self._run_with_retry(arguments, stdin)
             if response.status in (200, 304):
                 self._pace(response)
                 return response
@@ -166,7 +207,7 @@ class GithubClient:
                 "GitHub returned %s, retrying in %.0f s", response.status, delay
             )
             self.sleep(delay)
-        raise GithubError(0, "no attempts made")
+        raise GithubError(NO_RESPONSE, "no attempts made")
 
     def get(
         self, path: str, parameters: dict[str, str | int] | None = None
@@ -178,10 +219,22 @@ class GithubClient:
         return self.request(arguments)
 
     def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
-        """Run a GraphQL query and return its ``data``.
+        """Run a GraphQL query and return its ``data``, ignoring partial errors.
 
-        Errors about single nodes, such as a deleted repository, leave that
-        node null and are only logged.
+        Raises:
+            GithubError: If the response carries errors and no data, or stays
+                rate limited.
+        """
+        return self.graphql_with_errors(query, variables)[0]
+
+    def graphql_with_errors(
+        self, query: str, variables: dict[str, Any]
+    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Run a GraphQL query and return its ``data`` and its ``errors``.
+
+        An error about a single node, such as a deleted repository, leaves
+        that node null; the caller reads the error's ``type`` and ``path`` to
+        tell why.
 
         Raises:
             GithubError: If the response carries errors and no data, or stays
@@ -202,4 +255,4 @@ class GithubClient:
             raise GithubError(response.status, json.dumps(errors)[:300])
         for error in errors:
             logger.debug("GraphQL error: %s", error.get("message"))
-        return payload.get("data") or {}
+        return payload.get("data") or {}, errors

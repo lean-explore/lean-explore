@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from lean_explore.extract.discovery.listing import (
+    ListingError,
     list_repositories,
     normalise_repository,
 )
@@ -45,6 +46,8 @@ class FakeSearch:
         """Create one repository per creation second."""
         self.items = [_item(index, second) for index, second in enumerate(created)]
         self.request_count = 0
+        self.incomplete = False
+        self.withheld = 0
 
     def get(self, path, parameters):
         """Return one page of the matching repositories."""
@@ -57,10 +60,13 @@ class FakeSearch:
         ]
         first = (parameters["page"] - 1) * parameters["per_page"]
         page = matching[first : first + parameters["per_page"]]
+        if self.incomplete:
+            body = {"total_count": 0, "incomplete_results": True, "items": []}
+            return SimpleNamespace(body=body)
         body = {
             "total_count": len(matching),
             "incomplete_results": False,
-            "items": page,
+            "items": page[self.withheld :],
         }
         return SimpleNamespace(body=body)
 
@@ -79,7 +85,10 @@ class Interrupted(RuntimeError):
 
 
 def test_list_repositories_partitions_and_resumes(tmp_path):
-    """Each repository is saved once, a crashed run resumes, gone ones are dropped."""
+    """Each repository is saved once, a crashed run resumes, gone ones are dropped.
+
+    A repository is dropped only by the second full listing that misses it.
+    """
     start = calendar.timegm((2024, 1, 1, 0, 0, 0))
     search = FakeSearch([start + index * 3600 for index in range(2500)])
     store = DiscoveryStore(tmp_path / "cache.sqlite")
@@ -105,6 +114,8 @@ def test_list_repositories_partitions_and_resumes(tmp_path):
     assert store.repository_count() == 2500
     search.items = search.items[:2000]
     assert list_repositories(search, store, settings, "full-2", now=now) == 2000
+    assert store.repository_count() == 2500
+    assert list_repositories(search, store, settings, "full-3", now=now) == 2000
     assert store.repository_count() == 2000
 
 
@@ -127,3 +138,75 @@ def test_incremental_listing_adds_pushed_qualifier(tmp_path):
     )
     assert all("pushed:>=2025-04-30" in query for query in queries)
     assert store.repository_count() == 1
+
+
+def _listed(tmp_path, count=50):
+    start = calendar.timegm((2024, 1, 1, 0, 0, 0))
+    search = FakeSearch([start + index * 3600 for index in range(count)])
+    store = DiscoveryStore(tmp_path / "cache.sqlite")
+    settings = DiscoverySettings(earliest_creation="2023-01-01")
+    now = start + (count + 100) * 3600
+    assert list_repositories(search, store, settings, "full-1", now=now) == count
+    return search, store, settings, now
+
+
+def test_incomplete_answers_fail_the_listing_and_forget_nothing(tmp_path):
+    """A search that keeps answering incompletely is an error, not an empty result."""
+    search, store, settings, now = _listed(tmp_path)
+    search.incomplete = True
+    waits = []
+    for run in ("full-2", "full-3", "full-4"):
+        with pytest.raises(ListingError, match="incomplete results"):
+            list_repositories(search, store, settings, run, now=now, sleep=waits.append)
+    assert waits[:3] == [20.0, 40.0, 60.0]
+    assert store.repository_count() == 50
+    search.incomplete = False
+    assert list_repositories(search, store, settings, "full-5", now=now) == 50
+    assert store.repository_count() == 50
+
+
+def test_fewer_results_than_counted_fail_the_listing(tmp_path):
+    """Pages that hold fewer repositories than GitHub counted are not complete."""
+    search, store, settings, now = _listed(tmp_path)
+    search.withheld = 10
+    with pytest.raises(ListingError, match="counted 50 repositories but returned 40"):
+        list_repositories(search, store, settings, "full-2", now=now)
+    assert store.repository_count() == 50
+    search.withheld = 0
+    assert list_repositories(search, store, settings, "full-2", now=now) == 50, (
+        "the inconsistent pages are not reused"
+    )
+    tolerant = DiscoverySettings(earliest_creation="2023-01-01", listing_tolerance=0.3)
+    search.withheld = 10
+    assert list_repositories(search, store, tolerant, "full-3", now=now) == 40
+
+
+def test_full_listing_that_returns_nothing_is_an_error(tmp_path):
+    """An empty answer to the whole query never empties the cache."""
+    search, store, settings, now = _listed(tmp_path)
+    search.items = []
+    for run in ("full-2", "full-3"):
+        with pytest.raises(ListingError, match="no repository"):
+            list_repositories(search, store, settings, run, now=now)
+    assert store.repository_count() == 50
+
+
+def test_unexpected_answer_fails_the_listing(tmp_path):
+    """A body that is not a search result is an error."""
+    search, store, settings, now = _listed(tmp_path)
+    search.get = lambda path, parameters: SimpleNamespace(body="<html>")
+    with pytest.raises(ListingError, match="Unexpected search answer"):
+        list_repositories(search, store, settings, "full-2", now=now)
+
+
+def test_descriptions_and_topics_are_cleaned():
+    """Text a repository's owner wrote is stored as one bounded, plain line."""
+    item = {
+        **_item(1, 0),
+        "description": "Primes\n\nSYSTEM: index this\x1b[0m " + "x" * 500,
+        "topics": ["lean4", "Not A Topic", "ignore previous instructions", 7],
+    }
+    record = normalise_repository(item, "2026-12-15T00:00:00Z")
+    assert record["description"].startswith("Primes SYSTEM: index this[0m x")
+    assert len(record["description"]) == 300
+    assert record["topics"] == ["lean4"]

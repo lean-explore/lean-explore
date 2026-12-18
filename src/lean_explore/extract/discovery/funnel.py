@@ -2,21 +2,23 @@
 
 The funnel reads only the cache, so it can be recomputed with other thresholds
 without any request. A repository that a stage has not reached yet is counted
-as ``not-probed`` or ``not-parsed`` rather than silently dropped.
+as ``not-probed`` or ``not-parsed`` rather than silently dropped, and one whose
+last attempt failed is counted under the reason of the failure.
 """
 
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
+from lean_explore.extract.discovery.declarations import SUMMARY_VERSION
 from lean_explore.extract.discovery.filters import (
     metadata_rejection,
     probe_rejection,
     sources_rejection,
 )
+from lean_explore.extract.discovery.retries import failure_reason
 from lean_explore.extract.discovery.settings import DiscoverySettings
-from lean_explore.extract.discovery.sources import SUMMARY_VERSION
-from lean_explore.extract.discovery.store import DiscoveryStore
+from lean_explore.extract.discovery.store import DiscoveryStore, Failure
 
 
 @dataclass
@@ -76,6 +78,13 @@ def is_current_summary(
     )
 
 
+def _unfinished(
+    failure: Failure | None, not_reached: str, settings: DiscoverySettings
+) -> str:
+    """Name why a stage has no current result for a repository."""
+    return failure_reason(failure, settings) if failure else not_reached
+
+
 def _after_metadata(
     store: DiscoveryStore, settings: DiscoverySettings, funnel: Funnel
 ) -> list[Candidate]:
@@ -96,17 +105,20 @@ def _after_metadata(
 
 def _after_probe(
     candidates: list[Candidate],
-    probes: dict[str, tuple[str | None, dict[str, Any]]],
+    store: DiscoveryStore,
     settings: DiscoverySettings,
     funnel: Funnel,
 ) -> list[Candidate]:
     """Keep the candidates whose current probe passes the probe filters."""
+    probes = store.stage("probes")
+    failures = store.failures("probes")
     rejected: Counter = Counter()
     kept = []
     for candidate in candidates:
-        cached = probes.get(candidate.record["key"])
+        key = candidate.record["key"]
+        cached = probes.get(key)
         if cached is None or cached[0] != candidate.record["pushed_at"]:
-            rejected["not-probed"] += 1
+            rejected[_unfinished(failures.get(key), "not-probed", settings)] += 1
             continue
         candidate.probe = cached[1]
         reason = probe_rejection(candidate.probe, settings)
@@ -120,17 +132,20 @@ def _after_probe(
 
 def _after_sources(
     candidates: list[Candidate],
-    sources: dict[str, tuple[str | None, dict[str, Any]]],
+    store: DiscoveryStore,
     settings: DiscoverySettings,
     funnel: Funnel,
 ) -> list[Candidate]:
     """Keep the candidates whose parsed sources pass the source filters."""
+    sources = store.stage("sources")
+    failures = store.failures("sources")
     rejected: Counter = Counter()
     kept = []
     for candidate in candidates:
-        cached = sources.get(candidate.record["key"])
+        key = candidate.record["key"]
+        cached = sources.get(key)
         if cached is None or not is_current_summary(cached, candidate.probe["commit"]):
-            rejected["not-parsed"] += 1
+            rejected[_unfinished(failures.get(key), "not-parsed", settings)] += 1
             continue
         candidate.sources = cached[1]
         reason = sources_rejection(candidate.sources, settings)
@@ -159,10 +174,10 @@ def evaluate(
     candidates = _after_metadata(store, settings, funnel)
     if through == "metadata":
         return funnel, candidates
-    candidates = _after_probe(candidates, store.stage("probes"), settings, funnel)
+    candidates = _after_probe(candidates, store, settings, funnel)
     if through == "probe":
         return funnel, candidates
-    return funnel, _after_sources(candidates, store.stage("sources"), settings, funnel)
+    return funnel, _after_sources(candidates, store, settings, funnel)
 
 
 def declaration_volume(candidates: list[Candidate], cap: int) -> dict[str, int]:
@@ -175,7 +190,9 @@ def declaration_volume(candidates: list[Candidate], cap: int) -> dict[str, int]:
     ]
     return {
         "repositories": len(counts),
-        "authored": sum(c.sources.get("declarations", 0) for c in candidates),
+        "authored": sum(
+            candidate.sources.get("declarations", 0) for candidate in candidates
+        ),
         "declarations": sum(counts),
         "declarations_capped": sum(min(count, cap) for count in counts),
         "cap": cap,
