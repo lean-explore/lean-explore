@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import shutil
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -111,6 +112,70 @@ def point(root: Path, link: str, version: str) -> None:
     os.replace(temporary, root / link)
 
 
+def fsync_directory(directory: Path) -> None:
+    """Flush a directory's entries, so a rename or a link in it lasts."""
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def fsync_tree(directory: Path) -> None:
+    """Flush every file and directory below a directory, and the directory."""
+    for parent, _, names in os.walk(directory):
+        for name in names:
+            with open(Path(parent) / name, "rb") as handle:
+                os.fsync(handle.fileno())
+        fsync_directory(Path(parent))
+
+
+def looks_like_index_root(directory: Path) -> bool:
+    """Tell whether a directory holds published versions or the live link."""
+    return (directory / VERSIONS_DIRECTORY).exists() or (
+        directory / CURRENT_LINK
+    ).is_symlink()
+
+
+def move_into_versions(root: Path, staged: Path) -> None:
+    """Move a completed, flushed version from staging into ``versions``.
+
+    Args:
+        root: The index root.
+        staged: The completed version directory, named after the version and
+            on the same file system as the root.
+
+    Raises:
+        FileExistsError: If the version is already there.
+    """
+    destination = version_directory(root, staged.name)
+    if destination.exists():
+        raise FileExistsError(f"Version {staged.name} is already published")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fsync_tree(staged)
+    os.rename(staged, destination)
+    fsync_directory(destination.parent)
+
+
+def make_live(root: Path, version: str) -> Switch:
+    """Point ``current`` at a version and ``previous`` at the one before.
+
+    Args:
+        root: The index root.
+        version: A version in ``versions``.
+
+    Returns:
+        The switch that was made.
+    """
+    before = current_version(root)
+    if before is not None and before != version:
+        point(root, PREVIOUS_LINK, before)
+    point(root, CURRENT_LINK, version)
+    fsync_directory(root)
+    logger.info("Live version is now %s (was %s)", version, before)
+    return Switch(before, version)
+
+
 def publish(root: Path, staged: Path) -> Switch:
     """Move a completed version into place and make it live.
 
@@ -125,18 +190,19 @@ def publish(root: Path, staged: Path) -> Switch:
     Raises:
         FileExistsError: If the version is already published.
     """
-    version = staged.name
-    destination = version_directory(root, version)
-    if destination.exists():
-        raise FileExistsError(f"Version {version} is already published")
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    os.rename(staged, destination)
-    before = current_version(root)
-    if before is not None:
-        point(root, PREVIOUS_LINK, before)
-    point(root, CURRENT_LINK, version)
-    logger.info("Live version is now %s (was %s)", version, before)
-    return Switch(before, version)
+    move_into_versions(root, staged)
+    return make_live(root, staged.name)
+
+
+def check_version_name(root: Path, version: str) -> None:
+    """Check that a name is that of a published version.
+
+    Raises:
+        ValueError: If it is not a version name or no such version is kept.
+    """
+    if not VERSION_PATTERN.fullmatch(version) or version not in list_versions(root):
+        kept = ", ".join(list_versions(root)) or "none"
+        raise ValueError(f"{version!r} is not a published version (kept: {kept})")
 
 
 def rollback(root: Path, version: str | None = None) -> Switch:
@@ -151,45 +217,60 @@ def rollback(root: Path, version: str | None = None) -> Switch:
         ``previous``, so a second rollback undoes the first.
 
     Raises:
-        ValueError: If no version is given and there is no ``previous``.
+        ValueError: If no version is given and there is no ``previous``, or
+            the version is not a published one.
     """
     target = version or previous_version(root)
     if target is None:
         raise ValueError("There is no previous version to roll back to")
+    check_version_name(root, target)
     before = current_version(root)
     point(root, CURRENT_LINK, target)
     if before is not None and before != target:
         point(root, PREVIOUS_LINK, before)
+    fsync_directory(root)
     logger.warning("Rolled back from %s to %s", before, target)
     return Switch(before, target)
 
 
+def withdraw(
+    root: Path, version: str, before: str | None, previous: str | None
+) -> None:
+    """Take a version out of ``versions`` and put the links back.
+
+    It does only what is still to do, so it can finish a withdrawal that
+    was interrupted, and undo a publication that was interrupted anywhere.
+
+    Args:
+        root: The index root.
+        version: The version to withdraw.
+        before: The version that was live before it, if any.
+        previous: The ``previous`` version before it, if any.
+    """
+    for link, target in ((CURRENT_LINK, before), (PREVIOUS_LINK, previous)):
+        if _linked_version(root, link) == target:
+            continue
+        if target is not None and version_directory(root, target).is_dir():
+            point(root, link, target)
+        else:
+            (root / link).unlink(missing_ok=True)
+    fsync_directory(root)
+    shutil.rmtree(version_directory(root, version), ignore_errors=True)
+    logger.warning("Withdrew version %s; live version is %s", version, before)
+
+
 def undo_publish(root: Path, switch: Switch, previous: str | None) -> None:
     """Undo a publication whose version the backend failed on.
-
-    The links go back to where they were and the failed version is deleted,
-    so that it can be published again from the incoming copy.
 
     Args:
         root: The index root.
         switch: The switch that ``publish`` made.
         previous: The ``previous`` version before that switch, if any.
     """
-    if switch.before is None:
-        (root / CURRENT_LINK).unlink(missing_ok=True)
-    else:
-        point(root, CURRENT_LINK, switch.before)
-    if previous is None:
-        (root / PREVIOUS_LINK).unlink(missing_ok=True)
-    else:
-        point(root, PREVIOUS_LINK, previous)
-    shutil.rmtree(version_directory(root, switch.after))
-    logger.warning(
-        "Withdrew version %s; live version is %s", switch.after, switch.before
-    )
+    withdraw(root, switch.after, switch.before, previous)
 
 
-def prune(root: Path, keep: int) -> list[str]:
+def prune(root: Path, keep: int, keep_also: Sequence[str] = ()) -> list[str]:
     """Delete the oldest versions beyond the newest ``keep``.
 
     The ``current`` and ``previous`` versions are always kept.
@@ -197,11 +278,12 @@ def prune(root: Path, keep: int) -> list[str]:
     Args:
         root: The index root.
         keep: How many of the newest versions to keep, at least one.
+        keep_also: Versions to keep whatever their age.
 
     Returns:
         The versions deleted.
     """
-    protected = {current_version(root), previous_version(root)}
+    protected = {current_version(root), previous_version(root), *keep_also}
     versions = list_versions(root)
     removed = [
         version
