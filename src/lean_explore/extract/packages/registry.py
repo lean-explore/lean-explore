@@ -61,6 +61,14 @@ PACKAGE_REGISTRY: dict[str, PackageConfig] = {
         depends_on=["mathlib"],
         extraction=ExtractionMethod.SOURCE,
     ),
+    "matheconlib": PackageConfig(
+        name="matheconlib",
+        git_url="https://github.com/matheconlib/matheconlib",
+        module_prefixes=["MathEconLib"],
+        version_strategy=VersionStrategy.LATEST,
+        depends_on=["mathlib"],
+        extraction=ExtractionMethod.SOURCE,
+    ),
     "tauceti": PackageConfig(
         name="tauceti",
         git_url="https://github.com/TauCetiProject/TauCeti",
