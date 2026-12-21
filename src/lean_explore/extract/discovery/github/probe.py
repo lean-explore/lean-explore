@@ -14,9 +14,6 @@ is probed again later.
 
 import json
 import logging
-import re
-import time
-from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any
@@ -26,10 +23,9 @@ from lean_explore.extract.discovery.github.client import (
     GithubClient,
     GithubError,
 )
-from lean_explore.extract.discovery.sanitise import (
-    clean_commit,
-    clean_revision,
-    clean_toolchain,
+from lean_explore.extract.discovery.github.project_files import (
+    clean_readme,
+    normalise_probe,
 )
 from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.discovery.storage import (
@@ -42,12 +38,10 @@ from lean_explore.extract.discovery.storage import (
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 25
-README_STORED_CHARACTERS = 4000
 _SPLIT_STATUSES = (502, 504)
 """Statuses GitHub answers when a query is too large; the batch is halved."""
 
 _NOT_FOUND = "NOT_FOUND"
-_README_NAMES = ("readme.md", "readme", "readme.rst", "readme.org", "readme.txt")
 
 PROBE_QUERY = """
 query($ids: [ID!]!) {
@@ -65,124 +59,6 @@ query($ids: [ID!]!) {
   }
 }
 """
-
-_LAKEFILE_LEAN_GIT = re.compile(
-    r'require\s+"?mathlib"?\s+from\s+git\s+"[^"]+"(?:\s*@\s*"([^"]+)")?'
-)
-_LAKEFILE_LEAN_RESERVOIR = re.compile(
-    r'require\s+"leanprover-community"\s*/\s*"mathlib"'
-    r'(?:\s*@\s*(?:git\s+)?"([^"]+)")?'
-)
-_TOML_REQUIRE = re.compile(r"\[\[require\]\](.*?)(?=\n\s*\[|\Z)", re.DOTALL)
-_TOML_FIELD = re.compile(r'^\s*(\w+)\s*=\s*"([^"]*)"', re.MULTILINE)
-_MARKDOWN_IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
-_EMPTY_LINK = re.compile(r"\[\s*\]\([^)]*\)")
-_HTML_TAG = re.compile(r"<[^>]+>")
-_BLANK_LINES = re.compile(r"\n\s*\n+")
-
-
-def _text(node: dict[str, Any], field: str) -> str | None:
-    """Return the text of a blob field, or None when the file is missing."""
-    value = node.get(field)
-    return value.get("text") if isinstance(value, dict) else None
-
-
-def mathlib_from_manifest(manifest_text: str | None) -> dict[str, str] | None:
-    """Find the Mathlib dependency in a ``lake-manifest.json``.
-
-    Both manifest layouts are read: entries with the fields at the top level
-    and older entries that nest them under ``git``.
-
-    Returns:
-        ``rev`` and ``input_rev`` of Mathlib, or None if it is not a dependency.
-    """
-    try:
-        manifest = json.loads(manifest_text or "")
-    except json.JSONDecodeError:
-        return None
-    packages = manifest.get("packages") if isinstance(manifest, dict) else None
-    for entry in packages or []:
-        package = entry.get("git", entry) if isinstance(entry, dict) else {}
-        if str(package.get("name", "")).lower() == "mathlib":
-            return {
-                "rev": clean_revision(package.get("rev")) or "",
-                "input_rev": clean_revision(package.get("inputRev")) or "",
-            }
-    return None
-
-
-def mathlib_from_lakefile(lean_text: str | None, toml_text: str | None) -> str | None:
-    """Return the Mathlib revision a lakefile requires, or "" if it names none.
-
-    Returns:
-        The written revision, an empty string when Mathlib is required without
-        one, or None when the lakefiles do not require Mathlib.
-    """
-    for pattern in (_LAKEFILE_LEAN_GIT, _LAKEFILE_LEAN_RESERVOIR):
-        match = pattern.search(lean_text or "")
-        if match:
-            return clean_revision(match.group(1)) or ""
-    for block in _TOML_REQUIRE.findall(toml_text or ""):
-        values = dict(_TOML_FIELD.findall(block))
-        if values.get("name", "").lower() == "mathlib":
-            return clean_revision(values.get("rev")) or ""
-    return None
-
-
-def clean_readme(text: str | None, limit: int = README_STORED_CHARACTERS) -> str:
-    """Strip images, badges and HTML from a README and truncate it."""
-    if not text:
-        return ""
-    text = _MARKDOWN_IMAGE.sub("", text)
-    text = _EMPTY_LINK.sub("", text)
-    text = _HTML_TAG.sub("", text)
-    text = _BLANK_LINES.sub("\n\n", text).strip()
-    return text[:limit]
-
-
-def normalise_probe(node: dict[str, Any], pushed_at: str | None) -> dict[str, Any]:
-    """Turn one GraphQL repository node into a probe record.
-
-    The toolchain, the commit, the branch and the Mathlib revisions are kept
-    only when they have the expected form; the raw toolchain text is never
-    stored.
-    """
-    branch = node.get("defaultBranchRef") or {}
-    root = node.get("root") or {}
-    entries = [entry["name"] for entry in root.get("entries") or []]
-    manifest_text = _text(node, "manifest")
-    mathlib = mathlib_from_manifest(manifest_text)
-    lakefile_mathlib = mathlib_from_lakefile(
-        _text(node, "lakefileLean"), _text(node, "lakefileToml")
-    )
-    if mathlib is None and lakefile_mathlib is not None:
-        mathlib = {"rev": "", "input_rev": lakefile_mathlib}
-    readme = _text(node, "readme")
-    toolchain_text = (_text(node, "toolchain") or "").strip()
-    return {
-        "pushed_at": pushed_at,
-        "commit": clean_commit((branch.get("target") or {}).get("oid")),
-        "branch": clean_revision(branch.get("name")),
-        "root_entries": entries,
-        "toolchain": clean_toolchain(toolchain_text),
-        "has_toolchain_file": bool(toolchain_text),
-        "has_manifest": manifest_text is not None,
-        "has_lakefile": bool({"lakefile.lean", "lakefile.toml"} & set(entries)),
-        "has_leanpkg": "leanpkg.toml" in entries,
-        "mathlib": mathlib,
-        "readme_name": "README.md" if readme is not None else _readme_name(entries),
-        "readme": clean_readme(readme),
-        "probed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-    }
-
-
-def _readme_name(entries: Iterable[str]) -> str | None:
-    """Pick the README file of a root listing, if there is one."""
-    by_lower = {entry.lower(): entry for entry in entries}
-    for candidate in _README_NAMES:
-        if candidate in by_lower:
-            return by_lower[candidate]
-    return None
 
 
 def _readme_query(names: list[str]) -> str:

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 from lean_explore.extract.discovery.candidates import Candidate
 from lean_explore.extract.discovery.sources import SUMMARY_VERSION, GitRunner
+from lean_explore.extract.discovery.storage import DiscoveryStore
 
 LOCAL_RUNNER = GitRunner(timeout_seconds=60, allow_file_protocol=True)
 
@@ -30,7 +31,10 @@ _DECLARATION = re.compile(r"^(theorem|lemma|def) (\\S+)(.*)$", re.MULTILINE)
 def parse_files(paths, root, text):
     results = []
     for path in paths:
-        source = Path(path).read_text(encoding="utf-8")
+        try:
+            source = Path(path).read_text(encoding="utf-8")
+        except OSError as error:
+            raise ValueError(str(error)) from error
         if "UNREADABLE" in source:
             raise ValueError("cannot read")
         results.append(
@@ -61,6 +65,28 @@ from lean_explore.extract.discovery.sources.parse_worker import main  # noqa: E4
 
 sys.exit(main())
 """
+
+
+PROBE_NODE = {
+    "nameWithOwner": "someone/Project",
+    "defaultBranchRef": {
+        "name": "main",
+        "target": {"oid": "0123abcd0123abcd0123abcd0123abcd0123abcd"},
+    },
+    "root": {
+        "entries": [
+            {"name": "Project", "type": "tree"},
+            {"name": "lakefile.toml", "type": "blob"},
+            {"name": "readme.rst", "type": "blob"},
+        ]
+    },
+    "toolchain": {"text": "leanprover/lean4:v4.20.0\n"},
+    "manifest": None,
+    "lakefileToml": {"text": '[[require]]\nname = "mathlib"\nrev = "v4.20.0"\n'},
+    "lakefileLean": None,
+    "readme": None,
+}
+"""A repository node as GitHub answers a probe query."""
 
 
 def fake_worker(directory: Path) -> list[str]:
@@ -141,7 +167,6 @@ def repository_record(name: str, **overrides) -> dict:
         "forks": 0,
         "created_at": "2025-01-01T00:00:00Z",
         "pushed_at": "2026-12-01T00:00:00Z",
-        "default_branch": "main",
         "archived": False,
     }
     return {**record, **overrides}
@@ -160,7 +185,6 @@ def probe_record(commit: str, **overrides) -> dict:
         "branch": "main",
         "toolchain": "leanprover/lean4:v4.20.0",
         "has_lakefile": True,
-        "root_entries": ["Lib", "Lib.lean"],
         "mathlib": {"rev": "abc", "input_rev": "v4.20.0"},
         "readme": "A library.",
     }
@@ -184,6 +208,17 @@ def sources_record(commit: str, declarations: int, **overrides) -> dict:
         "samples": ["theorem a : True"],
     }
     return {**summary, **overrides}
+
+
+def add_repository(
+    store: DiscoveryStore, name: str, commit: str, declarations: int, **record
+) -> None:
+    """Store a repository that passes every free filter at a commit."""
+    listed = repository_record(name, **record)
+    store.save_repositories([listed], "run")
+    key = name.lower()
+    store.save_stage("probes", key, listed["pushed_at"], probe_record(commit))
+    store.save_stage("sources", key, commit, sources_record(commit, declarations))
 
 
 def verdict_answer(**overrides) -> str:

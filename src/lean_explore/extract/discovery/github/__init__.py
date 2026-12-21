@@ -18,12 +18,17 @@ from lean_explore.extract.discovery.github.listing import (
 from lean_explore.extract.discovery.github.probe import (
     BATCH_SIZE,
     PROBE_QUERY,
+    probe_repositories,
+)
+from lean_explore.extract.discovery.github.project_files import (
+    MAX_LAKEFILE_CHARACTERS,
+    MAX_MANIFEST_CHARACTERS,
+    MAX_README_CHARACTERS,
     README_STORED_CHARACTERS,
     clean_readme,
     mathlib_from_lakefile,
     mathlib_from_manifest,
     normalise_probe,
-    probe_repositories,
 )
 from lean_explore.extract.discovery.github.search_planner import (
     MAX_SIZE_KILOBYTES,
@@ -41,6 +46,9 @@ __all__ = [
     "GithubError",
     "GithubResponse",
     "ListingError",
+    "MAX_LAKEFILE_CHARACTERS",
+    "MAX_MANIFEST_CHARACTERS",
+    "MAX_README_CHARACTERS",
     "MAX_SIZE_KILOBYTES",
     "NO_RESPONSE",
     "PAGE_SIZE",

@@ -40,7 +40,6 @@ def _probe(**overrides) -> dict:
         "toolchain": "leanprover/lean4:v4.20.0",
         "has_lakefile": True,
         "has_leanpkg": False,
-        "root_entries": ["Project.lean", "Project", "lakefile.toml"],
         "commit": "0" * 40,
     }
     return {**probe, **overrides}
@@ -186,11 +185,6 @@ class TestProbe:
     def test_rejections(self, overrides, reason):
         """Each probe rule has its own reason."""
         assert probe_rejection(_probe(**overrides), SETTINGS) == reason
-
-    def test_root_listing_alone_never_marks_a_copy(self):
-        """Names in the root say nothing about shares; copies are found in sources."""
-        entries = ["Mathlib", "Mathlib.lean", "lakefile.lean"]
-        assert probe_rejection(_probe(root_entries=entries), SETTINGS) is None
 
 
 class TestSources:
