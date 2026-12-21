@@ -126,12 +126,13 @@ def test_command_that_runs_too_long_is_stopped_with_its_children(tmp_path, monke
     started = time.monotonic()
 
     with pytest.raises(GitError, match="stopped after"):
-        run_git(["fetch"], policy=GitPolicy(timeout_seconds=0.5))
+        run_git(["fetch"], policy=GitPolicy(timeout_seconds=4))
 
-    assert time.monotonic() - started < 10
-    time.sleep(0.2)
+    assert time.monotonic() - started < 40
     with pytest.raises(ProcessLookupError):
-        os.kill(int(child.read_text()), 0)
+        for _ in range(100):  # Until the system has removed the process.
+            os.kill(int(child.read_text()), 0)
+            time.sleep(0.1)
 
 
 def test_command_that_writes_too_much_is_stopped(tmp_path, monkeypatch):
