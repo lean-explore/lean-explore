@@ -244,27 +244,39 @@ def _fetch_batch(
 
 
 def _fetch_other_readmes(
-    client: GithubClient, probes: list[dict[str, Any]], records: list[dict[str, Any]]
+    client: GithubClient,
+    results: list[dict[str, Any] | GithubError],
+    records: list[dict[str, Any]],
 ) -> None:
-    """Fill in READMEs not named ``README.md``, in place."""
+    """Fill in READMEs not named ``README.md``, in place.
+
+    The result of a repository whose README could not be read is replaced by
+    the error, so that a probe without its README is never stored.
+    """
     pending = [
-        (probe, record)
-        for probe, record in zip(probes, records)
-        if probe.get("readme_name") not in (None, "README.md")
+        (position, result, record)
+        for position, (result, record) in enumerate(zip(results, records))
+        if isinstance(result, dict)
+        and result.get("readme_name") not in (None, "README.md")
     ]
     if not pending:
         return
-    names = [probe["readme_name"] for probe, _ in pending]
+    names = [probe["readme_name"] for _, probe, _ in pending]
     variables = {
-        f"id{index}": record["node_id"] for index, (_, record) in enumerate(pending)
+        f"id{index}": record["node_id"] for index, (_, _, record) in enumerate(pending)
     }
     try:
         data = client.graphql(_readme_query(names), variables)
     except GithubError as error:
         logger.warning("README query failed: %s", error)
+        for position, _, _ in pending:
+            results[position] = error
         return
-    for index, (probe, _) in enumerate(pending):
-        node = data.get(f"r{index}") or {}
+    for index, (position, probe, _) in enumerate(pending):
+        node = data.get(f"r{index}")
+        if not isinstance(node, dict):
+            results[position] = GithubError(200, "the README query left out the node")
+            continue
         probe["readme"] = clean_readme((node.get("object") or {}).get("text"))
 
 
@@ -282,14 +294,7 @@ def _probe_batch(
             results.append({"pushed_at": record["pushed_at"], "missing": True})
         else:
             results.append(normalise_probe(node, record["pushed_at"]))
-    probed = [
-        (result, record)
-        for result, record in zip(results, batch)
-        if isinstance(result, dict) and not result.get("missing")
-    ]
-    _fetch_other_readmes(
-        client, [probe for probe, _ in probed], [record for _, record in probed]
-    )
+    _fetch_other_readmes(client, results, batch)
     return results
 
 

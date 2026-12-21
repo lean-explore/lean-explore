@@ -225,6 +225,24 @@ def test_empty_node_without_not_found_is_not_cached(tmp_path):
     assert store.failures("probes") == {}
 
 
+@pytest.mark.parametrize("answer", [GithubError(502, "timeout"), {"r0": None}])
+def test_probe_whose_readme_could_not_be_read_is_not_cached(tmp_path, answer):
+    """A README that failed to load is a failure, not an empty README."""
+    store = DiscoveryStore(tmp_path / "cache.sqlite")
+
+    class WithoutReadmes(FakeGraphql):
+        def graphql(self, query, variables):
+            if isinstance(answer, GithubError):
+                raise answer
+            return answer
+
+    outcome = probe_repositories(WithoutReadmes(), store, _records(1), SETTINGS)
+
+    assert (outcome.attempted, outcome.failed) == (1, 1)
+    assert store.stage("probes") == {}
+    assert store.failures("probes")["o/r0"].reason == "probe-failed"
+
+
 def test_gh_without_a_response_caches_nothing(tmp_path):
     """When gh cannot reach GitHub, no repository is recorded as missing."""
     store = DiscoveryStore(tmp_path / "cache.sqlite")
@@ -240,7 +258,8 @@ def test_gh_without_a_response_caches_nothing(tmp_path):
     records = [repository_record(f"o/r{index}") for index in range(60)]
     store.save_repositories(records, "run")
     outcome = probe_repositories(client, store, records, SETTINGS, abort_after=2)
-    assert outcome.aborted and outcome.failed >= 50
+    # Batches of 25, 25 and 10 finish in any order; two of them stop the stage.
+    assert outcome.aborted and outcome.failed >= 35
     assert store.stage("probes") == {}
     assert store.failures("probes") == {}, "an outage is not held against anyone"
     assert len(calls) <= 3 * 3, "no halving and a bounded number of retries"
