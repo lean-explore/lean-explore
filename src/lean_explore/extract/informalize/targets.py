@@ -20,6 +20,7 @@ from lean_explore.extract.informalize.prompt import (
 )
 from lean_explore.extract.informalize.statement import statement_text
 from lean_explore.extract.informalize.terms import TermIndex, parse_dependencies
+from lean_explore.extract.ownership import is_found, load_owners
 from lean_explore.extract.source.comments import blank_comments, comment_spans
 from lean_explore.extract.source.scope import mask_strings
 from lean_explore.models import Declaration, StatementContext
@@ -149,7 +150,9 @@ async def load_term_index(session: AsyncSession, contexts: Contexts) -> TermInde
         select(Declaration.name, Declaration.source_text, Declaration.dependencies)
     )
     rows = ((name, source, dependencies) for name, source, dependencies in result)
-    return TermIndex.from_rows(rows, contexts)
+    owners = await load_owners(session)
+    found = {name for name, package in owners.items() if is_found(package)}
+    return TermIndex.from_rows(rows, contexts, found)
 
 
 DECLARATION_COLUMNS = (

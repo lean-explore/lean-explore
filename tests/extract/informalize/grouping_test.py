@@ -13,6 +13,7 @@ class Item:
 
     name: str
     module: str
+    package: str | None = None
 
 
 def _names(groups):
@@ -27,6 +28,12 @@ class TestPlanGroups:
         items = [Item("a", "M"), Item("b", "M"), Item("c", "N")]
 
         assert _names(plan_groups(items, 8)) == [["a", "b"], ["c"]]
+
+    def test_packages_with_one_module_name_are_not_grouped(self):
+        """Text of one package is not in the prompt for another's declarations."""
+        items = [Item("a", "Main", "one"), Item("b", "Main", "two")]
+
+        assert _names(plan_groups(items, 8)) == [["a"], ["b"]]
 
     def test_module_is_split_at_the_group_size(self):
         """A module with more declarations than fit is cut in order."""

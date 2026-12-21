@@ -21,8 +21,9 @@ and sent to the model several per request (see ``generation``).
 import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
-from sqlalchemy import ColumnElement, and_, case, or_, select
+from sqlalchemy import ColumnElement, and_, case, false, or_, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from lean_explore.extract._cache import discover_database_files
@@ -43,9 +44,11 @@ from lean_explore.extract.informalize.targets import (
     DeclarationRow,
     load_targets,
 )
+from lean_explore.extract.ownership import load_owners, packages_of_rows
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.models import (
     Declaration,
+    DeclarationPackage,
     InformalizationInput,
     add_column_if_missing,
     create_table_if_missing,
@@ -80,8 +83,7 @@ def _package_ranks(packages: Sequence[str]) -> dict[str, int]:
     """Give each selected package its place in the order it was named in.
 
     Raises:
-        ValueError: If a name is not a registered package, or the package
-            has no module prefixes, which are what selects its declarations.
+        ValueError: If a name is not a registered package.
     """
     unknown = [name for name in packages if name not in PACKAGE_REGISTRY]
     if unknown:
@@ -89,31 +91,24 @@ def _package_ranks(packages: Sequence[str]) -> dict[str, int]:
             f"Unknown package(s) {', '.join(unknown)}; "
             f"registered: {', '.join(PACKAGE_REGISTRY)}"
         )
-    unselectable = [
-        name for name in packages if not PACKAGE_REGISTRY[name].module_prefixes
-    ]
-    if unselectable:
-        raise ValueError(
-            f"Package(s) {', '.join(unselectable)} have no module prefixes "
-            "and cannot be selected by name"
-        )
     ranks: dict[str, int] = {}
     for name in packages:
         ranks.setdefault(name, len(ranks))
     return ranks
 
 
-def _rank(module: str, ranks: dict[str, int]) -> int | None:
-    """Return the place of a module's package among the selected ones."""
-    for name, rank in ranks.items():
-        if PACKAGE_REGISTRY[name].should_include_module(module):
-            return rank
-    return None
-
-
 def _in_package(name: str) -> ColumnElement[bool]:
-    """Write a package's ``should_include_module`` as a condition in SQL."""
-    return or_(
+    """Select a package's rows, as ``packages_of_rows`` tells whose they are.
+
+    These are the rows recorded for it and, for a curated package, those
+    without a record whose module has one of its prefixes.
+    """
+    recorded = select(DeclarationPackage.name).where(DeclarationPackage.package == name)
+    configuration = PACKAGE_REGISTRY[name]
+    if not configuration.curated:
+        return Declaration.name.in_(recorded)
+    by_prefix = or_(
+        false(),
         *(
             or_(
                 Declaration.module == prefix,
@@ -125,9 +120,11 @@ def _in_package(name: str) -> ColumnElement[bool]:
                     Declaration.module < f"{prefix}/",
                 ),
             )
-            for prefix in PACKAGE_REGISTRY[name].module_prefixes
-        )
+            for prefix in configuration.module_prefixes
+        ),
     )
+    unrecorded = Declaration.name.notin_(select(DeclarationPackage.name))
+    return or_(Declaration.name.in_(recorded), and_(by_prefix, unrecorded))
 
 
 async def _get_rows_to_process(
@@ -190,11 +187,14 @@ async def _apply_cache_phase(
     if not remaining:
         logger.info("All declarations served from cache, no requests needed")
     # Rows are inserted in file order, so the id orders a module's declarations.
-    # The sort is stable, so the packages keep the order they were selected in.
-    remaining.sort(key=lambda target: (target.module, target.id))
     return sorted(
         remaining,
-        key=lambda target: _rank(target.module, ranks) or 0,
+        key=lambda target: (
+            ranks.get(target.package or "", 0),
+            target.module,
+            target.package or "",
+            target.id,
+        ),
     )
 
 
@@ -238,12 +238,14 @@ async def _load_targets(
     session: AsyncSession, limit: int | None, ranks: dict[str, int]
 ) -> list[Target]:
     """Find the declarations to describe and what the model is shown for each."""
+    owners = await packages_of_rows(session, await load_owners(session))
     rows = await _get_rows_to_process(session, limit, ranks)
     logger.info("Found %d declarations needing informalization", len(rows))
     if not rows:
         logger.info("No declarations to process")
         return []
-    return await load_targets(session, rows)
+    targets = await load_targets(session, rows)
+    return [replace(target, package=owners[target.name]) for target in targets]
 
 
 @asynccontextmanager

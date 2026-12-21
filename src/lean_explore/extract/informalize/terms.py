@@ -15,7 +15,7 @@ describing them in every prompt spends tokens without adding context.
 
 import json
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Container, Iterable, Mapping
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -101,6 +101,7 @@ class TermIndex:
         cls,
         rows: Iterable[tuple[str, str, str | list[str] | None]],
         contexts: Mapping[str, tuple[str, str | None]] | None = None,
+        uncounted: Container[str] = (),
     ) -> "TermIndex":
         """Build the index from declaration rows.
 
@@ -108,6 +109,9 @@ class TermIndex:
             rows: Name, source text and dependencies of every declaration.
             contexts: Statement context and note of the declarations that
                 have one, by name.
+            uncounted: Names of declarations whose use of a term does not
+                count, such as those of packages nobody curated: which terms
+                a curated declaration quotes must not depend on them.
 
         Returns:
             An index over those declarations.
@@ -116,7 +120,8 @@ class TermIndex:
         use_counts: Counter[str] = Counter()
         for name, source_text, dependencies in rows:
             sources[name] = source_text
-            use_counts.update(set(parse_dependencies(dependencies)))
+            if name not in uncounted:
+                use_counts.update(set(parse_dependencies(dependencies)))
         return cls(sources, use_counts, contexts)
 
     def _definition(self, name: str) -> str:
