@@ -4,6 +4,7 @@ import pytest
 
 from lean_explore.extract.lock import (
     ExtractionBusyError,
+    discovery_lock,
     embeddings_lock,
     extraction_lock,
     sources_lock,
@@ -59,4 +60,17 @@ def test_embeddings_are_generated_by_one_run_at_a_time(tmp_path):
                         pass
 
     with embeddings_lock(tmp_path):
+        pass
+
+
+def test_discovery_commands_hold_their_state_directory(tmp_path):
+    """The directory is created, and held by one command at a time."""
+    state = tmp_path / "data" / "discovery"
+
+    with discovery_lock(state):
+        with pytest.raises(ExtractionBusyError, match="discovery command"):
+            with discovery_lock(state):
+                pass
+
+    with discovery_lock(state):
         pass

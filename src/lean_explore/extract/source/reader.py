@@ -19,7 +19,7 @@ Install the parser with ``pip install ./src/lean_explore/parser/crates/lean-sour
 
 import importlib
 import logging
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -159,7 +159,7 @@ def package_files(
     return selected
 
 
-def is_stored(declaration: dict[str, Any], include_approximate: bool) -> bool:
+def is_stored(declaration: Mapping[str, Any], include_approximate: bool) -> bool:
     """Decide whether doc-gen4 extraction would store a parsed declaration.
 
     Args:
