@@ -19,10 +19,11 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from datetime import timedelta
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, TypedDict, TypeVar
 
 import click
 
@@ -45,6 +46,7 @@ from lean_explore.extract.daily.settings import (
     load_publish_settings,
 )
 from lean_explore.extract.daily.versions import (
+    Counts,
     current_version,
     list_versions,
     previous_version,
@@ -56,6 +58,8 @@ from lean_explore.extract.lock import ExtractionBusyError, run_lock
 from lean_explore.util.logging import setup_logging
 
 logger = logging.getLogger(__name__)
+
+SettingsT = TypeVar("SettingsT", BuildSettings, PublishSettings)
 
 LOCKED_EXIT_STATUS = 75
 """Exit status when another run holds the lock (``EX_TEMPFAIL``)."""
@@ -84,7 +88,7 @@ _SETTINGS = click.argument(
 )
 
 
-def _load(loader, settings_file: Path):
+def _load(loader: Callable[[Path], SettingsT], settings_file: Path) -> SettingsT:
     """Read a settings file, or end the run with what is wrong with it."""
     try:
         return loader(settings_file)
@@ -95,6 +99,14 @@ def _load(loader, settings_file: Path):
 def _end(told: bool, status: int) -> NoReturn:
     """End the run with a status that says whether a person was told."""
     sys.exit(status if told else UNREPORTED_EXIT_STATUS)
+
+
+def _summary(
+    status: str, version: str | None, counts: Counts, notes: Sequence[str] = ()
+) -> str:
+    """Return what a run did as one line of JSON."""
+    said = {"notes": list(notes)} if notes else {}
+    return json.dumps({"status": status, "version": version, **counts, **said})
 
 
 @click.group()
@@ -165,9 +177,7 @@ def _report_build(settings: BuildSettings, result: BuildResult) -> None:
     A problem that did not stop the build is told when it is new and then
     once a week, while a held build or a model that failed is told each time.
     """
-    summary = json.dumps(
-        {"status": result.status, "version": result.version, **result.counts}
-    )
+    summary = _summary(result.status, result.version, result.counts)
     click.echo(summary)
     notices = Notices(settings.work_directory / NOTICES_NAME)
     due = [
@@ -231,11 +241,7 @@ def publish_command(
     if result.status == "nothing":
         _check_age(settings, notices)
     notices.record([])
-    report: dict[str, object] = {"status": result.status, "version": result.version}
-    report.update(result.counts)
-    if result.notes:
-        report["notes"] = result.notes
-    summary = json.dumps(report)
+    summary = _summary(result.status, result.version, result.counts, result.notes)
     click.echo(summary)
     if result.status != "nothing":
         told = notify(settings.notify_command, "publish", "success", summary)
@@ -330,6 +336,21 @@ def rollback_command(settings_file: Path, version: str | None, no_switch: bool) 
     click.echo(summary)
 
 
+class _Verified(TypedDict, total=False):
+    """What ``status`` prints with ``--verify``."""
+
+    problems: list[str]
+
+
+class _StatusReport(_Verified):
+    """What ``status`` prints."""
+
+    current: str | None
+    previous: str | None
+    versions: list[str]
+    unfinished: dict[str, str | bool | None] | None
+
+
 @main.command()
 @_SETTINGS
 @click.option(
@@ -341,18 +362,18 @@ def status(settings_file: Path, verify: bool) -> None:
     """Show the live, previous and kept versions, and what is unfinished."""
     settings = _load(load_publish_settings, settings_file)
     root = settings.index_root
-    unfinished = read_journal(root)
-    report: dict[str, object] = {
-        "current": current_version(root),
+    unfinished, live = read_journal(root), current_version(root)
+    report: _StatusReport = {
+        "current": live,
         "previous": previous_version(root),
         "versions": list_versions(root),
         "unfinished": asdict(unfinished) if unfinished else None,
     }
     problems: list[str] = []
-    if verify and report["current"] is not None:
-        live = version_directory(root, str(report["current"]))
+    if verify and live is not None:
+        directory = version_directory(root, live)
         try:
-            problems = verify_files(live, read_manifest(live))
+            problems = verify_files(directory, read_manifest(directory))
         except (OSError, ValueError) as error:
             problems = [f"the manifest cannot be read: {error}"]
         report["problems"] = problems

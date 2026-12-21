@@ -35,6 +35,16 @@ from lean_explore.extract.daily.versions.manifest import (
     verify_files,
     write_manifest,
 )
+from lean_explore.extract.daily.versions.records import (
+    Counts,
+    Details,
+    EmbeddingRecord,
+    FileRecord,
+    PackageRecord,
+    expect,
+    expect_all,
+    expect_optional,
+)
 from lean_explore.extract.daily.versions.snapshot import (
     compare_databases,
     database_counts,
@@ -45,11 +55,16 @@ from lean_explore.extract.daily.versions.snapshot import (
 
 __all__ = [
     "CURRENT_LINK",
+    "Counts",
     "DATABASE_NAME",
+    "Details",
+    "EmbeddingRecord",
+    "FileRecord",
     "MANIFEST_FORMAT_VERSION",
     "MANIFEST_NAME",
     "Manifest",
     "PREVIOUS_LINK",
+    "PackageRecord",
     "STAGING_DIRECTORY",
     "VERSIONS_DIRECTORY",
     "VERSION_PATTERN",
@@ -60,6 +75,9 @@ __all__ = [
     "delete_version",
     "describe_database",
     "describe_files",
+    "expect",
+    "expect_all",
+    "expect_optional",
     "file_digest",
     "finish_deletions",
     "fsync_directory",

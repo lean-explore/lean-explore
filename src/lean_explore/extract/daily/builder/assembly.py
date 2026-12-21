@@ -10,11 +10,12 @@ from lean_explore.extract.daily.versions import (
     DATABASE_NAME,
     VERSION_PATTERN,
     Manifest,
+    PackageRecord,
     snapshot_database,
     write_manifest,
 )
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
-from lean_explore.extract.packages.registry_file import RegistryPackage
+from lean_explore.extract.packages.registry_entry import RegistryPackage
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +62,7 @@ def manifest_packages(
     packages: Sequence[RegistryPackage],
     sources: dict[str, str],
     left_out: Collection[str],
-) -> list[dict[str, str]]:
+) -> list[PackageRecord]:
     """Describe each package of a version: where it is and what was read.
 
     No commit is given for a package that was left out: its declarations are
@@ -70,7 +71,7 @@ def manifest_packages(
     registered = {package.name: package for package in packages}
     described = []
     for name, configuration in PACKAGE_REGISTRY.items():
-        entry = {"name": name, "repo": configuration.git_url}
+        entry: PackageRecord = {"name": name, "repo": configuration.git_url}
         if name in sources and name not in left_out:
             entry["commit"] = sources[name].split()[0]
         if name in registered:

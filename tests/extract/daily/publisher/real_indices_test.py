@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 import lean_explore
-from lean_explore.extract.daily.versions import read_manifest
+from lean_explore.extract.daily.versions import EmbeddingRecord, read_manifest
 from tests.extract.daily.publisher.publishing import FIRST, SECOND, THIRD, receive
 
 PUBLISH_SCRIPT = """
@@ -158,11 +158,9 @@ def test_real_indices_are_built_and_only_new_text_is_embedded(published):
         assert (version / name).exists(), name
     manifest = read_manifest(version)
     assert "informalization_faiss.index" in manifest.files
-    assert manifest.details["embedding"] == {
-        "model": "fake-a",
-        "max_seq_length": 512,
-        "dimension": 16,
-    }
+    assert manifest.details["embedding"] == EmbeddingRecord(
+        model="fake-a", max_seq_length=512, dimension=16
+    )
     with closing(sqlite3.connect(version / "lean_explore.db")) as connection:
         embedded = connection.execute(
             "SELECT count(*) FROM declarations "
@@ -177,7 +175,7 @@ def test_another_embedding_model_embeds_every_description(published):
 
     assert len(published[THIRD]["texts"]) == 302
     assert (root / "current").resolve() == (root / "versions" / THIRD).resolve()
-    assert read_manifest(root / "current").details["embedding"]["model"] == "fake-b"
+    assert read_manifest(root / "current").details["embedding"].model == "fake-b"
 
 
 def test_indices_that_do_not_fit_their_database_are_refused(published):

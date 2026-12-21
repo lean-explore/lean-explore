@@ -57,7 +57,6 @@ from lean_explore.extract.daily.publisher.run import (
     run_publish,
 )
 from lean_explore.extract.daily.publisher.staging import (
-    EMBEDDING_DETAIL,
     carry_forward,
     embed_and_index,
     embedding_record,
@@ -82,7 +81,6 @@ __all__ = [
     "CLOCK_TOLERANCE",
     "CONFIRM_SECONDS",
     "Change",
-    "EMBEDDING_DETAIL",
     "FAILED_DIRECTORY",
     "Followed",
     "JOURNAL_NAME",

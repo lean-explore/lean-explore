@@ -23,6 +23,7 @@ from lean_explore.extract.daily.publisher import (
 )
 from lean_explore.extract.daily.publisher import run as publish_module
 from lean_explore.extract.daily.versions import (
+    FileRecord,
     current_version,
     list_versions,
     previous_version,
@@ -63,7 +64,7 @@ async def test_first_version_is_made_live_without_restarting_the_backend(
     manifest = read_manifest(root / "current")
     assert manifest.stage == "published" and manifest.counts["names"] == 2
     assert set(manifest.files) == {"lean_explore.db", "indexed"}
-    assert manifest.details["embedding"]["model"] == "model-a"
+    assert manifest.details["embedding"].model == "model-a"
     assert not (root / "staging").exists() and read_journal(root) is None
     again = await publish(settings)
     assert again.status == "nothing" and backend.switches == []
@@ -117,7 +118,7 @@ async def test_embeddings_of_another_model_are_not_reused(settings, indexed, cha
 
     assert indexed == [None, None]
     recorded = read_manifest(root / "current").details["embedding"]
-    assert recorded["model"] == change.get("embedding_model", "model-a")
+    assert recorded.model == change.get("embedding_model", "model-a")
 
 
 async def test_live_version_without_a_recorded_model_is_not_reused(settings, indexed):
@@ -422,7 +423,7 @@ def test_only_listed_files_that_are_not_links_are_staged(settings, tmp_path):
     secret = tmp_path / "secret"
     secret.write_text("key")
     manifest = read_manifest(received)
-    manifest.files["linked"] = {"size": 3, "sha256": ""}
+    manifest.files["linked"] = FileRecord(3, "")
     os.symlink(secret, received / "linked")
 
     staging = stage_received(received, settings.index_root, manifest)

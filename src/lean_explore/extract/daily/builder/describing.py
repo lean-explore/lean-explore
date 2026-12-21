@@ -189,7 +189,7 @@ async def _start_requests(engine: AsyncEngine, today: date, count: int) -> int:
             {"day": today.isoformat(), "sent": count},
         )
         number = await connection.execute(text("SELECT last_insert_rowid()"))
-        return number.scalar_one()
+        return int(number.scalar_one())
 
 
 async def _finish_requests(

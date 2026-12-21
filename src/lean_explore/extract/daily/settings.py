@@ -15,7 +15,7 @@ import inspect
 import json
 import os
 import types
-from dataclasses import MISSING, dataclass, field, fields
+from dataclasses import MISSING, Field, dataclass, field, fields
 from pathlib import Path
 from typing import Any, TypeVar, Union, get_args, get_origin, get_type_hints
 
@@ -340,7 +340,7 @@ def _build(
     return kind(**converted)
 
 
-def _is_required(item: Any) -> bool:
+def _is_required(item: Field[Any]) -> bool:
     """Tell whether a dataclass field has no default."""
     return item.default is MISSING and item.default_factory is MISSING
 

@@ -45,7 +45,6 @@ from lean_explore.extract.daily.publisher.journal import (
 )
 from lean_explore.extract.daily.publisher.recovery import clear_unlinked, reconcile
 from lean_explore.extract.daily.publisher.staging import (
-    EMBEDDING_DETAIL,
     carry_forward,
     embed_and_index,
     stage_received,
@@ -60,6 +59,7 @@ from lean_explore.extract.daily.settings import PublishSettings
 from lean_explore.extract.daily.versions import (
     DATABASE_NAME,
     STAGING_DIRECTORY,
+    Counts,
     Manifest,
     current_version,
     delete_version,
@@ -93,7 +93,7 @@ class PublishResult:
     status: str
     version: str | None = None
     before: str | None = None
-    counts: dict[str, int] = field(default_factory=dict)
+    counts: Counts = field(default_factory=Counts)
     notes: list[str] = field(default_factory=list)
 
 
@@ -196,7 +196,7 @@ async def _complete(
     )
     carry_forward(staging, live, settings.carry_forward)
     publication = advance(root, publication, "staged")
-    manifest.details[EMBEDDING_DETAIL] = await embed_and_index(staging, settings, live)
+    manifest.details["embedding"] = await embed_and_index(staging, settings, live)
     manifest.counts.update(check_indices(staging, settings.require_embedding_view))
     manifest.stage = "published"
     write_manifest(staging, manifest)

@@ -13,7 +13,6 @@ import sqlite3
 from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
-from typing import Any
 
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -22,6 +21,7 @@ from lean_explore.extract.daily.settings import PublishSettings
 from lean_explore.extract.daily.versions import (
     DATABASE_NAME,
     STAGING_DIRECTORY,
+    EmbeddingRecord,
     Manifest,
     file_digest,
     read_manifest,
@@ -37,9 +37,6 @@ from lean_explore.extract.index import (
 from lean_explore.extract.resolve import database_url_for
 
 logger = logging.getLogger(__name__)
-
-EMBEDDING_DETAIL = "embedding"
-"""Key of a published manifest's details that records the embedding model."""
 
 
 def stage_received(received: Path, root: Path, manifest: Manifest) -> Path:
@@ -99,7 +96,7 @@ def carry_forward(staging: Path, live: Path | None, names: Sequence[str]) -> Non
             raise PublishError(f"{name} changed while it was carried forward")
 
 
-def embedding_record(database: Path, settings: PublishSettings) -> dict[str, Any]:
+def embedding_record(database: Path, settings: PublishSettings) -> EmbeddingRecord:
     """Describe the embeddings of a database, which must share one dimension.
 
     Raises:
@@ -112,11 +109,11 @@ def embedding_record(database: Path, settings: PublishSettings) -> dict[str, Any
         ).fetchall()
     if len(lengths) > 1:
         raise PublishError("The stored embeddings have more than one dimension")
-    return {
-        "model": settings.resolved_embedding_model,
-        "max_seq_length": settings.embedding_max_seq_length,
-        "dimension": lengths[0][0] // 4 if lengths else None,
-    }
+    return EmbeddingRecord(
+        model=settings.resolved_embedding_model,
+        max_seq_length=settings.embedding_max_seq_length,
+        dimension=lengths[0][0] // 4 if lengths else None,
+    )
 
 
 def reusable_database(settings: PublishSettings, live: Path | None) -> Path | None:
@@ -132,15 +129,16 @@ def reusable_database(settings: PublishSettings, live: Path | None) -> Path | No
     if live is None or not settings.reuse_embeddings:
         return None
     try:
-        recorded = read_manifest(live).details.get(EMBEDDING_DETAIL) or {}
+        recorded = read_manifest(live).details.get("embedding")
     except (OSError, ValueError):
-        recorded = {}
+        recorded = None
+    made_with = (recorded.model, recorded.max_seq_length) if recorded else None
     wanted = (settings.resolved_embedding_model, settings.embedding_max_seq_length)
-    if (recorded.get("model"), recorded.get("max_seq_length")) != wanted:
+    if made_with != wanted:
         logger.warning(
             "Embedding every description: the live version records the "
             "embedding model %r, not %r",
-            recorded.get("model"),
+            recorded and recorded.model,
             wanted[0],
         )
         return None
@@ -149,7 +147,7 @@ def reusable_database(settings: PublishSettings, live: Path | None) -> Path | No
 
 async def embed_and_index(
     staging: Path, settings: PublishSettings, live: Path | None
-) -> dict[str, Any]:
+) -> EmbeddingRecord:
     """Add embeddings to a staged database and build its search indices.
 
     The indices are those the extraction pipeline's index step builds: FAISS

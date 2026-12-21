@@ -76,7 +76,7 @@ class Followed(NamedTuple):
     account: str
 
 
-def _stop(process: subprocess.Popen) -> None:
+def _stop(process: subprocess.Popen[bytes]) -> None:
     """Ask a command to stop, and kill it if it does not."""
     process.terminate()
     try:

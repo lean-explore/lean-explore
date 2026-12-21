@@ -440,6 +440,6 @@ def test_adopt_makes_an_existing_index_the_first_version(
     assert previous_version(root) is None
     manifest = read_manifest(root / "current")
     assert manifest.stage == "published" and manifest.counts["declarations"] == 1
-    assert manifest.details["embedding"]["model"] == "model-a"
+    assert manifest.details["embedding"].model == "model-a"
     assert set(manifest.files) == {"lean_explore.db", "tree_ranker.txt"}
     assert again.exit_code == 1 and "already has versions" in again.output

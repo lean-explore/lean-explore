@@ -10,6 +10,10 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from lean_explore.extract.daily.versions.records import (
+    Counts,
+)
+
 _ADDED = """
 SELECT count(*) FROM declarations AS new
 WHERE NOT EXISTS (SELECT 1 FROM previous.declarations AS old WHERE old.name = new.name)
@@ -42,7 +46,7 @@ def read_only_uri(database: Path) -> str:
     return f"{database.resolve().as_uri()}?mode=ro"
 
 
-def _counts(connection: sqlite3.Connection) -> dict[str, int]:
+def _counts(connection: sqlite3.Connection) -> Counts:
     total, described = connection.execute(
         "SELECT count(*), count(nullif(informalization, '')) FROM declarations"
     ).fetchone()
@@ -53,7 +57,7 @@ def _counts(connection: sqlite3.Connection) -> dict[str, int]:
     }
 
 
-def database_counts(database: Path) -> dict[str, int]:
+def database_counts(database: Path) -> Counts:
     """Count the declarations of a database and those with a description.
 
     Args:
@@ -67,7 +71,7 @@ def database_counts(database: Path) -> dict[str, int]:
         return _counts(connection)
 
 
-def describe_database(database: Path, previous: Path | None) -> dict[str, int]:
+def describe_database(database: Path, previous: Path | None) -> Counts:
     """Count a database and how it differs from the previous version's.
 
     Every number is read in one transaction, so together they describe one
@@ -92,8 +96,8 @@ def describe_database(database: Path, previous: Path | None) -> dict[str, int]:
 
 
 def _changes(
-    connection: sqlite3.Connection, has_previous: bool, counts: dict[str, int]
-) -> dict[str, int]:
+    connection: sqlite3.Connection, has_previous: bool, counts: Counts
+) -> Counts:
     """Count the changes against the attached previous database, if any."""
     if not has_previous:
         return {
@@ -102,18 +106,19 @@ def _changes(
             "removed": 0,
             "newly_described": counts["described"],
         }
-    queries = {
-        "added": _ADDED,
-        "changed": _CHANGED,
-        "removed": _REMOVED,
-        "newly_described": _NEWLY_DESCRIBED,
-    }
+    added, changed, removed, newly_described = (
+        int(connection.execute(query).fetchone()[0])
+        for query in (_ADDED, _CHANGED, _REMOVED, _NEWLY_DESCRIBED)
+    )
     return {
-        name: connection.execute(query).fetchone()[0] for name, query in queries.items()
+        "added": added,
+        "changed": changed,
+        "removed": removed,
+        "newly_described": newly_described,
     }
 
 
-def compare_databases(database: Path, previous: Path | None) -> dict[str, int]:
+def compare_databases(database: Path, previous: Path | None) -> Counts:
     """Count how a database differs from that of the previous version.
 
     Args:

@@ -27,7 +27,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
@@ -52,6 +51,7 @@ from lean_explore.extract.daily.builder.transfer import send_version
 from lean_explore.extract.daily.settings import BuildSettings
 from lean_explore.extract.daily.versions import (
     DATABASE_NAME,
+    Counts,
     Manifest,
     describe_database,
     new_version_name,
@@ -61,10 +61,8 @@ from lean_explore.extract.packages.registry import (
     PACKAGE_REGISTRY,
     UNREAD_REGISTRY_FILES,
 )
-from lean_explore.extract.packages.registry_file import (
-    RegistryPackage,
-    install_registry_files,
-)
+from lean_explore.extract.packages.registry_entry import RegistryPackage
+from lean_explore.extract.packages.registry_file import install_registry_files
 from lean_explore.extract.packages.workspace import get_extraction_order
 from lean_explore.extract.prune import Prune
 from lean_explore.extract.resolve import database_url_for, require_openrouter_key
@@ -115,7 +113,7 @@ class BuildResult:
     status: str
     version: str | None = None
     directory: Path | None = None
-    counts: dict[str, int] = field(default_factory=dict)
+    counts: Counts = field(default_factory=Counts)
     note: str | None = None
     problems: dict[str, str] = field(default_factory=dict)
 
@@ -127,27 +125,31 @@ class _Run:
     Attributes:
         started: When the run started; the version is named after it.
         described: What the description step did.
-        details: Packages that could not be fetched, were left out, or
-            had more declarations than were taken.
+        not_fetched: Why each package that could not be fetched was not.
+        left_out: Why each package that was fetched and not read was not.
+        limited: Of which packages not every declaration was taken, and how
+            many were left out.
     """
 
     started: datetime
     described: Described = Described()
-    details: dict[str, Any] = field(default_factory=dict)
+    not_fetched: dict[str, str] = field(default_factory=dict)
+    left_out: dict[str, str] = field(default_factory=dict)
+    limited: dict[str, str] = field(default_factory=dict)
 
     def problems(self) -> dict[str, str]:
         """Say what a person should look at although the run went on, by name."""
         found = {
             f"fetch {name}": f"Package {name} could not be fetched and stays as it "
             f"was: {reason}"
-            for name, reason in self.details["not_fetched"].items()
+            for name, reason in self.not_fetched.items()
         }
-        for name, reason in self.details["left_out"].items():
+        for name, reason in self.left_out.items():
             found[f"left out {name}"] = (
                 f"Package {name} was left out and keeps the declarations it "
                 f"had: {reason}"
             )
-        for name, reason in self.details["limited"].items():
+        for name, reason in self.limited.items():
             found[f"limited {name}"] = f"Package {name} was not taken whole: {reason}"
         for path in UNREAD_REGISTRY_FILES:
             if Path(path).exists():
@@ -159,6 +161,11 @@ class _Run:
                 f"The model did not describe everything: {self.described.failure}"
             )
         return found
+
+
+def _of_registered(reasons: dict[str, str]) -> dict[str, str]:
+    """Leave out the packages that are no longer in the registry."""
+    return {name: why for name, why in reasons.items() if name in PACKAGE_REGISTRY}
 
 
 async def _refresh_declarations(
@@ -191,11 +198,9 @@ async def _refresh_declarations(
         )
         save_state(layout.state_file, state)
     # A run that parses nothing leaves these packages as the last parse did.
-    run.details["not_fetched"] = dict(report.failed)
-    for key, reasons in (("left_out", state.left_out), ("limited", state.limited)):
-        run.details[key] = {
-            name: reason for name, reason in reasons.items() if name in PACKAGE_REGISTRY
-        }
+    run.not_fetched = dict(report.failed)
+    run.left_out = _of_registered(state.left_out)
+    run.limited = _of_registered(state.limited)
 
 
 async def bring_up_to_date(
@@ -252,7 +257,7 @@ def send_pending(settings: BuildSettings) -> None:
 
 
 def _held(
-    settings: BuildSettings, options: BuildOptions, run: _Run, counts: dict[str, int]
+    settings: BuildSettings, options: BuildOptions, run: _Run, counts: Counts
 ) -> str | None:
     """Say why no version should be made of the working database, if so.
 
@@ -298,7 +303,12 @@ def _make_version(
     counts["sent"] = run.described.sent
     counts["given_up"] = run.described.given_up
     changed = any(
-        counts[key] for key in ("added", "changed", "removed", "newly_described")
+        (
+            counts["added"],
+            counts["changed"],
+            counts["removed"],
+            counts["newly_described"],
+        )
     )
     if state.version is not None and not options.force:
         if state.sources == sources and not changed:
@@ -312,12 +322,14 @@ def _make_version(
         version=version,
         previous_version=state.version,
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        packages=manifest_packages(packages, sources, run.details["left_out"]),
+        packages=manifest_packages(packages, sources, run.left_out),
         counts=counts,
         details={
             "prompt_version": sources.get(PROMPT_KEY),
             "description_failure": run.described.failure,
-            **run.details,
+            "not_fetched": run.not_fetched,
+            "left_out": run.left_out,
+            "limited": run.limited,
         },
     )
     directory = write_version(layout, version, manifest)

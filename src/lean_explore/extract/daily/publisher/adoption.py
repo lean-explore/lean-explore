@@ -24,10 +24,7 @@ from lean_explore.extract.daily.publisher.journal import (
     write_journal,
 )
 from lean_explore.extract.daily.publisher.recovery import clear_unlinked
-from lean_explore.extract.daily.publisher.staging import (
-    EMBEDDING_DETAIL,
-    embedding_record,
-)
+from lean_explore.extract.daily.publisher.staging import embedding_record
 from lean_explore.extract.daily.publisher.switching import carry_out
 from lean_explore.extract.daily.settings import PublishSettings
 from lean_explore.extract.daily.versions import (
@@ -71,7 +68,7 @@ def _describe(settings: PublishSettings, directory: Path, name: str) -> Manifest
         stage="published",
         details={
             "adopted": True,
-            EMBEDDING_DETAIL: embedding_record(database, settings),
+            "embedding": embedding_record(database, settings),
         },
     )
 

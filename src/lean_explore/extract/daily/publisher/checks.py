@@ -18,6 +18,7 @@ from pathlib import Path
 
 from lean_explore.extract.daily.versions import (
     DATABASE_NAME,
+    Counts,
     Manifest,
     database_counts,
     read_only_uri,
@@ -107,11 +108,14 @@ def check_received(
     if live_database is None or force:
         return
     live = database_counts(live_database)
-    for key, name in (("declarations", "declarations"), ("described", "descriptions")):
-        if counts[key] < live[key] * (1 - max_shrink_fraction):
+    for name, now, before in (
+        ("declarations", received, live["declarations"]),
+        ("descriptions", counts["described"], live["described"]),
+    ):
+        if now < before * (1 - max_shrink_fraction):
             raise PublishError(
-                f"The database holds {counts[key]} {name} and the live version "
-                f"{live[key]}, a drop of more than {max_shrink_fraction:.0%}; "
+                f"The database holds {now} {name} and the live version "
+                f"{before}, a drop of more than {max_shrink_fraction:.0%}; "
                 "publish --force accepts it",
                 final=True,
             )
@@ -185,7 +189,7 @@ def _check_embedding_view(directory: Path, required: bool) -> int | None:
     return len(view.vectors)
 
 
-def check_indices(directory: Path, require_view: bool = False) -> dict[str, int]:
+def check_indices(directory: Path, require_view: bool = False) -> Counts:
     """Check that a version's indices load, cover its database and answer.
 
     Args:
@@ -219,7 +223,7 @@ def check_indices(directory: Path, require_view: bool = False) -> dict[str, int]
         raise PublishError(f"BM25 indexes {names} names, not every declaration")
     _check_vector_search(indexes, database)
     _check_text_index(directory, database, declarations)
-    counts = {"vectors": vectors, "names": names}
+    counts: Counts = {"vectors": vectors, "names": names}
     view = _check_embedding_view(directory, require_view)
     if view is not None:
         counts["view_vectors"] = view

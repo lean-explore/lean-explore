@@ -43,7 +43,9 @@ def _check_complete(root: Path, version: str) -> None:
         raise ValueError(f"Version {version} is not whole: {'; '.join(problems)}")
 
 
-def _choose_previous(root: Path, candidates: list[str | None], unwanted: set) -> str:
+def _choose_previous(
+    root: Path, candidates: list[str | None], unwanted: set[str | None]
+) -> str:
     """Return the first candidate that is kept and wanted, or an empty string."""
     for version in candidates:
         if version and version not in unwanted:

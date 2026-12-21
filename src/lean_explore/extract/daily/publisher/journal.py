@@ -23,7 +23,13 @@ import os
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from lean_explore.extract.daily.versions import fsync_directory, write_json_atomically
+from lean_explore.extract.daily.versions import (
+    expect,
+    expect_all,
+    expect_optional,
+    fsync_directory,
+    write_json_atomically,
+)
 
 JOURNAL_NAME = "publish-journal.json"
 ATTEMPTS_NAME = "publish-attempts.json"
@@ -72,12 +78,31 @@ class Change:
 
 
 def read_journal(root: Path) -> Publication | Change | None:
-    """Return what an earlier run did not finish, if there is anything."""
+    """Return what an earlier run did not finish, if there is anything.
+
+    Raises:
+        ValueError: If the journal is malformed.
+    """
     try:
         document = json.loads((root / JOURNAL_NAME).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
-    return Change(**document) if "target" in document else Publication(**document)
+    fields = expect(dict, document, "The journal")
+    try:
+        entry = Change(**fields) if "target" in fields else Publication(**fields)
+    except TypeError as error:
+        raise ValueError(f"{root / JOURNAL_NAME} is malformed: {error}") from error
+    names = [entry.previous]
+    if isinstance(entry, Change):
+        names += [expect(str, entry.target, "target"), entry.discard]
+        expect(str, entry.reason, "reason")
+        expect(bool, entry.switch, "switch")
+    else:
+        names += [expect(str, entry.version, "version"), entry.before]
+        expect(str, entry.step, "step")
+    for name in names:
+        expect_optional(str, name, "A version in the journal")
+    return entry
 
 
 def write_journal(root: Path, entry: Publication | Change) -> None:
@@ -104,9 +129,10 @@ def clear_journal(root: Path) -> None:
 
 def _attempts(root: Path) -> dict[str, int]:
     try:
-        return json.loads((root / ATTEMPTS_NAME).read_text(encoding="utf-8"))
+        document = json.loads((root / ATTEMPTS_NAME).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
+    return expect_all(int, document, ATTEMPTS_NAME)
 
 
 def attempts_made(root: Path, version: str) -> int:

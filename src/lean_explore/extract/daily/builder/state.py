@@ -8,10 +8,15 @@ leaves the previous state in place.
 """
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from lean_explore.extract.daily.versions import write_json_atomically
+from lean_explore.extract.daily.versions import (
+    expect,
+    expect_all,
+    expect_optional,
+    write_json_atomically,
+)
 
 
 @dataclass
@@ -37,10 +42,25 @@ class BuildState:
 
 
 def load_state(path: Path) -> BuildState:
-    """Read the state file, or return an empty state if there is none."""
+    """Read the state file, or return an empty state if there is none.
+
+    Raises:
+        ValueError: If a field is unknown or of the wrong type.
+    """
     if not path.exists():
         return BuildState()
-    return BuildState(**json.loads(path.read_text(encoding="utf-8")))
+    document = expect(dict, json.loads(path.read_text(encoding="utf-8")), str(path))
+    unknown = sorted(document.keys() - {item.name for item in fields(BuildState)})
+    if unknown:
+        raise ValueError(f"{path} has unknown fields: {', '.join(unknown)}")
+    sent = document.get("sent_version")
+    return BuildState(
+        version=expect_optional(str, document.get("version"), "version"),
+        sources=expect_all(str, document.get("sources", {}), "sources"),
+        sent_version=expect_optional(str, sent, "sent_version"),
+        left_out=expect_all(str, document.get("left_out", {}), "left_out"),
+        limited=expect_all(str, document.get("limited", {}), "limited"),
+    )
 
 
 def save_state(path: Path, state: BuildState) -> None:
