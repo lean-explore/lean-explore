@@ -159,15 +159,23 @@ class PublishSettings:
         require_embedding_view: Refuse a version for which no additional
             embedding view was built.
         max_shrink_fraction: Largest share of the live version's
-            declarations that a new version may lack.
+            declarations, and of its descriptions, that a new version may
+            lack.
+        max_live_age_days: Age, in days, above which a live version that
+            nothing newer replaces is reported. None reports none.
+        min_free_gigabytes: Room that must stay free on the index root's
+            file system beside a new version.
         max_attempts: How many runs may try to publish one version before
             it is marked as failed.
         switch_command: Command that makes the backend load ``current``.
+        switch_timeout_seconds: How long the switch command may take.
         health_url: URL that answers 200 while the backend serves.
         health_version_field: Field of the health URL's JSON answer that
             names the version the backend serves. None accepts any answer
             with status 200, which cannot tell the new process from the old.
         health_timeout_seconds: How long the backend may take to answer.
+        health_confirmations: Answers in a row that must name the version
+            before the backend counts as serving it.
         notify_command: Command run after a failed run or a new version.
     """
 
@@ -182,17 +190,26 @@ class PublishSettings:
     carry_forward: list[str] = field(default_factory=list)
     require_embedding_view: bool = False
     max_shrink_fraction: float = 0.1
+    max_live_age_days: int | None = 7
+    min_free_gigabytes: float = 5.0
     max_attempts: int = 3
     switch_command: list[str] | None = None
+    switch_timeout_seconds: int = 900
     health_url: str | None = None
     health_version_field: str | None = "index_version"
     health_timeout_seconds: int = 900
+    health_confirmations: int = 20
     notify_command: list[str] | None = None
 
     @property
     def incoming(self) -> Path:
         """The incoming directory."""
         return self.incoming_directory or self.index_root / "incoming"
+
+    @property
+    def can_verify(self) -> bool:
+        """Whether the backend can say which version it serves."""
+        return bool(self.health_url and self.health_version_field)
 
     @property
     def resolved_embedding_model(self) -> str:
@@ -228,6 +245,10 @@ _RANGES: dict[str, tuple[float, float | None]] = {
     "embedding_batch_size": (1, 100000),
     "embedding_max_seq_length": (8, 100000),
     "health_timeout_seconds": (1, 86400),
+    "health_confirmations": (1, 1000),
+    "switch_timeout_seconds": (1, 86400),
+    "max_live_age_days": (1, 3650),
+    "min_free_gigabytes": (0, None),
 }
 """Smallest and largest value of each numeric setting; None is unbounded."""
 
