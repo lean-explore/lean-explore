@@ -105,7 +105,8 @@ def registry_entry(
         The entry; classification fields are None when there is no verdict.
     """
     include, exclude = source_globs(sources)
-    mathlib = probe.get("mathlib") if isinstance(probe.get("mathlib"), dict) else {}
+    pinned = probe.get("mathlib")
+    mathlib: dict[str, Any] = pinned if isinstance(pinned, dict) else {}
     verdict = verdict or {}
     return {
         "name": package_name(record["full_name"]),

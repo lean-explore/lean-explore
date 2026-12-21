@@ -248,7 +248,7 @@ async def _classify_one(
     if log.aborted:
         return
     messages = build_messages(prompt.stable, prompt.volatile)
-    repository = [(prompt.key, prompt.fingerprint)]
+    repository: list[tuple[str, str | None]] = [(prompt.key, prompt.fingerprint)]
     try:
         verdict, usage = await classify_messages(client, model, messages)
     except AnswerError as error:
