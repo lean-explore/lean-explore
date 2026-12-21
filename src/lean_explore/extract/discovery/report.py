@@ -103,6 +103,30 @@ def _summary(
     )
 
 
+def _write_registries(
+    selection: Selection,
+    output_directory: Path,
+    problems: list[str],
+    allow_degraded: bool,
+) -> bool:
+    """Replace the registry files unless the run is degraded.
+
+    ``registry.json`` and ``held.json`` are kept when there are problems and
+    degraded runs are not allowed. ``candidates.json`` is always written.
+
+    Returns:
+        Whether ``registry.json`` and ``held.json`` were replaced.
+    """
+    written = allow_degraded or not problems
+    if written:
+        write_registry(selection.registry, output_directory / "registry.json")
+        write_registry(selection.held, output_directory / "held.json")
+    else:
+        logger.error("Keeping the previous registry: %s", "; ".join(problems))
+    write_registry(selection.entries, output_directory / "candidates.json")
+    return written
+
+
 def write_report(
     store: DiscoveryStore,
     settings: DiscoverySettings,
@@ -128,8 +152,7 @@ def write_report(
     Raises:
         ValueError: If the existing ``registry.json`` cannot be read.
     """
-    registry_path = output_directory / "registry.json"
-    previous_names = read_registry_names(registry_path)
+    previous_names = read_registry_names(output_directory / "registry.json")
     funnel, candidates = evaluate(store, settings)
     prompts = build_prompts(candidates, settings, today)
     selection = select(store, candidates, prompts, settings, previous_names)
@@ -140,13 +163,7 @@ def write_report(
         [f"{prompt.stable}\n{prompt.volatile}" for prompt in prompts], settings
     ).as_dict()
     write_prompt_sample(prompts, output_directory / "prompts", prompt_sample)
-    written = allow_degraded or not problems
-    if written:
-        write_registry(selection.registry, registry_path)
-        write_registry(selection.held, output_directory / "held.json")
-    else:
-        logger.error("Keeping the previous registry: %s", "; ".join(problems))
-    write_registry(selection.entries, output_directory / "candidates.json")
+    written = _write_registries(selection, output_directory, problems, allow_degraded)
     summary = _summary(funnel.render(), volume, cost, selection, problems)
     write_text_atomic(output_directory / "summary.md", summary)
     report = {

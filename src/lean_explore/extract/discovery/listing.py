@@ -151,6 +151,37 @@ def _list_partition(
     return list(records.values())
 
 
+def _require_complete_listing(
+    store: DiscoveryStore,
+    settings: DiscoverySettings,
+    saved: int,
+    expected: int,
+    full_listing: bool,
+) -> None:
+    """Reject a listing that returned too few repositories.
+
+    Args:
+        store: Discovery cache; its search pages are dropped when the
+            repositories returned do not add up to what GitHub counted.
+        settings: Discovery settings (``listing_tolerance``).
+        saved: Repositories saved by the listing.
+        expected: Repositories GitHub counted across the partitions.
+        full_listing: Whether the listing covered every repository.
+
+    Raises:
+        ListingError: If fewer repositories were saved than the tolerance
+            allows, or a full listing returned none while the cache has some.
+    """
+    if saved < expected * (1 - settings.listing_tolerance):
+        # The cached pages are the inconsistent answer; a rerun must ask again.
+        store.drop_search_pages()
+        raise ListingError(
+            f"GitHub counted {expected} repositories but returned {saved}"
+        )
+    if full_listing and saved == 0 and store.repository_count() > 0:
+        raise ListingError("A full listing returned no repository at all")
+
+
 def list_repositories(
     client: GithubClient,
     store: DiscoveryStore,
@@ -197,14 +228,7 @@ def list_repositories(
         records = _list_partition(pager, query, total, listed_at)
         saved += store.save_repositories(records, run)
         expected += min(total, SEARCH_RESULT_CAP)
-    if saved < expected * (1 - settings.listing_tolerance):
-        # The cached pages are the inconsistent answer; a rerun must ask again.
-        store.drop_search_pages()
-        raise ListingError(
-            f"GitHub counted {expected} repositories but returned {saved}"
-        )
-    if not pushed_since and saved == 0 and store.repository_count() > 0:
-        raise ListingError("A full listing returned no repository at all")
+    _require_complete_listing(store, settings, saved, expected, not pushed_since)
     store.drop_search_pages()
     if not pushed_since:
         forgotten = store.forget_unseen(run)

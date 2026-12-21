@@ -67,6 +67,26 @@ def _inspect_candidate(
         return SourceFailure("inspect-error", repr(error))
 
 
+def _unparsed_candidates(
+    store: DiscoveryStore, log: FailureLog, candidates: list[Candidate]
+) -> list[Candidate]:
+    """Select the candidates whose current commit is due to be parsed.
+
+    A candidate is due when its probe names a commit, the cache holds no
+    current summary of that commit and the failure log allows an attempt.
+    """
+    cached = store.stage("sources")
+    return [
+        candidate
+        for candidate in candidates
+        if candidate.probe.get("commit")
+        and not is_current_summary(
+            cached.get(candidate.record["key"]), candidate.probe["commit"]
+        )
+        and log.may_attempt(candidate.record["key"], candidate.probe["commit"])
+    ]
+
+
 def run_sources(
     store: DiscoveryStore,
     candidates: list[Candidate],
@@ -99,18 +119,9 @@ def run_sources(
     Returns:
         How many repositories were parsed and how many of them failed.
     """
-    cached = store.stage("sources")
     now = now or datetime.now(timezone.utc)
     log = FailureLog(store, "sources", settings, now, abort_after)
-    pending = [
-        candidate
-        for candidate in candidates
-        if candidate.probe.get("commit")
-        and not is_current_summary(
-            cached.get(candidate.record["key"]), candidate.probe["commit"]
-        )
-        and log.may_attempt(candidate.record["key"], candidate.probe["commit"])
-    ]
+    pending = _unparsed_candidates(store, log, candidates)
     logger.info("Parsing %d of %d candidates", len(pending), len(candidates))
     options = {"keep": keep, "runner": runner, "worker_command": worker_command}
     started = time.monotonic()
