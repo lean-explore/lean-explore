@@ -11,10 +11,10 @@ from contextlib import closing
 import pytest
 
 from lean_explore.extract import embeddings
-from lean_explore.extract.embeddings import (
-    _load_embedding_caches,
-    generate_embeddings,
+from lean_explore.extract._embedding_cache import (
+    load_embedding_caches as _load_embedding_caches,
 )
+from lean_explore.extract.embeddings import generate_embeddings
 from tests.extract.builders import (
     FakeEmbeddingClient,
     create_database,

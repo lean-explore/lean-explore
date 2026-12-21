@@ -15,10 +15,7 @@ cached or stored by an earlier run, are generated again.
 
 import asyncio
 import logging
-import sqlite3
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import closing
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -29,8 +26,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from lean_explore.extract._cache import (
     chunked,
     discover_database_files,
-    load_cache_from_databases,
     split_cache_hits,
+)
+from lean_explore.extract._embedding_cache import (
+    EmbeddingCaches,
+    load_embedding_caches,
 )
 from lean_explore.extract._stored_embeddings import (
     PendingRow,
@@ -76,73 +76,6 @@ class _Encoder(Protocol):
     async def embedding_dimension(self) -> int:
         """Return the number of values in each embedding."""
         ...
-
-
-# --- Data Classes ---
-
-
-@dataclass
-class EmbeddingCaches:
-    """Container for embedding caches.
-
-    Stores embeddings as the raw float32 bytes found in the databases, which
-    are written back unchanged.
-    """
-
-    by_informalization: dict[str, bytes]
-
-
-# --- Cross-Database Cache Loading ---
-
-
-def _read_cached_embeddings(db_path: Path) -> Iterator[tuple[str, bytes]]:
-    """Yield embedding cache entries stored in one database.
-
-    Uses sync sqlite3 directly to avoid SQLAlchemy ORM overhead and TypeDecorator
-    deserialization; embeddings stay raw bytes until actually used.
-
-    Args:
-        db_path: Path to a lean_explore.db file.
-
-    Yields:
-        (informalization, raw embedding bytes) for each embedded declaration.
-    """
-    with closing(sqlite3.connect(db_path)) as connection:
-        cursor = connection.execute(
-            """
-            SELECT informalization, informalization_embedding
-            FROM declarations
-            WHERE informalization_embedding IS NOT NULL
-            """
-        )
-        for informalization, informalization_embedding in cursor:
-            if informalization is not None and _is_float32(informalization_embedding):
-                yield informalization, informalization_embedding
-
-
-def _is_float32(data: object) -> bool:
-    """Whether stored data can be float32 values.
-
-    Anything else is left out of the cache, so the embedding is generated again
-    rather than copied, as reading it later would fail.
-    """
-    return isinstance(data, bytes) and len(data) > 0 and len(data) % 4 == 0
-
-
-def _load_embedding_caches(database_files: list[Path]) -> EmbeddingCaches:
-    """Load embeddings from all discovered databases.
-
-    Args:
-        database_files: List of database file paths to scan
-
-    Returns:
-        EmbeddingCaches mapping informalization text to raw embedding bytes
-    """
-    return EmbeddingCaches(
-        by_informalization=load_cache_from_databases(
-            database_files, _read_cached_embeddings, "embeddings"
-        )
-    )
 
 
 # --- Reading and Writing ---
@@ -405,6 +338,74 @@ async def _store_usable_cache_hits(
     return [*remaining, *resized], dimension
 
 
+async def _find_rows(
+    session: AsyncSession, limit: int | None, caches: EmbeddingCaches
+) -> tuple[list[CacheHit], list[PendingRow]]:
+    """Read the declarations to embed and look each up in the cache.
+
+    Args:
+        session: Async database session
+        limit: Maximum number of declarations to read (None for all)
+        caches: The embeddings found in earlier databases.
+
+    Returns:
+        The embeddings found in the cache, and the declarations without one.
+    """
+    rows = await _rows_needing_embeddings(session, limit)
+    hits, remaining = split_cache_hits(
+        rows, caches.by_informalization, key=lambda row: row[1]
+    )
+    logger.info(
+        "Found %d declarations needing embeddings, %d of them in the cache",
+        len(rows),
+        len(hits),
+    )
+    return hits, remaining
+
+
+async def _sizes_agree(session: AsyncSession, hits: list[CacheHit]) -> bool:
+    """Whether cached and stored embeddings are float32 values of one size."""
+    sizes = {len(data) for _, data in hits} | await stored_sizes(session)
+    return len(sizes) <= 1 and all(size > 0 and size % 4 == 0 for size in sizes)
+
+
+async def _embed_rows(
+    session: AsyncSession,
+    hits: list[CacheHit],
+    remaining: list[PendingRow],
+    encoders: list[_Encoder],
+    batch_size: int,
+    limit: int | None,
+) -> None:
+    """Store the usable cache hits, then generate the other embeddings.
+
+    Args:
+        session: Async database session
+        hits: Embeddings found in the cache.
+        remaining: Declarations without an embedding in the cache.
+        encoders: Clients to share the work between.
+        batch_size: Number of declarations per embedding request
+        limit: Maximum number of declarations to embed (None for all).
+
+    Raises:
+        ValueError: If the model reports no size or returns the wrong number
+            or size of embeddings, or the embeddings to generate again would
+            exceed the limit.
+    """
+    remaining, dimension = await _store_usable_cache_hits(
+        session, hits, remaining, encoders[0], limit
+    )
+    logger.info(
+        "Generating %d embeddings with %s on %d device(s)",
+        len(remaining),
+        encoders[0].model_name,
+        len(encoders),
+    )
+    if remaining:
+        await _generate(session, remaining, encoders, batch_size, dimension)
+    logger.info("Generated %d new embeddings", len(remaining))
+
+
 async def generate_embeddings(
     engine: AsyncEngine,
     model_name: str,
@@ -444,21 +445,12 @@ async def generate_embeddings(
     logger.info("Discovering existing databases for embedding cache...")
     if cache_databases is None:
         cache_databases = discover_database_files()
-    caches = _load_embedding_caches(list(cache_databases))
+    caches = load_embedding_caches(list(cache_databases))
 
     async with AsyncSession(engine, expire_on_commit=False) as session:
-        rows = await _rows_needing_embeddings(session, limit)
-        hits, remaining = split_cache_hits(
-            rows, caches.by_informalization, key=lambda row: row[1]
-        )
-        logger.info(
-            "Found %d declarations needing embeddings, %d of them in the cache",
-            len(rows),
-            len(hits),
-        )
-        sizes = {len(data) for _, data in hits} | await stored_sizes(session)
-        readable = all(size > 0 and size % 4 == 0 for size in sizes)
-        if not remaining and len(sizes) <= 1 and readable:
+        hits, remaining = await _find_rows(session, limit, caches)
+        sizes_agree = await _sizes_agree(session, hits)
+        if not remaining and sizes_agree:
             # Nothing to generate, and the sizes agree: no model is needed.
             await _write_cache_hits(session, hits)
             logger.info("No embeddings to generate")
@@ -467,15 +459,4 @@ async def generate_embeddings(
         encoders = _create_encoders(
             model_name, max_seq_length, embedding_server_url, devices
         )
-        remaining, dimension = await _store_usable_cache_hits(
-            session, hits, remaining, encoders[0], limit
-        )
-        logger.info(
-            "Generating %d embeddings with %s on %d device(s)",
-            len(remaining),
-            encoders[0].model_name,
-            len(encoders),
-        )
-        if remaining:
-            await _generate(session, remaining, encoders, batch_size, dimension)
-        logger.info("Generated %d new embeddings", len(remaining))
+        await _embed_rows(session, hits, remaining, encoders, batch_size, limit)
