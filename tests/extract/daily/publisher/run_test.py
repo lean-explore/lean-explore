@@ -2,14 +2,16 @@
 
 Versions are received as a build would send them, a database and its
 manifest in a directory of the version's name, and published with the
-embedding and index step replaced; ``publish_real_test.py`` runs the real
+embedding and index step replaced; ``real_indices_test.py`` runs the real
 one.
 """
 
 import json
 import os
+import shutil
 import sys
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import pytest
 
@@ -25,18 +27,16 @@ from lean_explore.extract.daily.versions import (
     list_versions,
     previous_version,
     read_manifest,
-    rollback,
     write_manifest,
 )
 from lean_explore.extract.lock import ExtractionBusyError, run_lock
 from tests.extract.daily.publisher.publishing import (
     FIRST,
     SECOND,
-    cannot_serve,
-    down,
+    THIRD,
+    first_version,
     publish,
     receive,
-    switch_count,
     two_versions,
 )
 
@@ -48,44 +48,46 @@ async def test_nothing_received_means_nothing_to_do(settings, indexed):
 
 
 async def test_first_version_is_made_live_without_restarting_the_backend(
-    settings, indexed
+    settings, indexed, backend
 ):
     """There is nothing to go back to, so the backend is left to a person."""
     receive(settings.incoming, FIRST, ["A", "B"])
 
-    result = await publish(settings, check=down)
+    result = await publish(settings)
 
     root = settings.index_root
+    assert "the switch command was not run" in result.notes[0]
     assert (result.status, result.version) == ("published", FIRST)
     assert (current_version(root), previous_version(root)) == (FIRST, None)
-    assert switch_count(settings) == 0
+    assert backend.switches == [] and backend.requests == 0
     manifest = read_manifest(root / "current")
     assert manifest.stage == "published" and manifest.counts["names"] == 2
     assert set(manifest.files) == {"lean_explore.db", "indexed"}
     assert manifest.details["embedding"]["model"] == "model-a"
     assert not (root / "staging").exists() and read_journal(root) is None
     again = await publish(settings)
-    assert again.status == "nothing" and switch_count(settings) == 0
+    assert again.status == "nothing" and backend.switches == []
 
 
-async def test_first_version_that_fails_a_forced_switch_leaves_nothing_live(
-    settings, indexed
+async def test_first_version_that_fails_a_forced_switch_stays_live(
+    settings, indexed, backend
 ):
-    """Asked to switch with no earlier version, a failure is said plainly."""
+    """There is nothing to go back to, and the backend may be reading it."""
     receive(settings.incoming, FIRST, ["A", "B"])
+    backend.broken.add(FIRST)
 
-    with pytest.raises(PublishError, match="nothing is live now") as raised:
-        await publish(settings, check=down, switch_first=True)
+    with pytest.raises(PublishError, match="no earlier version") as raised:
+        await publish(settings, switch_first=True)
 
     root = settings.index_root
-    assert raised.value.final and switch_count(settings) == 1
-    assert current_version(root) is None and list_versions(root) == []
-    assert not (root / "current").is_symlink()
-    assert failure_marker(root, FIRST).exists()
+    assert raised.value.condition == "following" and backend.switches == [FIRST]
+    assert current_version(root) == FIRST and backend.missing() == []
+    assert not failure_marker(root, FIRST).exists() and read_journal(root) is None
+    assert (await publish(settings)).status == "nothing"
 
 
 async def test_second_version_reuses_the_live_one_and_restarts_the_backend(
-    settings, indexed
+    settings, indexed, backend
 ):
     """The live database is the embedding cache, and old copies are deleted."""
     root = await two_versions(settings)
@@ -93,9 +95,9 @@ async def test_second_version_reuses_the_live_one_and_restarts_the_backend(
     result = await publish(settings)
 
     assert indexed == [None, root / "versions" / FIRST / "lean_explore.db"]
-    assert (result.switch.before, result.switch.after) == (FIRST, SECOND)
+    assert (result.before, result.version, result.notes) == (FIRST, SECOND, [])
     assert (current_version(root), previous_version(root)) == (SECOND, FIRST)
-    assert switch_count(settings) == 1
+    assert backend.switches == [SECOND] and backend.served == SECOND
     assert [path.name for path in settings.incoming.iterdir()] == [SECOND]
 
 
@@ -130,83 +132,143 @@ async def test_live_version_without_a_recorded_model_is_not_reused(settings, ind
     assert indexed == [None, None]
 
 
-async def test_version_the_backend_fails_on_is_withdrawn_and_marked(settings, indexed):
+async def test_version_the_backend_fails_on_is_withdrawn_and_marked(
+    settings, indexed, backend
+):
     """The earlier version is served again, and nothing retries by itself."""
     root = await two_versions(settings)
+    backend.broken.add(SECOND)
 
-    with pytest.raises(PublishError, match="backend serves again") as raised:
-        await publish(settings, check=cannot_serve(SECOND))
+    with pytest.raises(PublishError, match="which the backend serves") as raised:
+        await publish(settings)
 
     assert raised.value.final and f"Rolled back to {FIRST}" in str(raised.value)
+    assert "reports that no version is served" in str(raised.value)
     assert (current_version(root), previous_version(root)) == (FIRST, None)
-    assert list_versions(root) == [FIRST] and switch_count(settings) == 2
+    assert list_versions(root) == [FIRST] and backend.switches == [SECOND, FIRST]
     assert failure_marker(root, SECOND).exists() and read_journal(root) is None
     assert not (root / "staging").exists()
     assert (await publish(settings)).status == "nothing"
+    backend.broken.clear()
     retried = await publish(settings, retry=True)
-    assert retried.status == "published" and current_version(root) == SECOND
+    assert retried.status == "published" and backend.served == SECOND
 
 
-async def test_backend_that_does_not_come_back_is_reported_as_such(settings, indexed):
-    """The message does not claim a rollback that was not verified."""
+async def test_version_the_backend_may_still_read_is_kept_until_it_is_not(
+    settings, indexed, backend, tmp_path
+):
+    """Nothing is deleted, nor called done, before the backend is back."""
     root = await two_versions(settings)
-    calls = []
+    only_new = 'test "$LEAN_EXPLORE_INDEX_VERSION" = ' + SECOND
+    stuck = [*settings.switch_command]
+    stuck[2] = f"{only_new} || exit 3\n{stuck[2]}"
+    backend.broken.add(SECOND)
 
-    def check(settings, version, timeout):
-        calls.append(version)
-        if len(calls) > 2:
-            raise PublishError("backend did not answer")
+    for _ in range(2):
+        with pytest.raises(PublishError, match="needs attention") as raised:
+            await publish(replace(settings, switch_command=stuck))
+        assert raised.value.condition == "following" and not raised.value.final
+        assert backend.served == SECOND and backend.missing() == []
+        assert current_version(root) == FIRST and read_journal(root) is not None
 
-    with pytest.raises(PublishError, match="did not come back") as raised:
-        await publish(settings, check=check)
+    with pytest.raises(PublishError, match="which the backend serves") as raised:
+        await publish(settings)
 
-    assert "serves again" not in str(raised.value)
-    assert calls == [FIRST, FIRST, SECOND, FIRST]
-    assert current_version(root) == FIRST and list_versions(root) == [FIRST]
+    assert raised.value.final and backend.served == FIRST
+    assert list_versions(root) == [FIRST] and read_journal(root) is None
+    assert failure_marker(root, SECOND).exists()
 
 
-async def test_failing_switch_command_rolls_back(settings, indexed):
-    """A switch command that fails leaves the earlier version live."""
+async def test_without_a_health_url_a_failed_version_is_kept(
+    settings, indexed, backend
+):
+    """Nobody can say what the backend reads, so nothing is deleted."""
+    settings = replace(settings, health_url=None, keep_versions=1)
     root = await two_versions(settings)
     failing = [sys.executable, "-c", "raise SystemExit(3)"]
+    flaky = ["/bin/sh", "-c", f'test "$LEAN_EXPLORE_INDEX_VERSION" = {FIRST}']
 
-    with pytest.raises(PublishError, match="Switch command failed") as raised:
+    with pytest.raises(PublishError, match="stays in versions") as raised:
+        await publish(replace(settings, switch_command=flaky))
+
+    assert raised.value.final and list_versions(root) == [FIRST, SECOND]
+    with pytest.raises(PublishError, match="delete it by hand"):
+        await publish(settings, retry=True)
+    receive(settings.incoming, THIRD, ["A", "B"])
+    result = await publish(settings)
+    assert list_versions(root) == [FIRST, SECOND, THIRD]
+    assert "unverified" in result.notes[0] and "by hand" in result.notes[1]
+    with pytest.raises(PublishError, match="needs attention"):
+        receive(settings.incoming, "20261204_030000", ["A", "B"])
         await publish(replace(settings, switch_command=failing))
 
-    assert raised.value.final
+
+async def test_failed_version_that_was_kept_is_deleted_once_it_is_not_read(
+    settings, indexed, backend
+):
+    """The next publication that the backend confirms cleans up."""
+    root = await two_versions(settings)
+    flaky = ["/bin/sh", "-c", f'test "$LEAN_EXPLORE_INDEX_VERSION" = {FIRST}']
+    with pytest.raises(PublishError, match="stays in versions"):
+        await publish(replace(settings, switch_command=flaky, health_url=None))
+    receive(settings.incoming, THIRD, ["A", "B"])
+
+    await publish(settings)
+
+    assert list_versions(root) == [FIRST, THIRD] and backend.served == THIRD
+
+
+async def test_failing_switch_command_rolls_back(settings, indexed, backend):
+    """A switch command that fails once leaves the earlier version served."""
+    root = await two_versions(settings)
+    failing = [*settings.switch_command]
+    failing[2] += f'test "$LEAN_EXPLORE_INDEX_VERSION" = {FIRST}'
+
+    with pytest.raises(PublishError, match="failed with status 1") as raised:
+        await publish(replace(settings, switch_command=failing))
+
+    assert raised.value.final and backend.served == FIRST
     assert current_version(root) == FIRST and list_versions(root) == [FIRST]
 
 
-async def test_error_of_any_kind_after_the_links_moved_rolls_back(settings, indexed):
-    """A mistake that is not a publish error is undone like one."""
+async def test_nothing_is_switched_while_the_backend_is_unhealthy(
+    settings, indexed, backend
+):
+    """A stopped backend costs no switch, no embedding and no attempt."""
+    root = await two_versions(settings)
+    backend.down = True
+
+    for _ in range(5):
+        with pytest.raises(PublishError, match="Not publishing") as raised:
+            await publish(settings)
+        assert raised.value.condition == "backend" and not raised.value.final
+
+    assert not failure_marker(root, SECOND).exists()
+    assert backend.switches == [] and len(indexed) == 1
+    assert current_version(root) == FIRST and list_versions(root) == [FIRST]
+    backend.down = False
+    assert (await publish(settings)).status == "published"
+
+
+async def test_backend_that_stops_while_a_version_is_embedded_costs_no_attempt(
+    settings, indexed, backend, monkeypatch
+):
+    """The version is not to blame, so it is tried again and not marked."""
     root = await two_versions(settings)
 
-    def check(settings, version, timeout):
-        if version == SECOND:
-            raise TypeError("'<' not supported between 'float' and 'str'")
+    def check_indices(staging, require_view=False):
+        backend.down = True
+        return {"names": 2}
 
-    with pytest.raises(PublishError, match="not supported"):
-        await publish(settings, check=check)
+    with monkeypatch.context() as patch:
+        patch.setattr(publish_module, "check_indices", check_indices)
+        with pytest.raises(PublishError) as raised:
+            await publish(settings)
 
-    assert current_version(root) == FIRST and list_versions(root) == [FIRST]
-    assert switch_count(settings) == 2
-
-
-async def test_nothing_is_switched_while_the_backend_is_unhealthy(settings, indexed):
-    """A wrong health URL or a stopped backend costs no restart, then a marker."""
-    root = await two_versions(settings)
-
-    for attempt in (1, 2):
-        with pytest.raises(PublishError, match="Not switching") as raised:
-            await publish(settings, check=down)
-        assert not raised.value.final and f"Attempt {attempt} of 3" in str(raised.value)
-    with pytest.raises(PublishError, match="attempt 3 of 3") as raised:
-        await publish(settings, check=down)
-
-    assert raised.value.final and failure_marker(root, SECOND).exists()
-    assert switch_count(settings) == 0 and len(indexed) == 1
-    assert current_version(root) == FIRST and list_versions(root) == [FIRST]
-    assert (await publish(settings, check=down)).status == "nothing"
+    assert raised.value.condition == "backend" and backend.switches == []
+    assert read_journal(root) is None and list_versions(root) == [FIRST]
+    backend.down = False
+    assert (await publish(settings)).status == "published"
 
 
 async def test_damaged_transfer_is_tried_again_and_then_marked(settings, indexed):
@@ -256,20 +318,23 @@ async def test_manifest_for_another_directory_is_refused(settings, indexed):
         await publish(settings)
 
 
-async def test_shrunken_database_is_refused_unless_forced(settings, indexed):
-    """A version that lost a large part of the index is not made live."""
-    names = [f"D{index}" for index in range(10)]
-    receive(settings.incoming, FIRST, names)
-    await publish(settings)
-    receive(settings.incoming, SECOND, names[:3])
-    root = settings.index_root
+@pytest.mark.parametrize(("names", "described"), [(3, 3), (10, 3)])
+async def test_version_that_lost_much_is_refused_unless_forced(
+    settings, indexed, backend, names, described
+):
+    """Losing a large part of the declarations, or of the descriptions, is told."""
+    every = [f"D{index}" for index in range(10)]
+    root = await first_version(settings, every)
+    receive(settings.incoming, SECOND, every[:names], described)
 
-    with pytest.raises(PublishError, match="a drop of more than 10%"):
+    with pytest.raises(PublishError, match="a drop of more than 10%") as raised:
         await publish(settings)
-    assert current_version(root) == FIRST and switch_count(settings) == 0
+    assert raised.value.final and "publish --force accepts it" in str(raised.value)
+    assert current_version(root) == FIRST and backend.switches == []
+    assert (await publish(settings)).status == "nothing"
 
     result = await publish(settings, force=True)
-    assert result.status == "published" and current_version(root) == SECOND
+    assert result.status == "published" and backend.served == SECOND
 
 
 async def test_database_that_is_not_the_one_described_is_refused(settings, indexed):
@@ -292,7 +357,9 @@ async def test_database_that_is_not_the_one_described_is_refused(settings, index
         await publish(settings)
 
 
-async def test_files_the_build_does_not_make_are_carried_forward(settings, indexed):
+async def test_files_the_build_does_not_make_are_carried_forward(
+    settings, indexed, backend
+):
     """A tree ranker model of the live version is part of the next one."""
     settings = replace(settings, carry_forward=["tree_ranker.txt", "meta/ranker.json"])
     receive(settings.incoming, FIRST, ["A", "B"])
@@ -301,6 +368,7 @@ async def test_files_the_build_does_not_make_are_carried_forward(settings, index
     (settings.incoming / FIRST / "meta" / "ranker.json").write_text("{}")
     write_manifest(settings.incoming / FIRST, read_manifest(settings.incoming / FIRST))
     await publish(settings)
+    backend.load(FIRST)
     receive(settings.incoming, SECOND, ["A", "B", "C"])
 
     await publish(settings)
@@ -317,7 +385,7 @@ async def test_missing_file_to_carry_forward_stops_the_publication(settings, ind
     with pytest.raises(PublishError, match="the live version does not have"):
         await publish(replace(settings, carry_forward=["tree_ranker.txt"]))
 
-    assert current_version(root) == FIRST and switch_count(settings) == 0
+    assert current_version(root) == FIRST
 
 
 async def test_failure_to_delete_old_versions_does_not_mark_the_live_one(
@@ -371,13 +439,44 @@ async def test_second_run_at_once_is_refused(settings, indexed):
     assert indexed == []
 
 
-async def test_rollback_and_back(settings, indexed):
-    """A rollback makes the previous version live, and a second one undoes it."""
-    root = await two_versions(settings)
-    await publish(settings)
+async def test_superseded_transfers_are_deleted_although_nothing_is_published(
+    settings, indexed, backend
+):
+    """Only the newest whole version and a newer transfer in progress stay."""
+    await first_version(settings)
+    backend.down = True
+    for version in (SECOND, THIRD, "20261204_030000", "20261205_030000"):
+        receive(settings.incoming, version, ["A", "B"])
+    for version in (SECOND, "20261205_030000"):
+        (settings.incoming / version / "manifest.json").unlink()
 
-    rollback(root)
-    assert (current_version(root), previous_version(root)) == (FIRST, SECOND)
-    rollback(root)
-    assert (current_version(root), previous_version(root)) == (SECOND, FIRST)
-    assert (await publish(settings)).status == "nothing"
+    with pytest.raises(PublishError, match="Not publishing"):
+        await publish(settings)
+
+    left = sorted(path.name for path in settings.incoming.iterdir())
+    assert left == ["20261204_030000", "20261205_030000"]
+
+
+async def test_version_dated_in_the_future_does_not_go_live(settings, indexed):
+    """It would make every later version look old; an earlier one is published."""
+    now = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+    receive(settings.incoming, FIRST, ["A"])
+    receive(settings.incoming, "20270101_000000", ["A"])
+
+    assert (await publish(settings, now=now)).version == FIRST
+    with pytest.raises(PublishError, match="dated in the future") as raised:
+        await publish(settings, now=now)
+    assert raised.value.condition == "future"
+
+
+async def test_nothing_is_staged_on_a_disk_that_would_fill_up(settings, indexed):
+    """The host that serves production keeps the room the settings ask for."""
+    root = await two_versions(settings)
+    free = shutil.disk_usage(root).free / 1e9
+    full = replace(settings, min_free_gigabytes=free * 2)
+
+    with pytest.raises(PublishError, match="must stay free") as raised:
+        await publish(full)
+
+    assert raised.value.condition == "disk" and len(indexed) == 1
+    assert (await publish(settings)).status == "published"

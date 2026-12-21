@@ -49,7 +49,7 @@ class Client:
 
 embeddings.EmbeddingClient = Client
 settings = load_publish_settings(Path(sys.argv[1]))
-options = PublishOptions(health_check=lambda settings, version, timeout: None)
+options = PublishOptions()
 result = asyncio.run(run_publish(settings, options))
 print(json.dumps({"status": result.status, "counts": result.counts, "texts": texts}))
 """
@@ -96,8 +96,7 @@ outcome = {
 settings = PublishSettings(index_root=scratch / "root", embedding_model="fake-a")
 plain = scratch / "plain"
 shutil.copytree(live, plain, symlinks=True)
-switch = adopt(settings, plain, version="20261101_000000")
-outcome["adopted"] = [switch.before, switch.after, plain.exists()]
+outcome["adopted"] = [adopt(settings, plain, "20261101_000000"), plain.exists()]
 print(json.dumps(outcome))
 """
 
@@ -194,4 +193,4 @@ def test_indices_that_do_not_fit_their_database_are_refused(published):
     assert "An index cannot be loaded" in checks["no_faiss"]
     assert "FAISS holds 301 vectors, not 300" in checks["fewer_rows"]
     assert "built for another database" in checks["other_text"]
-    assert checks["adopted"] == [None, "20261101_000000", False]
+    assert checks["adopted"] == ["20261101_000000", False]

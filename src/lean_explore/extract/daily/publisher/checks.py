@@ -42,12 +42,18 @@ class PublishError(RuntimeError):
         final: Whether trying again without a person's help is pointless or
             harmful, as after the backend was restarted on a version it
             could not serve.
+        condition: Name of the lasting condition that is to blame rather
+            than the version, such as a backend that is down, if one is.
+            Every run fails on it until it is put right.
     """
 
-    def __init__(self, message: str, final: bool = False) -> None:
-        """Record the message and whether the failure is final."""
+    def __init__(
+        self, message: str, final: bool = False, condition: str | None = None
+    ) -> None:
+        """Record the message, whether it is final, and what is to blame."""
         super().__init__(message)
         self.final = final
+        self.condition = condition
 
 
 def _connect(database: Path) -> sqlite3.Connection:
@@ -74,21 +80,23 @@ def check_received(
         staging: The staged version directory.
         manifest: The received manifest.
         live_database: The live version's database, if there is one.
-        max_shrink_fraction: Largest share of the live declarations that the
-            received database may lack.
+        max_shrink_fraction: Largest share of the live version's
+            declarations, and of its descriptions, that the received database
+            may lack.
         force: Accept a database that lacks more.
 
     Raises:
         PublishError: If the manifest does not list the database, the
             database holds another number of declarations than the manifest
-            says, or it lacks too many of the live version's.
+            says, or it lacks too many of the live version's, which is final.
     """
     if DATABASE_NAME not in manifest.files:
         raise PublishError(f"The manifest does not list {DATABASE_NAME}")
     try:
-        received = database_counts(staging / DATABASE_NAME)["declarations"]
+        counts = database_counts(staging / DATABASE_NAME)
     except sqlite3.Error as error:
         raise PublishError(f"The received database cannot be read: {error}") from error
+    received = counts["declarations"]
     claimed = manifest.counts.get("declarations")
     if claimed != received:
         raise PublishError(
@@ -98,13 +106,15 @@ def check_received(
         raise PublishError("The received database holds no declarations")
     if live_database is None or force:
         return
-    live = database_counts(live_database)["declarations"]
-    if received < live * (1 - max_shrink_fraction):
-        raise PublishError(
-            f"The database holds {received} declarations and the live version "
-            f"{live}, a drop of more than {max_shrink_fraction:.0%}; "
-            "publish --force accepts it"
-        )
+    live = database_counts(live_database)
+    for key, name in (("declarations", "declarations"), ("described", "descriptions")):
+        if counts[key] < live[key] * (1 - max_shrink_fraction):
+            raise PublishError(
+                f"The database holds {counts[key]} {name} and the live version "
+                f"{live[key]}, a drop of more than {max_shrink_fraction:.0%}; "
+                "publish --force accepts it",
+                final=True,
+            )
 
 
 def _check_vector_search(indexes: SearchIndexes, database: Path) -> None:

@@ -5,6 +5,9 @@ A server that has served one index directory so far has nothing in
 needs from the first night on: a live version whose embeddings it can reuse,
 whose carried-forward files it can copy, and which a failed publication can
 go back to.
+
+The directory may be the only copy of the index, so it is checked where it
+is, and moved, if it is to be moved, with one rename into ``versions``.
 """
 
 import logging
@@ -13,25 +16,32 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-from lean_explore.extract.daily.publisher.checks import check_indices
+from lean_explore.extract.daily.publisher.checks import PublishError, check_indices
+from lean_explore.extract.daily.publisher.journal import (
+    Change,
+    clear_journal,
+    read_journal,
+    write_journal,
+)
+from lean_explore.extract.daily.publisher.recovery import clear_unlinked
 from lean_explore.extract.daily.publisher.staging import (
     EMBEDDING_DETAIL,
     embedding_record,
 )
+from lean_explore.extract.daily.publisher.switching import carry_out
 from lean_explore.extract.daily.settings import PublishSettings
 from lean_explore.extract.daily.versions import (
     DATABASE_NAME,
-    MANIFEST_NAME,
     STAGING_DIRECTORY,
     VERSION_PATTERN,
     Manifest,
-    Switch,
     current_version,
     database_counts,
     list_versions,
-    make_live,
     move_into_versions,
     new_version_name,
+    verify_files,
+    version_directory,
     write_manifest,
 )
 
@@ -48,51 +58,11 @@ def _version_name(directory: Path, version: str | None) -> str:
     return new_version_name()
 
 
-def adopt(
-    settings: PublishSettings,
-    directory: Path,
-    version: str | None = None,
-    copy: bool = False,
-) -> Switch:
-    """Make an existing index directory the first version of an index root.
-
-    The directory's indices are loaded and checked as for a publication. Its
-    embeddings are recorded as made with the settings' embedding model,
-    which is what lets the next publication reuse them, so the settings must
-    name the model the index was embedded with.
-
-    Args:
-        settings: Publish settings.
-        directory: The index directory: database, FAISS, BM25 and text
-            index, and whatever else the backend reads from it.
-        version: Name to give it; defaults to the directory's name if that
-            is a version name, and otherwise to the current time.
-        copy: Copy the directory and leave the original; otherwise it is
-            moved, which needs it on the index root's file system.
-
-    Returns:
-        The switch that was made.
-
-    Raises:
-        ValueError: If the root already has versions, or the name is not a
-            version name.
-        PublishError: If the directory's indices fail their check.
-    """
-    root = settings.index_root
-    if current_version(root) is not None or list_versions(root):
-        raise ValueError(f"{root} already has versions; there is nothing to adopt")
-    name = _version_name(directory, version)
-    staging = root / STAGING_DIRECTORY / name
-    shutil.rmtree(root / STAGING_DIRECTORY, ignore_errors=True)
-    staging.parent.mkdir(parents=True)
-    if copy:
-        shutil.copytree(directory, staging, symlinks=True)
-    else:
-        os.rename(directory, staging)
-    counts = check_indices(staging, settings.require_embedding_view)
-    database = staging / DATABASE_NAME
-    (staging / MANIFEST_NAME).unlink(missing_ok=True)
-    manifest = Manifest(
+def _describe(settings: PublishSettings, directory: Path, name: str) -> Manifest:
+    """Check an index directory where it is and return its manifest."""
+    counts = check_indices(directory, settings.require_embedding_view)
+    database = directory / DATABASE_NAME
+    return Manifest(
         version=name,
         previous_version=None,
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -104,7 +74,86 @@ def adopt(
             EMBEDDING_DETAIL: embedding_record(database, settings),
         },
     )
-    write_manifest(staging, manifest)
-    move_into_versions(root, staging)
+
+
+def _copy(root: Path, directory: Path, manifest: Manifest) -> None:
+    """Copy a described directory into ``versions``, checking every file."""
+    staging = root / STAGING_DIRECTORY / manifest.version
+    try:
+        shutil.copytree(directory, staging)
+        problems = verify_files(staging, manifest)
+        if problems:
+            raise PublishError(f"The copy is damaged: {'; '.join(problems)}")
+        move_into_versions(root, staging)
+    finally:
+        shutil.rmtree(root / STAGING_DIRECTORY, ignore_errors=True)
+
+
+def _move(root: Path, directory: Path, name: str) -> None:
+    """Rename a described directory into ``versions``."""
+    destination = version_directory(root, name)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(directory, destination)
+    except OSError as error:
+        raise ValueError(
+            f"{directory} cannot be moved into {destination.parent} ({error}); "
+            "nothing was changed. --copy copies it"
+        ) from error
+
+
+def adopt(
+    settings: PublishSettings,
+    directory: Path,
+    version: str | None = None,
+    copy: bool = False,
+) -> str:
+    """Make an existing index directory the first version of an index root.
+
+    The directory's indices are loaded and checked as for a publication. Its
+    embeddings are recorded as made with the settings' embedding model,
+    which is what lets the next publication reuse them, so the settings must
+    name the model the index was embedded with. The caller holds the index
+    root's lock.
+
+    Args:
+        settings: Publish settings.
+        directory: The index directory: database, FAISS, BM25 and text
+            index, and whatever else the backend reads from it.
+        version: Name to give it; defaults to the directory's name if that
+            is a version name, and otherwise to the current time.
+        copy: Copy the directory and leave the original; otherwise it is
+            moved, which needs it on the index root's file system.
+
+    Returns:
+        The version's name.
+
+    Raises:
+        ValueError: If the root already has versions, the name is not a
+            version name, or the directory cannot be moved.
+        PublishError: If the directory's indices fail their check, or its
+            copy is damaged. The directory is where it was.
+    """
+    root, directory = settings.index_root, directory.resolve()
+    if directory.is_relative_to((root / STAGING_DIRECTORY).resolve()):
+        raise ValueError(f"{directory} is in the staging directory; move it out first")
+    clear_unlinked(settings)
+    if current_version(root) or list_versions(root) or read_journal(root):
+        raise ValueError(f"{root} already has versions; there is nothing to adopt")
+    name = _version_name(directory, version)
+    manifest = _describe(settings, directory, name)
+    write_manifest(directory, manifest)
+    # From here on a run that finds the version in place finishes the adoption.
+    change = Change(name, None, f"Adopted {directory} as {name}", switch=False)
+    write_journal(root, change)
+    try:
+        if copy:
+            _copy(root, directory, manifest)
+        else:
+            _move(root, directory, name)
+    except Exception:
+        clear_journal(root)
+        raise
+    carry_out(settings, change)
     logger.info("Adopted %s as version %s", directory, name)
-    return make_live(root, name)
+    return name

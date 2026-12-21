@@ -1,45 +1,46 @@
-"""Make a completed version live, and go back when the backend does not serve it.
+"""Make a version live and the backend follow, or go back to the one before.
 
-The steps after the indices are built change what the backend reads, so each
-is recorded in the journal as it completes: the version is moved into
-``versions``, the links are flipped, the switch command makes the backend
-load ``current``, and the backend must then report the new version. Any
-failure after the links have moved puts them back, withdraws the version,
-runs the switch command again and checks that the backend serves the earlier
-version; what a person is told says which of those succeeded.
+Everything that changes the live version does it in one order: write down in
+the journal what is wanted, set the links, run the switch command, wait until
+the backend serves the version, and only then delete what it no longer reads.
+Until the backend is known to serve another version, a version it may be
+reading stays where it is.
 """
 
 import logging
-import shutil
 import subprocess
-from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from lean_explore.extract.daily.notify import command_environment
 from lean_explore.extract.daily.publisher.checks import PublishError
-from lean_explore.extract.daily.publisher.health import (
-    check_serving,
-    wait_until_healthy,
+from lean_explore.extract.daily.publisher.health import wait_for_version
+from lean_explore.extract.daily.publisher.journal import (
+    Change,
+    Publication,
+    advance,
+    clear_journal,
+    mark_failed,
+    write_journal,
 )
-from lean_explore.extract.daily.publisher.journal import Journal, advance, clear_journal
 from lean_explore.extract.daily.settings import PublishSettings
 from lean_explore.extract.daily.versions import (
-    STAGING_DIRECTORY,
-    Switch,
     current_version,
-    make_live,
+    delete_version,
     move_into_versions,
-    withdraw,
+    set_links,
+    version_directory,
 )
 
 logger = logging.getLogger(__name__)
 
-SWITCH_TIMEOUT_SECONDS = 300
-"""Longest the switch command may run."""
+STOP_SECONDS = 60
+"""How long a switch command that ran out of time gets to clean up."""
 
-HealthCheck = Callable[[PublishSettings, str | None, float], None]
-"""Checks that the backend serves a version within a number of seconds."""
+SWITCH_VARIABLES = ("LEAN_EXPLORE_SERVICE", "LEAN_EXPLORE_WARM_UP")
+"""Variables of the run's environment that the switch command also gets."""
 
 
 @dataclass(frozen=True)
@@ -49,71 +50,104 @@ class PublishOptions:
     Attributes:
         retry: Publish a version whose publication failed before.
         force: Accept a database that lacks more of the live version's
-            declarations than the settings allow.
+            declarations or descriptions than the settings allow, also when
+            its publication failed before.
         switch_first: Run the switch command and the health check also for
             the first version, when there is no earlier one to go back to.
-        health_check: Called with the settings, the version the backend
-            must serve and a timeout; defaults to polling the health URL.
+        now: The time that a version's date is compared with; defaults to
+            the present.
     """
 
     retry: bool = False
     force: bool = False
     switch_first: bool = False
-    health_check: HealthCheck | None = None
+    now: datetime | None = None
 
 
-def run_switch_command(command: list[str] | None) -> None:
-    """Make the backend load the ``current`` version.
+class Followed(NamedTuple):
+    """Whether the backend followed the links.
 
-    Args:
-        command: The command, as an argument list, or None.
-
-    Raises:
-        PublishError: If the command fails.
+    Attributes:
+        verified: The backend itself reported the version.
+        account: What is known, to follow a version's name in a sentence.
     """
-    if not command:
-        logger.warning(
-            "No switch command is set; the backend loads the new version "
-            "when it next restarts"
-        )
-        return
+
+    verified: bool
+    account: str
+
+
+def _stop(process: subprocess.Popen) -> None:
+    """Ask a command to stop, and kill it if it does not."""
+    process.terminate()
     try:
-        subprocess.run(
-            command,
-            check=True,
-            timeout=SWITCH_TIMEOUT_SECONDS,
-            env=command_environment(),
-        )
-    except (OSError, subprocess.SubprocessError) as error:
-        raise PublishError(f"Switch command failed: {error}") from error
+        process.wait(STOP_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
 
 
-def poll_health_url(
-    settings: PublishSettings, version: str | None, timeout_seconds: float
-) -> None:
-    """Wait until the health URL reports the version, as the settings ask."""
-    assert settings.health_url is not None
-    field = settings.health_version_field
-    wait_until_healthy(settings.health_url, timeout_seconds, field, version)
+def run_switch_command(settings: PublishSettings, version: str) -> None:
+    """Run the command that makes the backend load the ``current`` version.
 
-
-def check_backend(
-    settings: PublishSettings,
-    options: PublishOptions,
-    version: str | None,
-    timeout_seconds: float,
-) -> None:
-    """Check that the backend serves a version, if a health URL is set.
+    It is told the version, the health URL and the time it has. When that is
+    over it is asked to stop, so that it can clean up, before it is killed.
 
     Raises:
-        PublishError: If it does not within the timeout.
+        PublishError: If the command fails or runs out of time.
     """
+    timeout = settings.switch_timeout_seconds
+    told = {
+        "LEAN_EXPLORE_INDEX_VERSION": version,
+        "LEAN_EXPLORE_SWITCH_TIMEOUT": str(timeout),
+    }
     if settings.health_url:
-        check = options.health_check or poll_health_url
-        check(settings, version, timeout_seconds)
+        told["LEAN_EXPLORE_HEALTH_URL"] = settings.health_url
+    environment = command_environment(told, SWITCH_VARIABLES)
+    try:
+        process = subprocess.Popen(settings.switch_command or [], env=environment)
+    except OSError as error:
+        raise PublishError(f"Switch command failed: {error}") from error
+    try:
+        status = process.wait(timeout)
+    except subprocess.TimeoutExpired as error:
+        _stop(process)
+        raise PublishError(
+            f"Switch command failed: it was stopped after {timeout} s"
+        ) from error
+    except BaseException:
+        _stop(process)
+        raise
+    if status:
+        raise PublishError(f"Switch command failed with status {status}")
 
 
-def probe_before_switch(settings: PublishSettings, options: PublishOptions) -> None:
+def follow(settings: PublishSettings, version: str) -> Followed:
+    """Make the backend serve the version that ``current`` names.
+
+    Raises:
+        PublishError: If the switch command fails, or the backend does not
+            report the version in time.
+    """
+    if not settings.switch_command:
+        return Followed(
+            False,
+            "which the backend loads when it next restarts, as no switch command "
+            "is set",
+        )
+    run_switch_command(settings, version)
+    if not settings.health_url:
+        return Followed(
+            False, "but without a health URL that the backend serves it is unverified"
+        )
+    wait_for_version(settings, version, settings.health_timeout_seconds)
+    if not settings.can_verify:
+        return Followed(
+            False, "but the health URL names no version, so that is unverified"
+        )
+    return Followed(True, "which the backend serves")
+
+
+def check_live(settings: PublishSettings, timeout_seconds: float = 0) -> None:
     """Refuse to go on while the backend does not serve the live version.
 
     A backend that is down, or a health URL that is wrong, would make every
@@ -121,106 +155,140 @@ def probe_before_switch(settings: PublishSettings, options: PublishOptions) -> N
 
     Raises:
         PublishError: If there is a live version and the health URL does not
-            report it now.
+            report it within the timeout.
     """
     live = current_version(settings.index_root)
     if live is None or not settings.health_url:
         return
     try:
-        if options.health_check is not None:
-            options.health_check(settings, live, 0)
-        else:
-            field = settings.health_version_field
-            check_serving(settings.health_url, field, live)
+        wait_for_version(settings, live, timeout_seconds)
     except PublishError as error:
         raise PublishError(
-            f"Not switching: the backend is not healthy on the live version "
-            f"{live} ({error})"
+            f"Not publishing: the backend is not healthy on the live version "
+            f"{live} ({error})",
+            condition="backend",
         ) from error
 
 
-def go_back(
-    settings: PublishSettings, options: PublishOptions, journal: Journal
-) -> str:
-    """Withdraw the journal's version and make the backend serve the earlier one.
+def carry_out(settings: PublishSettings, change: Change) -> Followed:
+    """Set the links of a journaled change and make the backend follow.
+
+    It can be repeated from the start whenever it was interrupted.
 
     Args:
         settings: Publish settings.
-        options: Run options.
-        journal: The publication to undo.
+        change: The change, which the journal holds.
 
     Returns:
-        A sentence on where that leaves the backend, true to what was
-        verified.
+        Whether the backend followed.
+
+    Raises:
+        PublishError: If the backend did not follow. The change stays in
+            the journal, so the next run tries again, and nothing is deleted.
     """
-    root = settings.index_root
-    withdraw(root, journal.version, journal.before, journal.previous)
-    shutil.rmtree(root / STAGING_DIRECTORY, ignore_errors=True)
+    root, previous = settings.index_root, change.previous
+    if previous and not version_directory(root, previous).is_dir():
+        previous = None
+    set_links(root, change.target, previous)
+    followed = Followed(False, "for which the switch command was not run")
+    if change.switch:
+        try:
+            followed = follow(settings, change.target)
+        except PublishError as error:
+            raise PublishError(
+                f"{change.reason}. The links are on {change.target}, but the "
+                f"backend did not follow and needs attention: {error}. Every "
+                "publish run tries again",
+                condition="following",
+            ) from error
+    if change.discard is not None:
+        mark_failed(root, change.discard, change.reason)
+        followed = _discard(root, change.discard, followed)
     clear_journal(root)
-    before = journal.before
-    if before is None:
-        return (
-            "There was no earlier version: nothing is live now, and the switch "
-            "command was not run again"
-        )
+    return followed
+
+
+def _discard(root: Path, version: str, followed: Followed) -> Followed:
+    """Delete a version that failed, unless the backend may still read it."""
+    if not followed.verified:
+        kept = f"{followed.account}; {version} stays in versions, as it may be in use"
+        return Followed(False, kept)
     try:
-        run_switch_command(settings.switch_command)
-        check_backend(settings, options, before, settings.health_timeout_seconds)
-    except Exception as error:
-        return (
-            f"The links are back on {before}, but the backend did not come "
-            f"back on it and needs attention: {error}"
-        )
-    if not settings.health_url:
-        return f"Rolled back to {before}; without a health URL that is unverified"
-    return f"Rolled back to {before}, which the backend serves again"
+        delete_version(root, version)
+    except OSError as error:
+        logger.error("Could not delete version %s: %s", version, error)
+    return followed
+
+
+def go_back(
+    settings: PublishSettings, publication: Publication, target: str, reason: str
+) -> PublishError:
+    """Give up a publication whose links have moved, and return to a version.
+
+    Args:
+        settings: Publish settings.
+        publication: The publication to give up.
+        target: The version to return to.
+        reason: Why, for a person.
+
+    Returns:
+        The final error to raise, which says what the backend serves.
+
+    Raises:
+        PublishError: If the backend did not come back.
+    """
+    change = Change(target, publication.previous, reason, discard=publication.version)
+    write_journal(settings.index_root, change)
+    followed = carry_out(settings, change)
+    return PublishError(
+        f"{reason}. Rolled back to {target}, {followed.account}", final=True
+    )
 
 
 def go_live(
     settings: PublishSettings,
     options: PublishOptions,
     staging: Path,
-    journal: Journal,
-) -> Switch:
+    publication: Publication,
+) -> Followed:
     """Make a completed, staged version live.
 
     Args:
         settings: Publish settings.
         options: Run options.
         staging: The completed version directory.
-        journal: The publication's journal, at step ``indexed``.
+        publication: The publication, at step ``indexed``.
 
     Returns:
-        The switch that was made.
+        Whether the backend followed.
 
     Raises:
         PublishError: After going back, if the switch command failed or the
             backend did not report the new version. It is final: the
             backend was restarted, so nothing tries again by itself.
     """
-    root, version = settings.index_root, staging.name
-    probe_before_switch(settings, options)
+    root, version, before = settings.index_root, staging.name, publication.before
+    check_live(settings, settings.health_timeout_seconds)
     move_into_versions(root, staging)
-    journal = advance(root, journal, "moved")
-    switch = make_live(root, version)
-    journal = advance(root, journal, "linked")
-    if switch.before is None and not options.switch_first:
-        logger.warning(
-            "Version %s is the first; the switch command was not run. Start "
-            "the backend on %s/current, or publish with --switch-first",
-            version,
-            root,
-        )
-        advance(root, journal, "healthy")
-        return switch
+    publication = advance(root, publication, "moved")
     try:
-        run_switch_command(settings.switch_command)
-        journal = advance(root, journal, "switched")
-        check_backend(settings, options, version, settings.health_timeout_seconds)
+        set_links(root, version, before)
+        publication = advance(root, publication, "linked")
+        if before is None and not options.switch_first:
+            return Followed(
+                False,
+                "the first version, for which the switch command was not run: "
+                f"start the backend on {root}/current",
+            )
+        return follow(settings, version)
     except Exception as error:
-        outcome = go_back(settings, options, journal)
-        raise PublishError(
-            f"Version {version} was withdrawn: {error}. {outcome}", final=True
-        ) from error
-    advance(root, journal, "healthy")
-    return switch
+        if before is None:
+            clear_journal(root)
+            raise PublishError(
+                f"Version {version} is live, but the backend did not follow and "
+                f"needs attention: {error}. There is no earlier version to go "
+                "back to",
+                condition="following",
+            ) from error
+        reason = f"Version {version} was withdrawn: {error}"
+        raise go_back(settings, publication, before, reason) from error

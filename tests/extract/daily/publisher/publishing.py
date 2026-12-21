@@ -1,17 +1,8 @@
-"""Helpers for the publish tests: received versions and stand-in backends.
-
-A run that is killed is imitated by raising ``Killed``, which no handler of
-the publish run catches, so what it leaves on disk is what a dead process
-leaves; the next run is then made on that state.
-"""
+"""Helpers for the publish tests: received versions and publish runs."""
 
 from pathlib import Path
 
-from lean_explore.extract.daily.publisher import (
-    PublishError,
-    PublishOptions,
-    run_publish,
-)
+from lean_explore.extract.daily.publisher import PublishOptions, run_publish
 from lean_explore.extract.daily.settings import PublishSettings
 from lean_explore.extract.daily.versions import (
     Manifest,
@@ -19,67 +10,56 @@ from lean_explore.extract.daily.versions import (
     write_manifest,
 )
 from tests.extract.builders import make_declaration, write_database
+from tests.extract.daily.publisher.backend import Backend
 
 FIRST, SECOND, THIRD = "20261201_030000", "20261202_030000", "20261203_030000"
 
 
-class Killed(BaseException):
-    """Stands for the death of the publish process."""
+def receive(
+    incoming: Path, version: str, names: list[str], described: int | None = None
+) -> Manifest:
+    """Put a version in the incoming directory, as a transfer leaves it.
 
-
-def receive(incoming: Path, version: str, names: list[str], **counts: int) -> Manifest:
-    """Put a version in the incoming directory, as a transfer leaves it."""
+    Args:
+        incoming: The incoming directory.
+        version: The version's name.
+        names: Its declarations.
+        described: How many of them have a description; None for all.
+    """
     directory = incoming / version
-    rows = [make_declaration(n, informalization=f"About {n}.") for n in names]
+    count = len(names) if described is None else described
+    rows = [
+        make_declaration(n, informalization=f"About {n}." if i < count else None)
+        for i, n in enumerate(names)
+    ]
     write_database(directory / "lean_explore.db", rows)
     manifest = Manifest(
         version=version,
         previous_version=None,
         created_at="2026-12-01T03:00:00+00:00",
         packages=[],
-        counts={"declarations": len(names), **counts},
+        counts={"declarations": len(names)},
     )
     write_manifest(directory, manifest)
     return manifest
 
 
-def switch_count(settings: PublishSettings) -> int:
-    """Count how often the switch command ran."""
-    log = settings.index_root.parent / "switches.log"
-    return len(log.read_text()) if log.exists() else 0
-
-
-def healthy(settings: PublishSettings, version: str | None, timeout: float) -> None:
-    """A backend that serves whatever ``current`` names."""
-    served = current_version(settings.index_root)
-    if version is not None and served != version:
-        raise PublishError(f"backend serves {served}, not {version}")
-
-
-def down(settings: PublishSettings, version: str | None, timeout: float) -> None:
-    """A backend that does not answer."""
-    raise PublishError("backend did not answer")
-
-
-def cannot_serve(bad: str):
-    """Return a backend that serves every version but one."""
-
-    def check(settings: PublishSettings, version: str | None, timeout: float) -> None:
-        if current_version(settings.index_root) == bad:
-            raise PublishError(f"backend fails on {bad}")
-        healthy(settings, version, timeout)
-
-    return check
-
-
-async def publish(settings, check=healthy, **options):
+async def publish(settings: PublishSettings, **options):
     """Publish whatever was received."""
-    return await run_publish(settings, PublishOptions(health_check=check, **options))
+    return await run_publish(settings, PublishOptions(**options))
 
 
-async def two_versions(settings, check=healthy, **options):
-    """Publish a first version and receive a second."""
-    receive(settings.incoming, FIRST, ["A", "B"])
+async def first_version(settings: PublishSettings, names=("A", "B")) -> Path:
+    """Publish a first version and start the backend on it."""
+    receive(settings.incoming, FIRST, list(names))
     await publish(settings)
+    root = settings.index_root
+    Backend.of(settings).load(current_version(root))
+    return root
+
+
+async def two_versions(settings: PublishSettings) -> Path:
+    """Publish a first version, which the backend serves, and receive a second."""
+    root = await first_version(settings)
     receive(settings.incoming, SECOND, ["A", "B", "C"])
-    return settings.index_root
+    return root

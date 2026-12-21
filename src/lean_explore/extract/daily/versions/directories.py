@@ -11,15 +11,14 @@ A version is completed in ``staging``, moved into ``versions`` with a rename,
 and made live by replacing the ``current`` link with a rename, which readers
 see happen all at once. ``previous`` names the version that was live before,
 which is where a rollback goes. Old versions are pruned, but never the
-``current`` or ``previous`` one.
+``current`` or ``previous`` one. A version is renamed before it is deleted, so
+a directory with a version's name is always a whole version.
 """
 
 import logging
 import os
 import re
 import shutil
-from collections.abc import Sequence
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,23 +32,21 @@ PREVIOUS_LINK = "previous"
 VERSION_PATTERN = re.compile(r"\d{8}_\d{6}")
 """Version names are UTC timestamps, as extraction directories always were."""
 
-
-@dataclass(frozen=True)
-class Switch:
-    """A change of the live version.
-
-    Attributes:
-        before: The version that was live, if any.
-        after: The version that is live now.
-    """
-
-    before: str | None
-    after: str
+_DELETED_SUFFIX = ".deleted"
 
 
 def new_version_name(now: datetime | None = None) -> str:
     """Return the version name for a build that starts now (UTC)."""
     return (now or datetime.now(timezone.utc)).strftime("%Y%m%d_%H%M%S")
+
+
+def version_time(version: str) -> datetime:
+    """Return the time a version is named after.
+
+    Raises:
+        ValueError: If the name is not that of a moment in time.
+    """
+    return datetime.strptime(version, "%Y%m%d_%H%M%S").replace(tzinfo=timezone.utc)
 
 
 def _linked_version(root: Path, link: str) -> str | None:
@@ -157,41 +154,30 @@ def move_into_versions(root: Path, staged: Path) -> None:
     fsync_directory(destination.parent)
 
 
-def make_live(root: Path, version: str) -> Switch:
-    """Point ``current`` at a version and ``previous`` at the one before.
+def set_links(root: Path, current: str, previous: str | None) -> None:
+    """Point ``current`` and then ``previous`` at versions, durably.
+
+    ``current`` moves first, so as long as it names the version it named
+    before, neither link has changed.
 
     Args:
         root: The index root.
-        version: A version in ``versions``.
-
-    Returns:
-        The switch that was made.
-    """
-    before = current_version(root)
-    if before is not None and before != version:
-        point(root, PREVIOUS_LINK, before)
-    point(root, CURRENT_LINK, version)
-    fsync_directory(root)
-    logger.info("Live version is now %s (was %s)", version, before)
-    return Switch(before, version)
-
-
-def publish(root: Path, staged: Path) -> Switch:
-    """Move a completed version into place and make it live.
-
-    Args:
-        root: The index root.
-        staged: The completed version directory, named after the version and
-            on the same file system as the root.
-
-    Returns:
-        The switch that was made.
+        current: The version to make live.
+        previous: The version a rollback goes to, or None for no link.
 
     Raises:
-        FileExistsError: If the version is already published.
+        FileNotFoundError: If a version is not published.
     """
-    move_into_versions(root, staged)
-    return make_live(root, staged.name)
+    before = current_version(root)
+    if before != current:
+        point(root, CURRENT_LINK, current)
+    if previous is None:
+        (root / PREVIOUS_LINK).unlink(missing_ok=True)
+    elif previous_version(root) != previous:
+        point(root, PREVIOUS_LINK, previous)
+    fsync_directory(root)
+    if before != current:
+        logger.info("Live version is now %s (was %s)", current, before)
 
 
 def check_version_name(root: Path, version: str) -> None:
@@ -205,85 +191,38 @@ def check_version_name(root: Path, version: str) -> None:
         raise ValueError(f"{version!r} is not a published version (kept: {kept})")
 
 
-def rollback(root: Path, version: str | None = None) -> Switch:
-    """Make an earlier version live again.
-
-    Args:
-        root: The index root.
-        version: The version to return to; defaults to ``previous``.
-
-    Returns:
-        The switch that was made. The version that was live becomes
-        ``previous``, so a second rollback undoes the first.
-
-    Raises:
-        ValueError: If no version is given and there is no ``previous``, or
-            the version is not a published one.
-    """
-    target = version or previous_version(root)
-    if target is None:
-        raise ValueError("There is no previous version to roll back to")
-    check_version_name(root, target)
-    before = current_version(root)
-    point(root, CURRENT_LINK, target)
-    if before is not None and before != target:
-        point(root, PREVIOUS_LINK, before)
-    fsync_directory(root)
-    logger.warning("Rolled back from %s to %s", before, target)
-    return Switch(before, target)
+def delete_version(root: Path, version: str) -> None:
+    """Delete a version, under a name that is not a version's."""
+    directory = version_directory(root, version)
+    if directory.is_dir():
+        doomed = directory.with_name(f".{version}{_DELETED_SUFFIX}")
+        shutil.rmtree(doomed, ignore_errors=True)
+        os.rename(directory, doomed)
+        fsync_directory(directory.parent)
+        logger.info("Deleting version %s", version)
+        shutil.rmtree(doomed)
 
 
-def withdraw(
-    root: Path, version: str, before: str | None, previous: str | None
-) -> None:
-    """Take a version out of ``versions`` and put the links back.
-
-    It does only what is still to do, so it can finish a withdrawal that
-    was interrupted, and undo a publication that was interrupted anywhere.
-
-    Args:
-        root: The index root.
-        version: The version to withdraw.
-        before: The version that was live before it, if any.
-        previous: The ``previous`` version before it, if any.
-    """
-    for link, target in ((CURRENT_LINK, before), (PREVIOUS_LINK, previous)):
-        if _linked_version(root, link) == target:
-            continue
-        if target is not None and version_directory(root, target).is_dir():
-            point(root, link, target)
-        else:
-            (root / link).unlink(missing_ok=True)
-    fsync_directory(root)
-    shutil.rmtree(version_directory(root, version), ignore_errors=True)
-    logger.warning("Withdrew version %s; live version is %s", version, before)
+def finish_deletions(root: Path) -> None:
+    """Delete what an interrupted deletion left behind."""
+    for leftover in (root / VERSIONS_DIRECTORY).glob(f".*{_DELETED_SUFFIX}"):
+        shutil.rmtree(leftover)
 
 
-def undo_publish(root: Path, switch: Switch, previous: str | None) -> None:
-    """Undo a publication whose version the backend failed on.
-
-    Args:
-        root: The index root.
-        switch: The switch that ``publish`` made.
-        previous: The ``previous`` version before that switch, if any.
-    """
-    withdraw(root, switch.after, switch.before, previous)
-
-
-def prune(root: Path, keep: int, keep_also: Sequence[str] = ()) -> list[str]:
+def prune(root: Path, keep: int) -> list[str]:
     """Delete the oldest versions beyond the newest ``keep``.
 
-    The ``current`` and ``previous`` versions are always kept.
+    The ``current`` and ``previous`` versions are always kept. The caller
+    makes sure that the backend reads none of the others.
 
     Args:
         root: The index root.
         keep: How many of the newest versions to keep, at least one.
-        keep_also: Versions to keep whatever their age.
 
     Returns:
         The versions deleted.
     """
-    protected = {current_version(root), previous_version(root), *keep_also}
+    protected = {current_version(root), previous_version(root)}
     versions = list_versions(root)
     removed = [
         version
@@ -291,6 +230,5 @@ def prune(root: Path, keep: int, keep_also: Sequence[str] = ()) -> list[str]:
         if version not in protected
     ]
     for version in removed:
-        shutil.rmtree(version_directory(root, version))
-        logger.info("Deleted old version %s", version)
+        delete_version(root, version)
     return removed

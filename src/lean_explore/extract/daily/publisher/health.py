@@ -4,9 +4,11 @@ The health URL must answer 200 while the backend can serve. To tell the
 process that loaded a new version from the one that was running before, the
 answer is also expected to be a JSON object with a field (``index_version``
 unless the settings name another) holding the name of the version directory
-the backend reads, which is the last component of its resolved data
-directory. With that field a publication passes only when the backend
-reports the version just made live.
+the backend reads, or null when it could not load one.
+
+While a backend replaces its workers, two processes answer on one port, so
+one answer says little. A version counts as served only after a number of
+answers in a row that all name it.
 
 Setting the field to null accepts any 200. That cannot distinguish the old
 process from the new one: with a switch command that returns before the
@@ -18,12 +20,24 @@ import time
 import urllib.request
 
 from lean_explore.extract.daily.publisher.checks import PublishError
+from lean_explore.extract.daily.settings import PublishSettings
 
 REQUEST_TIMEOUT_SECONDS = 30
 """Longest one request to the health URL may take."""
 
 POLL_SECONDS = 5.0
-"""Pause between two requests while waiting."""
+"""Pause before asking again after a wrong answer or none."""
+
+CONFIRM_SECONDS = 0.25
+"""Pause before asking again after a right answer."""
+
+NOTHING_SERVED_SECONDS = 60.0
+"""How long a backend may answer that it serves no version before waiting for
+it is given up: a worker that failed to load an index does not load it later."""
+
+
+class NothingServedError(PublishError):
+    """The backend answers, and says that it serves no version."""
 
 
 def served_version(url: str, field: str | None) -> str | None:
@@ -38,6 +52,7 @@ def served_version(url: str, field: str | None) -> str | None:
         The served version, or None when no field is asked for.
 
     Raises:
+        NothingServedError: If the field is null.
         PublishError: If the URL does not answer 200, or a field is asked
             for and the answer is not a JSON object with that field.
     """
@@ -57,50 +72,61 @@ def served_version(url: str, field: str | None) -> str | None:
             f"{url} answered 200 without a JSON field {field!r} naming the "
             "served version"
         ) from error
+    if version is None:
+        raise NothingServedError(f"{url} reports that no version is served")
     return str(version)
 
 
-def check_serving(url: str, field: str | None, version: str | None) -> None:
-    """Check once that the backend serves, and serves the version expected.
-
-    Args:
-        url: The health URL.
-        field: The field naming the served version, or None.
-        version: The version it must report, or None for any.
-
-    Raises:
-        PublishError: If it does not.
-    """
+def _ask(settings: PublishSettings, wanted: str | None) -> str | None:
+    """Ask once and refuse a version other than the one wanted."""
+    url, field = str(settings.health_url), settings.health_version_field
     served = served_version(url, field)
-    if field is not None and version is not None and served != version:
-        raise PublishError(f"{url} reports version {served}, not {version}")
+    if field is not None and wanted is not None and served != wanted:
+        raise PublishError(f"{url} reports version {served}, not {wanted}")
+    return served
 
 
-def wait_until_healthy(
-    url: str,
-    timeout_seconds: float,
-    field: str | None = None,
-    version: str | None = None,
-) -> None:
-    """Poll the health URL until the backend serves the version expected.
+def wait_for_version(
+    settings: PublishSettings, version: str | None, timeout_seconds: float
+) -> str | None:
+    """Wait until the backend steadily serves a version.
 
     Args:
-        url: The health URL.
-        timeout_seconds: How long to keep trying.
-        field: The field naming the served version, or None.
-        version: The version it must report, or None for any.
+        settings: Publish settings, with a health URL.
+        version: The version it must report, or None for any one version.
+        timeout_seconds: How long to go on asking after a wrong answer; 0
+            fails at the first one.
+
+    Returns:
+        The version served, or None if the settings ask for no field.
 
     Raises:
-        PublishError: If it does not within the timeout.
+        NothingServedError: If the backend keeps answering that it serves no
+            version.
+        PublishError: If it does not serve the version within the timeout.
     """
     deadline = time.monotonic() + timeout_seconds
+    nothing_since = None
+    wanted, matches = version, 0
     while True:
         try:
-            check_serving(url, field, version)
-            return
+            served = _ask(settings, wanted)
+            matches += 1
+            if matches >= settings.health_confirmations:
+                return served
+            wanted, nothing_since = served or version, None
+            time.sleep(CONFIRM_SECONDS)
+            continue
+        except NothingServedError as error:
+            nothing_since = nothing_since or time.monotonic()
+            if time.monotonic() - nothing_since >= NOTHING_SERVED_SECONDS:
+                raise
+            last_error: PublishError = error
         except PublishError as error:
-            last_error = error
+            last_error, nothing_since = error, None
+        wanted, matches = version, 0
         if time.monotonic() + POLL_SECONDS > deadline:
-            break
+            raise PublishError(
+                f"Not healthy within {timeout_seconds:g} s: {last_error}"
+            ) from last_error
         time.sleep(POLL_SECONDS)
-    raise PublishError(f"Not healthy within {timeout_seconds:g} s: {last_error}")

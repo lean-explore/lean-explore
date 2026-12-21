@@ -6,10 +6,12 @@ command reads one JSON settings file. Logs go to standard output, which the
 systemd units send to the journal, and a run ends them with a one-line JSON
 summary.
 
-Exit status: 0 when the run succeeded or there was nothing to do; 1 when it
-failed, which the notification command was told; 3 when a build was held
-back, likewise; 4 when an attempt to publish failed and the next run repeats
-it, which nobody was told; 75 when another run holds the lock.
+Exit status: 0 when the run succeeded or there was nothing to do; 5 when it
+failed and 3 when a build was held back, both of which the notification
+command was told; 4 when publishing failed and either the next run repeats it
+or a person was told of the same condition in the last day; 75 when another
+run holds the lock. Anything else, such as 1, means that nobody was told: the
+settings cannot be read, there is no notification command, or it failed.
 """
 
 import asyncio
@@ -17,22 +19,28 @@ import json
 import logging
 import os
 import sys
-from dataclasses import replace
+from dataclasses import asdict, replace
+from datetime import timedelta
 from pathlib import Path
+from typing import NoReturn
 
 import click
 
-from lean_explore.extract.daily.builder import BuildOptions, run_build
-from lean_explore.extract.daily.notify import notify
+from lean_explore.extract.daily.builder import BuildOptions, BuildResult, run_build
+from lean_explore.extract.daily.notify import NOTICES_NAME, Notices, notify
 from lean_explore.extract.daily.publisher import (
+    PublishError,
     PublishOptions,
     adopt,
-    check_backend,
+    check_fresh,
+    read_journal,
+    roll_back,
     run_publish,
-    run_switch_command,
 )
 from lean_explore.extract.daily.settings import (
+    BuildSettings,
     PublishSettings,
+    SettingsError,
     load_build_settings,
     load_publish_settings,
 )
@@ -41,7 +49,6 @@ from lean_explore.extract.daily.versions import (
     list_versions,
     previous_version,
     read_manifest,
-    rollback,
     verify_files,
     version_directory,
 )
@@ -57,11 +64,34 @@ HELD_EXIT_STATUS = 3
 """Exit status when a build was held back and no version was made."""
 
 REPEATED_EXIT_STATUS = 4
-"""Exit status when an attempt to publish failed and will be repeated."""
+"""Exit status when publishing failed and there is nothing new to tell."""
+
+REPORTED_EXIT_STATUS = 5
+"""Exit status when the run failed and a person was told."""
+
+UNREPORTED_EXIT_STATUS = 1
+"""Exit status when a person should know something and was not told."""
+
+PROBLEM_REMINDER = timedelta(days=6, hours=12)
+"""How long a problem that does not stop the nightly build goes unmentioned
+after a person was told of it: a week of builds, whatever hour they start."""
 
 _SETTINGS = click.argument(
     "settings_file", type=click.Path(exists=True, dir_okay=False, path_type=Path)
 )
+
+
+def _load(loader, settings_file: Path):
+    """Read a settings file, or end the run with what is wrong with it."""
+    try:
+        return loader(settings_file)
+    except (SettingsError, OSError) as error:
+        raise click.ClickException(str(error)) from error
+
+
+def _end(told: bool, status: int) -> NoReturn:
+    """End the run with a status that says whether a person was told."""
+    sys.exit(status if told else UNREPORTED_EXIT_STATUS)
 
 
 @click.group()
@@ -101,7 +131,7 @@ def build(
     retry_descriptions: bool,
 ) -> None:
     """Fetch, update and describe the index, and send a new version."""
-    settings = load_build_settings(settings_file)
+    settings = _load(load_build_settings, settings_file)
     if max_generated is not None:
         informalize = replace(
             settings.informalize,
@@ -120,17 +150,45 @@ def build(
         logger.warning("%s", error)
         sys.exit(LOCKED_EXIT_STATUS)
     except Exception as error:
-        notify(settings.notify_command, "build", "failure", str(error))
-        raise
+        logger.exception("The build run failed")
+        told = notify(settings.notify_command, "build", "failure", str(error))
+        _end(told, REPORTED_EXIT_STATUS)
+    _report_build(settings, result)
+
+
+def _report_build(settings: BuildSettings, result: BuildResult) -> None:
+    """Print what a build did, and tell a person what they should know.
+
+    A problem that did not stop the build is told when it is new and then
+    once a week, while a held build or a model that failed is told each time.
+    """
     summary = json.dumps(
         {"status": result.status, "version": result.version, **result.counts}
     )
     click.echo(summary)
+    notices = Notices(settings.work_directory / NOTICES_NAME)
+    due = [
+        name
+        for name in result.problems
+        if name == "descriptions" or notices.due(name, PROBLEM_REMINDER)
+    ]
+    problems = [result.problems[name] for name in due]
+    for problem in result.problems.values():
+        logger.error("%s", problem)
+    told, command = True, settings.notify_command
     if result.status == "held":
-        notify(settings.notify_command, "build", "held", result.note or summary)
-        sys.exit(HELD_EXIT_STATUS)
-    if result.status == "built":
-        notify(settings.notify_command, "build", "success", summary)
+        text = "; ".join([result.note or summary, *problems])
+        told = notify(command, "build", "held", text)
+    elif problems:
+        text = "; ".join([*problems, summary])
+        told = notify(command, "build", "degraded", text)
+    elif result.status == "built":
+        notify(command, "build", "success", summary)
+    notices.record(due if told else [], still=result.problems)
+    if result.status == "held":
+        _end(told, HELD_EXIT_STATUS)
+    if not told:
+        sys.exit(UNREPORTED_EXIT_STATUS)
 
 
 @main.command(name="publish")
@@ -141,7 +199,7 @@ def build(
 @click.option(
     "--force",
     is_flag=True,
-    help="Accept a database that lost more declarations than the settings allow.",
+    help="Accept a database that lost more than the settings allow.",
 )
 @click.option(
     "--switch-first",
@@ -152,27 +210,62 @@ def publish_command(
     settings_file: Path, retry: bool, force: bool, switch_first: bool
 ) -> None:
     """Embed, index and switch to a received version."""
-    settings = load_publish_settings(settings_file)
+    settings = _load(load_publish_settings, settings_file)
     options = PublishOptions(retry=retry, force=force, switch_first=switch_first)
+    notices = Notices(settings.index_root / NOTICES_NAME)
     try:
         result = asyncio.run(run_publish(settings, options))
     except ExtractionBusyError as error:
         logger.warning("%s", error)
+        # Checked here too: a run that never ends holds the lock for ever.
+        _check_age(settings, notices)
         sys.exit(LOCKED_EXIT_STATUS)
     except Exception as error:
-        # A failure that the next run repeats by itself is only logged; a
-        # person is told once, when the version is given up on.
         logger.exception("The publish run failed")
-        if not getattr(error, "final", True):
-            sys.exit(REPEATED_EXIT_STATUS)
-        notify(settings.notify_command, "publish", "failure", str(error))
-        sys.exit(1)
-    summary = json.dumps(
-        {"status": result.status, "version": result.version, **(result.counts or {})}
-    )
-    if result.status == "published":
-        notify(settings.notify_command, "publish", "success", summary)
+        _fail_publish(settings, notices, error)
+    if result.status == "nothing":
+        _check_age(settings, notices)
+    notices.record([])
+    report: dict[str, object] = {"status": result.status, "version": result.version}
+    report.update(result.counts)
+    if result.notes:
+        report["notes"] = result.notes
+    summary = json.dumps(report)
     click.echo(summary)
+    if result.status != "nothing":
+        told = notify(settings.notify_command, "publish", "success", summary)
+        if result.notes and not told:
+            sys.exit(UNREPORTED_EXIT_STATUS)
+
+
+def _check_age(settings: PublishSettings, notices: Notices) -> None:
+    """End the run as failed if nothing has gone live for too long."""
+    try:
+        check_fresh(settings)
+    except PublishError as error:
+        logger.error("%s", error)
+        _fail_publish(settings, notices, error)
+
+
+def _fail_publish(
+    settings: PublishSettings, notices: Notices, error: Exception
+) -> NoReturn:
+    """End a publish run that failed, telling a person if there is news.
+
+    A version that is given up on is told once. A lasting condition is told
+    when it is new and then once a day. A failure that the next run repeats
+    by itself is only logged; its last repetition gives the version up.
+    """
+    command, summary = settings.notify_command, str(error)
+    if getattr(error, "final", False):
+        told = notify(command, "publish", "failure", summary)
+        _end(told, REPORTED_EXIT_STATUS)
+    condition = getattr(error, "condition", type(error).__name__)
+    if condition is None or not notices.due(condition):
+        sys.exit(REPEATED_EXIT_STATUS)
+    told = notify(command, "publish", "failure", summary)
+    notices.record([condition] if told else [])
+    _end(told, REPORTED_EXIT_STATUS)
 
 
 @main.command(name="adopt")
@@ -186,40 +279,21 @@ def adopt_command(
     settings_file: Path, directory: Path, version: str | None, copy: bool
 ) -> None:
     """Make an existing index directory the first version."""
-    settings = load_publish_settings(settings_file)
+    settings = _load(load_publish_settings, settings_file)
     try:
         with run_lock(settings.index_root, "index publish"):
-            switch = adopt(settings, directory, version, copy)
+            name = adopt(settings, directory, version, copy)
     except ExtractionBusyError as error:
         logger.warning("%s", error)
         sys.exit(LOCKED_EXIT_STATUS)
     except (ValueError, RuntimeError) as error:
         raise click.ClickException(str(error)) from error
-    click.echo(json.dumps({"status": "adopted", "version": switch.after}))
-
-
-def _roll_back(settings: PublishSettings, version: str | None, switch: bool) -> str:
-    """Move the links back and make the backend follow; say what was verified.
-
-    Raises:
-        ValueError: If the version is not a published one.
-        PublishError: If the links moved and the backend did not follow.
-    """
-    made = rollback(settings.index_root, version)
-    moved = f"rolled back from {made.before} to {made.after}"
-    if not switch:
-        return f"{moved}; the switch command was not run"
-    try:
-        run_switch_command(settings.switch_command)
-        timeout = settings.health_timeout_seconds
-        check_backend(settings, PublishOptions(), made.after, timeout)
-    except Exception as error:
-        raise RuntimeError(
-            f"{moved}, but the backend did not follow and needs attention: {error}"
-        ) from error
-    if not settings.health_url:
-        return f"{moved}; without a health URL that the backend serves it is unverified"
-    return f"{moved}, which the backend serves"
+    click.echo(json.dumps({"status": "adopted", "version": name}))
+    click.echo(
+        "The switch command was not run: start the backend on "
+        f"{settings.index_root}/current",
+        err=True,
+    )
 
 
 @main.command(name="rollback")
@@ -234,18 +308,19 @@ def _roll_back(settings: PublishSettings, version: str | None, switch: bool) -> 
 )
 def rollback_command(settings_file: Path, version: str | None, no_switch: bool) -> None:
     """Make an earlier version live again."""
-    settings = load_publish_settings(settings_file)
+    settings = _load(load_publish_settings, settings_file)
     try:
         with run_lock(settings.index_root, "index publish"):
-            summary = _roll_back(settings, version, not no_switch)
+            summary = roll_back(settings, version, not no_switch)
     except ExtractionBusyError as error:
         logger.warning("%s", error)
         sys.exit(LOCKED_EXIT_STATUS)
     except ValueError as error:
         raise click.ClickException(str(error)) from error
-    except RuntimeError as error:
-        notify(settings.notify_command, "rollback", "failure", str(error))
-        sys.exit(1)
+    except (RuntimeError, OSError) as error:
+        logger.error("%s", error)
+        told = notify(settings.notify_command, "rollback", "failure", str(error))
+        _end(told, REPORTED_EXIT_STATUS)
     notify(settings.notify_command, "rollback", "success", summary)
     click.echo(summary)
 
@@ -258,13 +333,15 @@ def rollback_command(settings_file: Path, version: str | None, no_switch: bool) 
     help="Check the live version's files against its manifest.",
 )
 def status(settings_file: Path, verify: bool) -> None:
-    """Show the live, previous and kept versions."""
-    settings = load_publish_settings(settings_file)
+    """Show the live, previous and kept versions, and what is unfinished."""
+    settings = _load(load_publish_settings, settings_file)
     root = settings.index_root
+    unfinished = read_journal(root)
     report: dict[str, object] = {
         "current": current_version(root),
         "previous": previous_version(root),
         "versions": list_versions(root),
+        "unfinished": asdict(unfinished) if unfinished else None,
     }
     problems: list[str] = []
     if verify and report["current"] is not None:

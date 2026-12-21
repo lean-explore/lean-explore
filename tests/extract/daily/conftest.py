@@ -10,13 +10,14 @@ so most build tests read the package with ``read_definition_lines`` instead;
 import json
 import re
 import shutil
-import sys
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from lean_explore.extract import update as update_module
+from lean_explore.extract.daily.publisher import health
 from lean_explore.extract.daily.publisher import run as publish_module
 from lean_explore.extract.daily.publisher import staging as staging_module
 from lean_explore.extract.daily.settings import (
@@ -29,6 +30,7 @@ from lean_explore.extract.packages.workspace import get_extraction_order
 from lean_explore.extract.source.fetch import read_commit, source_directory
 from lean_explore.extract.source.reader import package_files, source_link_base
 from lean_explore.extract.types import Declaration
+from tests.extract.daily.publisher.backend import Backend
 from tests.extract.source.fixtures import make_repository
 
 requires_rsync = pytest.mark.skipif(shutil.which("rsync") is None, reason="needs rsync")
@@ -60,6 +62,8 @@ def read_definition_lines(lean_root: Path) -> list[Declaration]:
     for name in get_extraction_order():
         configuration = PACKAGE_REGISTRY[name]
         root = source_directory(lean_root, name)
+        if not root.is_dir():
+            continue  # Never fetched.
         base = source_link_base(configuration.git_url, read_commit(root))
         for path in package_files(root, configuration.should_include_module, root):
             relative = path.relative_to(root)
@@ -114,16 +118,22 @@ def build_settings(tmp_path, registry_file, registry, previous_runs) -> BuildSet
 
 
 @pytest.fixture
-def settings(tmp_path) -> PublishSettings:
-    """Publish settings whose switch command records each call."""
-    calls = tmp_path / "switches.log"
-    command = [sys.executable, "-c", f"open({str(calls)!r}, 'a').write('x')"]
-    return PublishSettings(
-        index_root=tmp_path / "index",
-        embedding_model="model-a",
-        switch_command=command,
-        health_url="http://backend.invalid/health",
-    )
+def settings(tmp_path, monkeypatch) -> Iterator[PublishSettings]:
+    """Publish settings with a running backend that the switch command switches.
+
+    The pauses between two questions to the backend are cut short.
+    """
+    monkeypatch.setattr(health, "POLL_SECONDS", 0.02)
+    monkeypatch.setattr(health, "CONFIRM_SECONDS", 0)
+    monkeypatch.setattr(health, "NOTHING_SERVED_SECONDS", 0.1)
+    with Backend(tmp_path / "index") as backend:
+        yield PublishSettings(**backend.settings())
+
+
+@pytest.fixture
+def backend(settings) -> Backend:
+    """The backend that ``settings`` names."""
+    return Backend.of(settings)
 
 
 @pytest.fixture

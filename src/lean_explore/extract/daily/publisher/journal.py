@@ -1,16 +1,15 @@
-"""Remember a publication across interruptions, and count its attempts.
+"""Remember, across interruptions, what is being done to the live version.
 
-Before a publish run touches anything it writes a journal: the version it
-is publishing, the versions ``current`` and ``previous`` named, and the step
-it has completed. The journal is rewritten, and flushed to disk, after each
-step::
+The journal file holds one of two things. While a version is published it
+holds a ``Publication``, rewritten and flushed to disk after each step::
 
-    intent -> staged -> indexed -> moved -> linked -> switched -> healthy
+    intent -> staged -> indexed -> moved -> linked
 
-and removed when the publication is complete. A version is therefore
-published exactly when it is in ``versions`` and no journal names it. A run
-that finds a journal was preceded by one that died; it undoes whatever that
-run had done, with the links put back as the journal recorded them.
+and removed once the backend serves the version. Whatever else changes the
+live version, which is going back, a rollback or an adoption, writes a
+``Change`` first: the links wanted, and the version to give up, if any.
+Carrying out a change a second time does no harm, so a change that was
+interrupted is carried out again from the start.
 
 Each attempt on a version is counted before it starts, so a run that is
 killed every time, which can leave no other trace, still reaches the limit.
@@ -20,6 +19,7 @@ in ``failed``, which later runs leave alone.
 
 import hashlib
 import json
+import os
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -30,13 +30,13 @@ ATTEMPTS_NAME = "publish-attempts.json"
 FAILED_DIRECTORY = "failed"
 """Directory of the index root that marks versions whose publication failed."""
 
-STEPS = ("intent", "staged", "indexed", "moved", "linked", "switched", "healthy")
+STEPS = ("intent", "staged", "indexed", "moved", "linked")
 """The steps of a publication, in order."""
 
 
 @dataclass(frozen=True)
-class Journal:
-    """A publication in progress.
+class Publication:
+    """A version that is being published.
 
     Attributes:
         version: The version being published.
@@ -50,33 +50,54 @@ class Journal:
     previous: str | None
     step: str = "intent"
 
-    def reached(self, step: str) -> bool:
-        """Tell whether the publication got at least as far as a step."""
-        return STEPS.index(self.step) >= STEPS.index(step)
+
+@dataclass(frozen=True)
+class Change:
+    """Links that are being set, for the backend to follow.
+
+    Attributes:
+        target: The version ``current`` must name.
+        previous: The version ``previous`` must name, if any.
+        reason: Why, for a person.
+        discard: A version to mark as failed, and to delete once the backend
+            is known to serve the target.
+        switch: Whether to run the switch command.
+    """
+
+    target: str
+    previous: str | None
+    reason: str
+    discard: str | None = None
+    switch: bool = True
 
 
-def read_journal(root: Path) -> Journal | None:
-    """Return the journal of an unfinished publication, if there is one."""
+def read_journal(root: Path) -> Publication | Change | None:
+    """Return what an earlier run did not finish, if there is anything."""
     try:
         document = json.loads((root / JOURNAL_NAME).read_text(encoding="utf-8"))
-        return Journal(**document)
     except FileNotFoundError:
         return None
+    return Change(**document) if "target" in document else Publication(**document)
 
 
-def advance(root: Path, journal: Journal, step: str) -> Journal:
+def write_journal(root: Path, entry: Publication | Change) -> None:
+    """Replace the journal, durably."""
+    write_json_atomically(root / JOURNAL_NAME, asdict(entry))
+
+
+def advance(root: Path, publication: Publication, step: str) -> Publication:
     """Record that a publication completed a step, durably.
 
     Returns:
-        The journal as written.
+        The publication as written.
     """
-    journal = replace(journal, step=step)
-    write_json_atomically(root / JOURNAL_NAME, asdict(journal))
-    return journal
+    publication = replace(publication, step=step)
+    write_journal(root, publication)
+    return publication
 
 
 def clear_journal(root: Path) -> None:
-    """Remove the journal: the publication is complete, or fully undone."""
+    """Remove the journal: nothing is left to finish or to undo."""
     (root / JOURNAL_NAME).unlink(missing_ok=True)
     fsync_directory(root)
 
@@ -118,7 +139,10 @@ def mark_failed(root: Path, key: str, reason: str) -> None:
     """Mark a version or a manifest as failed, with the reason."""
     marker = failure_marker(root, key)
     marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.write_text(f"{reason}\n", encoding="utf-8")
+    with open(marker, "w", encoding="utf-8") as handle:
+        handle.write(f"{reason}\n")
+        handle.flush()
+        os.fsync(handle.fileno())
     fsync_directory(marker.parent)
 
 
