@@ -12,9 +12,10 @@ Layers: CLI resolution (``resolve_*``), orchestration (``run_pipeline``), steps.
 import asyncio
 import logging
 import shutil
-from collections.abc import Sequence
-from contextlib import ExitStack
+from collections.abc import AsyncIterator, Sequence
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import click
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -237,6 +238,42 @@ async def _run_steps(
         await _run_index_step(engine, extraction_path)
 
 
+@asynccontextmanager
+async def _locked_engine(
+    database_url: str,
+    extraction_path: Path,
+    *,
+    exclusive: bool,
+    embeddings: bool,
+    echo: bool,
+) -> AsyncIterator[AsyncEngine]:
+    """Lock an extraction for a run and open an engine on its database.
+
+    The locks are released and the engine disposed when the block ends,
+    however it ends.
+
+    Args:
+        database_url: SQLite database URL of the extraction.
+        extraction_path: Directory of the extraction.
+        exclusive: Whether no other run may use the extraction meanwhile.
+        embeddings: Whether the run embeds, and so holds the embeddings too.
+        echo: Whether the engine logs its statements.
+
+    Raises:
+        ExtractionBusyError: If another run holds the extraction.
+    """
+    lock = ExitStack()
+    engine = create_async_engine(database_url, echo=echo)
+    try:
+        lock.enter_context(extraction_lock(extraction_path, exclusive=exclusive))
+        if embeddings:
+            lock.enter_context(embeddings_lock(extraction_path))
+        yield engine
+    finally:
+        lock.close()
+        await engine.dispose()
+
+
 async def run_pipeline(
     database_url: str,
     extraction_path: Path,
@@ -338,21 +375,18 @@ async def run_pipeline(
     logger.info("Database URL: %s", database_url)
     logger.info("Steps to run: %s", ", ".join(steps.enabled_names()))
 
-    lock = ExitStack()
-    engine = create_async_engine(database_url, echo=verbose)
-    try:
-        alone = update or index
-        lock.enter_context(extraction_lock(extraction_path, exclusive=alone))
-        if embeddings:
-            lock.enter_context(embeddings_lock(extraction_path))
+    async with _locked_engine(
+        database_url,
+        extraction_path,
+        exclusive=update or index,
+        embeddings=embeddings,
+        echo=verbose,
+    ) as engine:
         await _create_database_schema(engine)
         await _run_sources(engine, extraction_path, steps, run_doc_gen4, fresh, prune)
         await _run_steps(
             engine, extraction_path, steps, informalize_settings, embedding_settings
         )
-    finally:
-        lock.close()
-        await engine.dispose()
 
 
 @click.command()
@@ -405,21 +439,12 @@ def main(
     embeddings: bool | None,
     index: bool | None,
     update: bool | None,
-    informalize_provider: str,
-    informalize_model: str | None,
-    informalize_reasoning_effort: str | None,
-    informalize_group_size: int,
-    informalize_max_concurrent: int,
     informalize_packages: str,
-    informalize_limit: int | None,
-    embedding_model: str,
-    embedding_batch_size: int,
-    embedding_limit: int | None,
-    embedding_max_seq_length: int,
     embedding_server_url: str | None,
     embedding_devices: str,
     prune: Prune,
     verbose: bool,
+    **step_settings: Any,
 ) -> None:
     """Run the Lean declaration extraction and enrichment pipeline.
 
@@ -446,21 +471,14 @@ def main(
             embeddings=steps.embeddings,
             index=steps.index,
             update=steps.update,
-            informalize_provider=informalize_provider,
-            informalize_model=informalize_model,
-            informalize_reasoning_effort=informalize_reasoning_effort,
-            informalize_group_size=informalize_group_size,
-            informalize_max_concurrent=informalize_max_concurrent,
             informalize_packages=split_names(informalize_packages),
-            informalize_limit=informalize_limit,
-            embedding_model=embedding_model,
-            embedding_batch_size=embedding_batch_size,
-            embedding_limit=embedding_limit,
-            embedding_max_seq_length=embedding_max_seq_length,
             embedding_server_url=embedding_server_url,
             embedding_devices=devices,
             prune=prune,
             verbose=verbose,
+            # The informalization and embedding options that are named like
+            # run_pipeline's parameters, passed on as they are.
+            **step_settings,
         )
         asyncio.run(pipeline)
     except ExtractionBusyError as error:
