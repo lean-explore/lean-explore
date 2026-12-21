@@ -1,6 +1,6 @@
 """Keep two runs from changing the same things at the same time.
 
-Three things are locked, each on a file in its directory, and each lock is
+Four things are locked, each on a file in its directory, and each lock is
 advisory:
 
 - An extraction directory, for the whole run. A run that updates the
@@ -11,6 +11,8 @@ advisory:
   must not have another run check out a different commit under it.
 - The embeddings of an extraction, while they are generated. Two runs, each
   with its own model, would otherwise store embeddings of two sizes.
+- The state directory of repository discovery, for the whole of each command.
+  Two runs would pay for the same requests and delete each other's clones.
 
 A scheduled run, such as a daily index build, also holds the directory it
 works in from start to end, so that a run started while the last one is
@@ -136,6 +138,29 @@ def sources_lock(lean_root: Path) -> Iterator[None]:
         _directory_lock(lean_root, True, busy) as descriptor,
         children_end_with_the_run(descriptor),
     ):
+        yield
+
+
+@contextmanager
+def discovery_lock(state_directory: Path) -> Iterator[None]:
+    """Hold the state directory of repository discovery for one command.
+
+    Args:
+        state_directory: Directory of the discovery cache; it is created if it
+            does not exist.
+
+    Yields:
+        Nothing; the lock is held inside the ``with`` block.
+
+    Raises:
+        ExtractionBusyError: If another command is using the directory.
+    """
+    state_directory.mkdir(parents=True, exist_ok=True)
+    busy = (
+        f"Another discovery command is using {state_directory}; "
+        "wait for it to finish or stop it first"
+    )
+    with _directory_lock(state_directory, True, busy):
         yield
 
 

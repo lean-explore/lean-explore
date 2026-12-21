@@ -4,6 +4,7 @@ import pytest
 
 from lean_explore.extract.lock import (
     ExtractionBusyError,
+    discovery_lock,
     embeddings_lock,
     extraction_lock,
     run_lock,
@@ -76,4 +77,17 @@ def test_scheduled_runs_do_not_overlap(tmp_path):
             pass
 
     with run_lock(directory, "index build"):
+        pass
+
+
+def test_discovery_commands_hold_their_state_directory(tmp_path):
+    """The directory is created, and held by one command at a time."""
+    state = tmp_path / "data" / "discovery"
+
+    with discovery_lock(state):
+        with pytest.raises(ExtractionBusyError, match="discovery command"):
+            with discovery_lock(state):
+                pass
+
+    with discovery_lock(state):
         pass
