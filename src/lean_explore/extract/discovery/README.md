@@ -35,7 +35,9 @@ Run the same commands once a day. `list` then lists only repositories pushed sin
 
 Run `list --full` about once a week. Incremental runs refresh stars only for repositories that were pushed. A repository is forgotten only after two consecutive complete full listings did not return it.
 
-Every command exits with a non-zero status when its result cannot be trusted: a listing that GitHub answered incompletely, a stage in which too many repositories failed, or a report that kept the previous registry. Stop the daily job at the first failing command.
+Every command exits with a non-zero status when its result cannot be trusted: a listing that GitHub answered incompletely, a stage that stopped early, in which nothing succeeded or too many repositories failed, or a report that kept the previous registry. Stop the daily job at the first failing command.
+
+Only one command at a time can use a state directory; a second one exits with an error at once. To spend carefully, repeat `sources` or `classify` with `--limit`: it counts only the repositories that are due, so each run goes on where the last one stopped.
 
 ## Stages
 
@@ -47,24 +49,27 @@ Every command exits with a non-zero status when its result cannot be trusted: a 
 | `classify` | one chat completion per candidate (paid) | the fingerprint is unchanged and the verdict is not due for a refresh |
 | `report` | none | always recomputed |
 
-`list` searches `search_query` (default `language:Lean`; `language:"Lean 4"` matches nothing). GitHub returns at most 1,000 results per search and allows 30 searches a minute, so the planner halves the creation-time range of a query until each part has at most 1,000 results, and splits by repository size when one second holds too many. Search leaves forks out. A page GitHub marks incomplete is asked for again and never cached. The listing fails, and changes nothing, when a page stays incomplete or when the repositories returned fall short of the count GitHub reported by more than `listing_tolerance`. Pages are cached during a run so that a crash resumes.
+`list` searches `search_query` (default `language:Lean`; `language:"Lean 4"` matches nothing). GitHub returns at most 1,000 results per search and allows 30 searches a minute, so the planner halves the creation-time range of a query until each part has at most 1,000 results, and splits by repository size when one second holds too many. Search leaves forks out. A page GitHub marks incomplete is asked for again and never cached. The listing fails, and changes nothing, when a page stays incomplete or when the repositories returned fall short of the count GitHub reported by more than `listing_tolerance`. An interrupted listing that is started again within a day resumes: it covers the same time range and reads the pages it already has from the cache. `--pushed-since` with a date later than the next automatic listing would start at leaves pushes unlisted, so it does not move the date that listing starts at.
 
-`probe` reads, for each repository, the head commit, the root directory listing, `lean-toolchain`, `lake-manifest.json`, `lakefile.toml`, `lakefile.lean` and the README, and derives the toolchain, the Mathlib dependency and its revision, and a README excerpt. A query that times out is split in two and retried. A repository is recorded as unreachable only when GitHub answers that this one repository does not exist; a failed request is a failure of the stage, never a cached answer.
+`probe` reads, for each repository, the head commit, the root directory listing, `lean-toolchain`, `lake-manifest.json`, `lakefile.toml`, `lakefile.lean` and the README, and derives the toolchain, the Mathlib dependency and its revision, and a README excerpt. Lakefiles and READMEs are cut to a length before they are searched, and a manifest that is too long or malformed counts as naming no dependency. A query that a repository may have caused to fail is split in two until that repository is alone. A repository is recorded as unreachable only when GitHub answers that this one repository does not exist; a failed request, or a node GitHub could not read in full, is a failure, never a cached answer.
 
-`sources` fetches the head commit that `probe` recorded, trees only (`--depth 1 --filter=blob:none`). It reads the file listing with sizes, stops at the limits described under [Safety](#safety), downloads the blobs of the `.lean` files outside vendored directories, and writes them itself; git never checks anything out. The build-free parser reads them in a child process, in chunks of at most 100 files and 4 MB. The summary keeps counts, file counts per directory and a sample of statements, and the clone is deleted.
+`sources` fetches the head commit that `probe` recorded, trees only (`--depth 1 --filter=blob:none`). It reads the file listing with sizes, stops at the limits described under [Safety](#safety), downloads the blobs of the `.lean` files outside vendored directories, and writes them itself; git never checks anything out. The build-free parser reads them in a child process, in chunks of at most 100 files and 4 MB. The summary keeps counts, file counts per directory and a sample of statements, and the clone is deleted. A commit refused by a limit is tried again once one of the limits is raised.
 
-`classify` sends one prompt per candidate: the instructions in `classify/prompt.txt`, then one delimited block with the repository's description, topics, licence, toolchain, Mathlib dependency, file and declaration counts, a README excerpt and a sample of declaration statements, then stars, forks and dates. The model answers with one JSON object: category, area, quality from 1 to 5, whether to index, and a one-line reason. An invalid answer is returned to the model with the error, at most twice. Each verdict is saved when it arrives.
+`classify` sends one prompt per candidate: the instructions in `classify/prompt.txt`, then one delimited block with the repository's description, topics, licence, toolchain, Mathlib dependency, file and declaration counts, a README excerpt and a sample of declaration statements, then stars, forks and dates. The model answers with one JSON object: category, area, quality from 1 to 5, whether to index, and a one-line reason. One answer may take `max_answer_tokens` tokens; a reasoning model needs room for its reasoning as well. An invalid answer is returned to the model with the error, at most twice. Each verdict is saved when it arrives.
 
-The fingerprint of a verdict covers the instructions, the model, the commit, and everything in the prompt but stars, forks and dates. A new star does not trigger a new request; a push, a new model or a changed instruction does. A verdict applies only to the commit it was given for: after a push the repository is `not-classified`, and it stays out of the registry until `classify` has judged the new commit. Verdicts are refreshed after `reclassify_after_days` plus a number of days below `reclassify_spread_days` that is fixed per repository, so the verdicts of a first crawl do not all come due on one day.
+The fingerprint of a verdict covers the instructions, the model, the commit, and everything in the prompt but stars, forks and dates. A new star does not trigger a new request; a push, a new model or a changed instruction does. A verdict applies only to the commit it was given for: after a push the repository is `not-classified` until `classify` has judged the new commit, and a package already in the registry keeps its previous entry until then. Verdicts are refreshed after `reclassify_after_days` plus a number of days below `reclassify_spread_days` that is fixed per repository, so the verdicts of a first crawl do not all come due on one day.
 
 ## Failures and retries
 
 A request, fetch or parse that fails is recorded against its repository with the reason, the number of attempts and the time of the next attempt. It is never stored as a result, and it never stops the stage for the other repositories.
 
-- The next attempt waits `retry_backoff_hours`, doubled after each further failure, at most 30 days.
-- After `max_attempts` failures on the same input (the same push date, commit or fingerprint) the repository is parked and `report` counts it as `gave-up-<reason>`. A new push starts again.
-- When many repositories in a row fail for the first time, the cause is the network or the service and not the repositories: the stage stops, records none of those failures and exits with an error.
-- A stage in which more than `max_stage_failure_share` of the repositories failed exits with an error after saving everything that succeeded.
+- The next attempt on the same input (the same push date, commit or prompt) waits `retry_backoff_hours`, doubled after each further failure, at most 30 days.
+- After `max_attempts` failures on the same input the repository is parked, and `report` counts it as `gave-up-<reason>`. A new push starts afresh, without a wait. So does another model, another instruction or another `max_answer_tokens` for `classify`.
+- A failure known to come from outside the repository is never recorded against it: no connection, a busy service, a refused account or an exhausted credit, a missing parser, a full disk or a file this machine may not open. The next run tries again at once.
+- When 15 repositories in a row fail for the first time or for such a reason, the stage stops, records none of those failures and exits with an error.
+- When 5 answers in a row are invalid, `classify` stops and exits with an error, since each was paid for. These failures are recorded, so the next run asks about other repositories first.
+- A run in which nothing succeeded exits with an error. Its failures count as attempts, so that one repository cannot fail every run for ever, but the next run does not wait for the backoff.
+- A run in which at least 10 repositories and more than `max_stage_failure_share` of them failed exits with an error after saving everything that succeeded.
 
 `gh` commands time out after 60 seconds and are tried three times.
 
@@ -79,6 +84,8 @@ Git. Every git command on a discovered repository goes through one runner (`sour
 
 Sources. The file listing is read as a stream and abandoned after `max_tree_paths` paths or `max_listing_bytes` bytes. Symbolic links and submodules are never fetched; a directory whose name ends in `.lean` is a directory. Blob sizes are checked before any blob is downloaded: a file over `max_file_bytes`, more than `max_lean_files` files or more than `max_source_bytes` in total refuses the commit, as does a repository GitHub reports as larger than `max_size_kilobytes`. Files are written into a new directory with exclusive, no-follow opens, and every file handed to the parser must be a regular file that resolves inside that directory.
 
+Isolation. Whatever the files of one repository contain, only that repository can fail for it. Patterns that search its text take linear time and the text is cut first, malformed files are ignored, and an unexpected error is recorded against the one repository that caused it.
+
 Parser. The parser runs in a child process with a minimal environment and `parse_timeout_seconds`. A crash or a timeout is a recorded failure of that repository.
 
 Prompt. Text a repository controls can try to instruct the model. Every such value is validated or cleaned before use: toolchains and revisions must match a strict pattern in full, descriptions, topics and statements are cut to a length and stripped of control characters and line breaks, and README lines are quoted. All of it is placed in one block whose markers carry a random token generated for the request and checked not to occur in the text, and the instructions state that nothing inside the block is an instruction. This lowers the risk; it does not remove it. The cost limits below hold whatever the model answers.
@@ -87,7 +94,10 @@ Cost limits. They are enforced in code, after the verdict:
 
 - Every registry entry carries `max_declarations` (`declaration_cap`), the most declarations the index build may take from that package.
 - One `report` adds at most `new_declaration_budget` declarations, counted after the cap, through packages that were not in the previous registry. New packages enter by stars; the rest are counted as `deferred-budget` and wait for a later report.
+- A package already in the registry is limited by `max_declarations` alone: it may grow up to the cap without review and outside the budget.
 - A new package with more than `review_declarations` declarations is not added. It is written to `held.json` and counted as `held-for-review` until its `owner/name` is listed in `approved_repositories`.
+
+Published packages. Only a judgement removes a package from the registry: a filter or the model rejects it, its licence changes, or its repository is gone. While a stage has no result for the current commit, because it has not run or because it fails, the previous entry is carried over unchanged, with the commit that was judged, and the package does not compete as a new one later. There is no limit on how long: the entry names a judged commit and costs nothing new, while removing it would delete a sound package over a failure. `report.json` and `summary.md` say for how many days each entry has been carried over, so that a person can look at old ones.
 
 Registry. `registry.json` is replaced in one step, and only by a healthy run. `report` keeps the previous file, says why and exits with a non-zero status when more than `max_not_probed_share` of the repositories have no probe, more than `max_not_parsed_share` are not parsed, more than `max_fetch_failed_share` failed to fetch or parse, or more than `max_selected_drop_share` of the previous packages would disappear. `report --allow-degraded` overrides this after a person has looked.
 
@@ -105,7 +115,7 @@ Each filter records a reason, and `report` counts them per stage.
 | metadata | `too-small` | smaller than `min_size_kilobytes` | empty or nearly empty |
 | metadata | `too-large` | larger than `max_size_kilobytes` | not fetched |
 | metadata | `few-stars` | fewer than `min_stars` stars | little evidence of use |
-| probe | `not-probed`, `probe-failed` | no probe yet, or the last request failed | counted, retried |
+| probe | `not-probed`, `probe-failed` | no probe since the last push, or the last request failed | counted, retried |
 | probe | `unreachable` | GitHub answers that the repository does not exist | deleted or made private |
 | probe | `lean3` | a Lean 3 toolchain, or `leanpkg.toml` without a lakefile | Lean 3 cannot be parsed |
 | probe | `no-root-toolchain` | no `lean-toolchain` at the root | nested projects are not supported yet |
@@ -113,8 +123,8 @@ Each filter records a reason, and `report` counts them per stage.
 | probe | `toolchain-old` | older than `v4.<min_toolchain_minor>` | old syntax and abandoned code |
 | probe | `no-commit` | no head commit | an empty repository |
 | sources | `not-parsed` | no summary of the head commit yet | `sources` has not run |
-| sources | `fetch-failed`, `read-failed`, `parse-crashed`, `parse-timeout`, `parse-failed`, `parser-missing`, `inspect-error` | git, the file system or the parser failed | retried with backoff |
-| sources | `tree-too-large`, `file-too-large`, `sources-too-large` | a limit in [Safety](#safety) was reached | refused for this commit |
+| sources | `fetch-failed`, `parse-crashed`, `parse-timeout`, `parse-failed`, `inspect-error` | git or the parser failed | retried with backoff |
+| sources | `tree-too-large`, `file-too-large`, `sources-too-large` | a limit in [Safety](#safety) was reached | refused for this commit until a limit is raised |
 | sources | `too-many-files` | more than `max_lean_files` Lean files | not parsed; almost always generated |
 | sources | `copy-of-<package>` | at least `copy_share` of the Lean files lie where a registered package keeps its modules | a copy of an indexed package |
 | sources | `generated` | at least 200 files and `generated_share` of file names numbered, or at least 1,000 declarations and `generated_share` of declaration names numbered; a name is numbered when it holds two consecutive digits | statements generated in bulk |
@@ -138,7 +148,7 @@ Put the settings in a JSON file and pass it with `--settings` or `LEAN_EXPLORE_D
 ```json
 {
   "model": "<OpenRouter model identifier>",
-  "prices": {"input": 0.0, "output": 0.0, "cached_input": 0.0, "batch_input": 0.0, "batch_output": 0.0},
+  "prices": {"input": 0.0, "output": 0.0, "cached_input": 0.0},
   "min_stars": 2,
   "declaration_cap": 5000
 }
@@ -183,7 +193,8 @@ Put the settings in a JSON file and pass it with `--settings` or `LEAN_EXPLORE_D
 | `reclassify_after_days` | 30 | age after which a verdict is asked for again |
 | `reclassify_spread_days` | 14 | days over which those refreshes are spread |
 | `model` | none | OpenRouter model identifier; `classify` refuses to run without one |
-| `prices` | all 0 | `input`, `output`, `cached_input`, `batch_input` and `batch_output` |
+| `max_answer_tokens` | 1000 | most tokens of one model answer, reasoning included |
+| `prices` | all 0 | `input`, `output` and `cached_input` |
 | `characters_per_token` | 3.2 | ratio used to estimate prompt tokens |
 | `expected_output_tokens` | 90 | estimated answer length in tokens |
 
@@ -193,13 +204,13 @@ Command options: `--state-directory`, `--settings` and `--verbose` on every comm
 
 `report` writes to `<state>/report` or `--output-directory`, each file in one step:
 
-- `registry.json`: the selected packages, as a registry document `{"version": 1, "packages": [...]}`.
+- `registry.json`: the selected packages and those carried over, as a registry document `{"version": 1, "packages": [...]}`.
 - `held.json`: selected packages held for review, in the same format.
 - `candidates.json`: every repository that passed the free filters, in the same format, with its verdict when there is one. Never feed it to the index build: it has not been classified.
 - `summary.md` and `report.json`: what happened to the registry, the funnel, the declaration volume with and without `declaration_cap`, the classification estimate, and a table of the largest candidates.
 - `prompts/prompts.jsonl`: the full requests of a random sample of candidates.
 
-Each package has `name` (`owner--repository`), `repo` (clone URL), `ref` (the commit that was parsed and classified), `branch`, `licence` (SPDX), `licence_family`, `toolchain`, `mathlib`, `stars`, `archived`, `trusted` (always false), `include` and `exclude` (path globs), `declarations` (declarations source extraction would store), `authored_declarations` (every declaration written in source), `max_declarations`, `classified`, `category`, `area`, `score` and `reason`.
+Each package has `name` (`owner--repository`), `repo` (clone URL), `ref` (the commit that was parsed and classified), `branch`, `licence` (SPDX), `licence_family`, `toolchain`, `mathlib`, `stars`, `archived`, `trusted` (always false), `include` (at most 64 path globs, or `**/*.lean` when more would be needed) and `exclude` (path globs), `declarations` (declarations source extraction would store), `authored_declarations` (every declaration written in source), `max_declarations`, `classified`, `category`, `area`, `score` and `reason`.
 
 A consumer of the registry must enforce `max_declarations` itself; discovery only writes it.
 
@@ -210,7 +221,7 @@ Discovery reports volumes, not a budget. To estimate what a registry costs to in
 1. Run the stages up to the first `report`. `summary.md` gives the number of candidates and their declarations, in total and with at most `declaration_cap` per repository. Both are upper bounds, since classification removes candidates.
 2. Multiply the capped figure by your own cost of indexing one declaration. Lower it by raising `min_stars` or lowering `declaration_cap`, and run `report` again; it needs no network.
 3. The same summary estimates classification from the saved prompts: requests, input and output tokens, and dollars at the `prices` in your settings. Token counts are estimated from `characters_per_token` and `expected_output_tokens`.
-4. For the daily cost, compare the selected declarations of consecutive reports; `new_declaration_budget` bounds the growth.
+4. For the daily cost, compare the selected declarations of consecutive reports. `new_declaration_budget` bounds what new packages add in one report. It does not bound packages already in the registry: each can grow up to `declaration_cap`.
 
 ## Code layout
 
