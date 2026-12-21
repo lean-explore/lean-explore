@@ -193,3 +193,29 @@ class TestGenerationLimit:
         await self._run(tmp_path, rows, model, max_generated=0)
 
         assert model.requests == []
+
+    async def test_each_request_is_reported_with_its_outcome(
+        self, tmp_path, previous_runs
+    ):
+        """A request without an answer is told apart, a rejected one left out."""
+        reported = []
+        engine = await create_database(
+            tmp_path / "lean_explore.db", [make_declaration(name) for name in "ABC"]
+        )
+        rejecting = FailingGenerator(ProviderConfigurationError("402"))
+
+        for model in (FakeTextGenerator(empty_for={"B"}), rejecting):
+            try:
+                await informalize_declarations(
+                    engine,
+                    generator=model,
+                    group_size=1,
+                    on_request=lambda names, answered: reported.append(
+                        (list(names), answered)
+                    ),
+                )
+            except ProviderConfigurationError:
+                pass
+        await engine.dispose()
+
+        assert sorted(reported) == [(["A"], True), (["B"], False), (["C"], True)]
