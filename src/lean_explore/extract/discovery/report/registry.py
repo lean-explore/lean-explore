@@ -33,6 +33,10 @@ from lean_explore.extract.discovery.sources import VENDORED_DIRECTORIES
 from lean_explore.extract.discovery.storage import write_text_atomic
 
 REGISTRY_FORMAT_VERSION = 1
+MAX_INCLUDE_GLOBS = 64
+"""Most include globs the index build accepts for one package."""
+
+EVERY_LEAN_FILE = "**/*.lean"
 
 
 def source_globs(sources: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -43,7 +47,10 @@ def source_globs(sources: dict[str, Any]) -> tuple[list[str], list[str]]:
     for sharing its name with a registered package: a repository is either a
     copy of that package, and rejected as a whole, or the directory is its own.
     An entry whose name holds anything but letters, digits, ``_``, ``.``, ``+``
-    and ``-`` is left out, since the name would be read as part of a glob.
+    and ``-``, or begins with ``-``, is left out, since the name would be read
+    as part of a glob or refused. A repository with more entries than a
+    package may list globs, or with none that can be named, is included as a
+    whole.
 
     Returns:
         The include globs and the exclude globs.
@@ -62,6 +69,8 @@ def source_globs(sources: dict[str, Any]) -> tuple[list[str], list[str]]:
         for directory in sources.get("vendored_directories") or []
         if directory in VENDORED_DIRECTORIES
     ]
+    if not 0 < len(include) <= MAX_INCLUDE_GLOBS:
+        include = [EVERY_LEAN_FILE]
     return sorted(include), sorted(exclude)
 
 

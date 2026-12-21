@@ -7,6 +7,8 @@ from lean_explore.extract.discovery.report.limits import (
     selected_verdict,
 )
 from lean_explore.extract.discovery.report.registry import (
+    EVERY_LEAN_FILE,
+    MAX_INCLUDE_GLOBS,
     REGISTRY_FORMAT_VERSION,
     read_registry_names,
     registry_document,
@@ -18,6 +20,8 @@ from lean_explore.extract.discovery.report.registry import (
 from lean_explore.extract.discovery.report.writer import SUMMARY_ROWS, write_report
 
 __all__ = [
+    "EVERY_LEAN_FILE",
+    "MAX_INCLUDE_GLOBS",
     "REGISTRY_FORMAT_VERSION",
     "SUMMARY_ROWS",
     "Selection",

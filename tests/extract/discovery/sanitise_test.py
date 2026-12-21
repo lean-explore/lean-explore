@@ -62,9 +62,10 @@ def test_commits_and_addresses():
     """Commits are full hexadecimal identifiers; addresses are GitHub HTTPS."""
     assert clean_commit("a" * 40) == "a" * 40
     assert clean_commit("b" * 64) == "b" * 64
-    for value in ("a" * 39, "A" * 40, "main", "--upload-pack=x", None):
+    for value in ("a" * 39, "a" * 41, "a" * 40 + "\n", "A" * 40, "main", "-x", None):
         assert clean_commit(value) is None
     assert clean_clone_url("https://github.com/Owner/My.Repo.git")
+    assert clean_clone_url(f"https://github.com/Owner/{'r' * 100}.git")
     for value in (
         "http://github.com/a/b.git",
         "https://github.com.evil.org/a/b.git",
@@ -81,7 +82,7 @@ def test_source_entries():
     """Names that would act as glob syntax or leave the repository are dropped."""
     assert clean_source_entry("Project.lean") == "Project.lean"
     assert clean_source_entry("My-Lib_2") == "My-Lib_2"
-    for value in ("..", ".", "A*", "A/B", "[x]", "a b", "{a,b}", "x\ny", "", None):
+    for value in ("..", ".", "A*", "A/B", "[x]", "-x", "a b", "{a}", "x\ny", "", None):
         assert clean_source_entry(value) is None
 
 

@@ -9,6 +9,8 @@ import pytest
 from lean_explore.extract.discovery.candidates import package_name
 from lean_explore.extract.discovery.classify import build_prompts, classify_prompts
 from lean_explore.extract.discovery.report import (
+    EVERY_LEAN_FILE,
+    MAX_INCLUDE_GLOBS,
     read_registry_names,
     registry_entry,
     source_globs,
@@ -136,6 +138,16 @@ def test_registry_entry_and_globs():
     long_name = package_name("owner/" + "r" * 120)
     assert len(long_name) == 100
     assert re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,99}", long_name)
+
+
+def test_include_globs_stay_within_what_the_index_build_accepts():
+    """Too many entries, or none that can be named, include the repository whole."""
+    names = {f"Part{index}": 1 for index in range(MAX_INCLUDE_GLOBS)}
+    assert len(source_globs({"top_level_sources": names})[0]) == MAX_INCLUDE_GLOBS
+    names["OneMore"] = 1
+    assert source_globs({"top_level_sources": names})[0] == [EVERY_LEAN_FILE]
+    unnamed = {"-flag": 1, "a b": 2}
+    assert source_globs({"top_level_sources": unnamed})[0] == [EVERY_LEAN_FILE]
 
 
 def test_registry_entry_validates_repository_values():

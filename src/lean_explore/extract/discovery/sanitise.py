@@ -22,9 +22,11 @@ _TOOLCHAIN = re.compile(
 _REVISION = re.compile(r"[\w./-]{1,64}", re.ASCII)
 _COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _CLONE_URL = re.compile(
-    r"https://github\.com/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}"
+    r"https://github\.com/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,104}"
 )
-_SOURCE_ENTRY = re.compile(r"[\w.+-]{1,100}", re.ASCII)
+"""A repository name has at most 100 characters; the address may add ``.git``."""
+
+_SOURCE_ENTRY = re.compile(r"[\w.+][\w.+-]{0,99}", re.ASCII)
 _TOPIC = re.compile(r"[a-z0-9][a-z0-9-]*")
 _LICENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]{0,59}")
 
