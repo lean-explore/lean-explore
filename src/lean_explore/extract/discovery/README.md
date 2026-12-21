@@ -115,6 +115,7 @@ Each filter records a reason, and `report` counts them per stage.
 | metadata | `too-small` | smaller than `min_size_kilobytes` | empty or nearly empty |
 | metadata | `too-large` | larger than `max_size_kilobytes` | not fetched |
 | metadata | `few-stars` | fewer than `min_stars` stars | little evidence of use |
+| metadata | `unreadable-record` | the cached record of the listing is damaged | listed again by the next `list --full` |
 | probe | `not-probed`, `probe-failed` | no probe since the last push, or the last request failed | counted, retried |
 | probe | `unreachable` | GitHub answers that the repository does not exist | deleted or made private |
 | probe | `lean3` | a Lean 3 toolchain, or `leanpkg.toml` without a lakefile | Lean 3 cannot be parsed |
@@ -235,6 +236,8 @@ Discovery reports volumes, not a budget. To estimate what a registry costs to in
 | `storage/` | SQLite cache, failures and retries, atomic writes |
 
 Each package imports only from the ones above it, `storage/` and the modules at the top level, and exports its public names.
+
+The stages pass typed records on. `records.py` defines those of a repository: `ListedRepository`, `Probe` and `SourceSummary`. `candidates.py` groups them into `ProbedRepository` and `Candidate`, for repositories that passed the filters so far. JSON becomes such a record where it enters: the answers of GitHub in `github/`, the answer of the parse worker in `sources/`, that of the model in `classify/`, and a previous `registry.json` in `report/registry.py`. Each stage names its type once, in `PROBES`, `SOURCES` or `CLASSIFICATIONS`, through which the cache reads and writes its results. A cached result that does not match its type counts as no result, so the stage works on that repository again.
 
 ## Tests
 
