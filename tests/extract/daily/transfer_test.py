@@ -57,6 +57,7 @@ def test_listed_files_go_first_the_manifest_last_and_nothing_is_deleted(tmp_path
 def test_send_adds_a_version_and_leaves_what_was_there(tmp_path):
     """An earlier version and a stray file are still there after a transfer."""
     incoming = tmp_path / "incoming"
+    incoming.mkdir()
     send_version(built(tmp_path, "20261130_030000"), f"{incoming}/", "ssh")
     (incoming / "stray.json").write_text("{}")
 
