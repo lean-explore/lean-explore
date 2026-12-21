@@ -18,10 +18,9 @@ from click.testing import CliRunner
 
 from lean_explore.extract.discovery import __main__ as cli
 from lean_explore.extract.discovery.__main__ import main, resolve_pushed_since
-from lean_explore.extract.discovery.git_runner import GitRunner
-from lean_explore.extract.discovery.github_client import GithubClient
-from lean_explore.extract.discovery.stages import run_sources
-from lean_explore.extract.discovery.store import DiscoveryStore
+from lean_explore.extract.discovery.github import GithubClient
+from lean_explore.extract.discovery.sources import GitRunner, run_sources
+from lean_explore.extract.discovery.storage import DiscoveryStore
 from tests.extract.discovery.helpers import FakeChat, fake_worker, serve
 
 _CREATED = re.compile(r"created:(\S+)\.\.(\S+)")

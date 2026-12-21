@@ -98,7 +98,7 @@ exclude = ["lean_explore.parser*"]
 
 [tool.setuptools.package-data]
 "lean_explore.extract.informalize" = ["instructions.txt", "common_dependencies.txt"]
-"lean_explore.extract.discovery" = ["prompt.txt"]
+"lean_explore.extract.discovery.classify" = ["prompt.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

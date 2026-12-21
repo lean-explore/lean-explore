@@ -53,7 +53,7 @@ Every command exits with a non-zero status when its result cannot be trusted: a 
 
 `sources` fetches the head commit that `probe` recorded, trees only (`--depth 1 --filter=blob:none`). It reads the file listing with sizes, stops at the limits described under [Safety](#safety), downloads the blobs of the `.lean` files outside vendored directories, and writes them itself; git never checks anything out. The build-free parser reads them in a child process, in chunks of at most 100 files and 4 MB. The summary keeps counts, file counts per directory and a sample of statements, and the clone is deleted.
 
-`classify` sends one prompt per candidate: the instructions in `prompt.txt`, then one delimited block with the repository's description, topics, licence, toolchain, Mathlib dependency, file and declaration counts, a README excerpt and a sample of declaration statements, then stars, forks and dates. The model answers with one JSON object: category, area, quality from 1 to 5, whether to index, and a one-line reason. An invalid answer is returned to the model with the error, at most twice. Each verdict is saved when it arrives.
+`classify` sends one prompt per candidate: the instructions in `classify/prompt.txt`, then one delimited block with the repository's description, topics, licence, toolchain, Mathlib dependency, file and declaration counts, a README excerpt and a sample of declaration statements, then stars, forks and dates. The model answers with one JSON object: category, area, quality from 1 to 5, whether to index, and a one-line reason. An invalid answer is returned to the model with the error, at most twice. Each verdict is saved when it arrives.
 
 The fingerprint of a verdict covers the instructions, the model, the commit, and everything in the prompt but stars, forks and dates. A new star does not trigger a new request; a push, a new model or a changed instruction does. A verdict applies only to the commit it was given for: after a push the repository is `not-classified`, and it stays out of the registry until `classify` has judged the new commit. Verdicts are refreshed after `reclassify_after_days` plus a number of days below `reclassify_spread_days` that is fixed per repository, so the verdicts of a first crawl do not all come due on one day.
 
@@ -70,7 +70,7 @@ A request, fetch or parse that fails is recorded against its repository with the
 
 ## Safety
 
-Git. Every git command on a discovered repository goes through one runner (`git_runner.py`):
+Git. Every git command on a discovered repository goes through one runner (`sources/git_runner.py`):
 
 - The global and system git configuration are not read, and the environment holds only `PATH`, temporary-directory and proxy variables. API keys and tokens of the calling process are not passed on.
 - Only the `https` transport is allowed. Hooks, the file system monitor, credential helpers, prompts, submodule recursion, LFS filters, lazy fetching of missing objects and background maintenance are off.
@@ -211,6 +211,19 @@ Discovery reports volumes, not a budget. To estimate what a registry costs to in
 2. Multiply the capped figure by your own cost of indexing one declaration. Lower it by raising `min_stars` or lowering `declaration_cap`, and run `report` again; it needs no network.
 3. The same summary estimates classification from the saved prompts: requests, input and output tokens, and dollars at the `prices` in your settings. Token counts are estimated from `characters_per_token` and `expected_output_tokens`.
 4. For the daily cost, compare the selected declarations of consecutive reports; `new_declaration_budget` bounds the growth.
+
+## Code layout
+
+| Package | Contents |
+| --- | --- |
+| `github/` | `gh` client, partitioned search, the `list` and `probe` stages |
+| `sources/` | hardened git, fetching without a checkout, the parse worker, the `sources` stage |
+| `selection/` | filters, and the funnel that counts what each one removes |
+| `classify/` | instructions, prompt and answer format, the `classify` stage |
+| `report/` | declaration limits, registry entries, the `report` stage |
+| `storage/` | SQLite cache, failures and retries, atomic writes |
+
+Each package imports only from the ones above it, `storage/` and the modules at the top level, and exports its public names.
 
 ## Tests
 

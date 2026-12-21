@@ -13,8 +13,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from lean_explore.extract.discovery.declarations import SUMMARY_VERSION
-from lean_explore.extract.discovery.git_runner import GitRunner
+from lean_explore.extract.discovery.candidates import Candidate
+from lean_explore.extract.discovery.sources import SUMMARY_VERSION, GitRunner
 
 LOCAL_RUNNER = GitRunner(timeout_seconds=60, allow_file_protocol=True)
 
@@ -57,7 +57,7 @@ fake = types.ModuleType("lean_source_parser")
 fake.parse_files = parse_files
 sys.modules["lean_source_parser"] = fake
 
-from lean_explore.extract.discovery.parse_worker import main  # noqa: E402
+from lean_explore.extract.discovery.sources.parse_worker import main  # noqa: E402
 
 sys.exit(main())
 """
@@ -230,3 +230,11 @@ class FakeChat:
                     raise outcome
                 return completion(outcome)
         return completion(verdict_answer())
+
+
+def probed_candidates(count: int) -> list[Candidate]:
+    """Return probed candidates that have not been parsed."""
+    return [
+        Candidate(repository_record(f"o/r{index:03d}"), probe_record(commit_id("c")))
+        for index in range(count)
+    ]

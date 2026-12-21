@@ -17,19 +17,23 @@ from pathlib import Path
 import click
 
 from lean_explore.config import Config
-from lean_explore.extract.discovery.funnel import evaluate
-from lean_explore.extract.discovery.github_client import GithubClient, GithubError
-from lean_explore.extract.discovery.listing import ListingError, list_repositories
-from lean_explore.extract.discovery.probe import probe_repositories
-from lean_explore.extract.discovery.report import write_report
-from lean_explore.extract.discovery.retries import StageError, StageOutcome
-from lean_explore.extract.discovery.settings import DiscoverySettings, load_settings
-from lean_explore.extract.discovery.stages import (
-    build_prompts,
-    classify_prompts,
-    run_sources,
+from lean_explore.extract.discovery.classify import build_prompts, classify_prompts
+from lean_explore.extract.discovery.github import (
+    GithubClient,
+    GithubError,
+    ListingError,
+    list_repositories,
+    probe_repositories,
 )
-from lean_explore.extract.discovery.store import DiscoveryStore
+from lean_explore.extract.discovery.report import write_report
+from lean_explore.extract.discovery.selection import evaluate
+from lean_explore.extract.discovery.settings import DiscoverySettings, load_settings
+from lean_explore.extract.discovery.sources import run_sources
+from lean_explore.extract.discovery.storage import (
+    DiscoveryStore,
+    StageError,
+    StageOutcome,
+)
 from lean_explore.util.logging import setup_logging
 from lean_explore.util.openrouter_client import OpenRouterClient
 
