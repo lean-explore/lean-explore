@@ -24,7 +24,7 @@ import os
 import signal
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -260,7 +260,7 @@ def run_git(
 
 def git_lines(
     arguments: list[str], cwd: Path | None = None, policy: GitPolicy = TRUSTED
-) -> Iterator[str]:
+) -> Generator[str]:
     """Run a git command and yield its output a line at a time.
 
     The output is never held whole, so a caller can stop reading a listing

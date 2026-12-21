@@ -22,6 +22,7 @@ parser. Nothing of it is built or run, whatever the entry says.
 import json
 import logging
 from collections.abc import Collection, Iterable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -170,8 +171,7 @@ def merge_packages(
 
 def _replace_curated(package: RegistryPackage) -> RegistryPackage:
     """Return a package marked as one that nobody curated."""
-    values = {name: getattr(package, name) for name in package.__dataclass_fields__}
-    return RegistryPackage(**(values | {"curated": False}))
+    return replace(package, curated=False)
 
 
 def _read_document(path: Path) -> Any:
