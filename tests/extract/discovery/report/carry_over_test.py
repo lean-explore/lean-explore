@@ -120,6 +120,15 @@ async def test_unfinished_stage_carries_the_entry_over(
     assert world.registry()["a--big"]["ref"] == NEW, "it returns as a known package"
 
 
+async def test_carried_entry_follows_a_lower_cap(world):
+    """Lowering the cap also limits packages that wait for a result."""
+    world.push("list")
+    world.report(settings=replace(SETTINGS, declaration_cap=100))
+    entries = world.registry()
+    assert entries["a--big"]["ref"] == OLD
+    assert {entry["max_declarations"] for entry in entries.values()} == {100}
+
+
 @pytest.mark.parametrize("answer", [RuntimeError("503"), "not JSON"])
 async def test_failed_classification_carries_the_entry_over(world, answer):
     """The package is neither dropped nor held for review once the service is back."""

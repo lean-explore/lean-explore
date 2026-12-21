@@ -82,7 +82,7 @@ def test_failures_are_recorded_once_a_success_follows(store):
     assert (outcome.attempted, outcome.failed, outcome.aborted) == (3, 2, False)
 
 
-def test_streak_stops_the_stage_and_leaves_no_mark(store):
+def test_streak_stops_the_stage_and_counts_no_attempt(store):
     """Failures in a row abort the stage; none of them counts as an attempt."""
     log = FailureLog(store, "sources", SETTINGS, NOW, abort_after=3)
     log.failed("a/early", "c1", "fetch-failed", "boom")
@@ -93,9 +93,34 @@ def test_streak_stops_the_stage_and_leaves_no_mark(store):
     assert log.aborted
     log.succeeded()
     outcome = log.close()
-    assert set(store.failures("sources")) == {"a/early"}
+    attempts = {name: f.attempts for name, f in store.failures("sources").items()}
+    assert attempts == {"a/early": 1, "a/one": 0, "a/two": 0, "a/three": 0}
     with pytest.raises(StageError, match="3 repositories failed in a row"):
         outcome.check("sources", SETTINGS)
+
+
+def test_broken_neighbours_stop_the_stage_only_once(store):
+    """The next run gets past repositories that ended the last one."""
+    broken = ("a/one", "a/two", "a/three")
+
+    def run(day: int) -> FailureLog:
+        now = NOW + timedelta(days=day)
+        log = FailureLog(store, "sources", SETTINGS, now, abort_after=2)
+        for name in (*broken, "b/healthy"):
+            if log.aborted or not log.may_attempt(name, "c1"):
+                continue
+            if name in broken:
+                log.failed(name, "c1", "fetch-failed", "gone")
+            else:
+                log.succeeded()
+        log.close()
+        return log
+
+    assert run(0).aborted
+    second = run(1)
+    assert not second.aborted
+    assert second.outcome.attempted == 4
+    assert store.failures("sources")["a/one"].attempts == 1
 
 
 def test_repeated_failures_of_known_repositories_do_not_stop_the_stage(store):

@@ -72,6 +72,23 @@ class TestClassify:
         again = await classify_prompts(store, prompts, SETTINGS, chat, now=NOW)
         assert again.attempted == 0 and len(chat.requests) == 3
 
+    async def test_an_unreachable_service_is_not_held_against_anyone(self, tmp_path):
+        """An outage of many runs parks no repository."""
+        store, prompts = _classified_store(tmp_path, 3)
+        request = httpx.Request("POST", "https://service.invalid")
+        busy = openai.APIStatusError(
+            "busy", response=httpx.Response(503, request=request), body=None
+        )
+        down = openai.APIConnectionError(request=request)
+        chat = FakeChat({"o/r000": busy, "o/r001": down, "o/r002": busy})
+        for day in range(SETTINGS.max_attempts + 1):
+            now = NOW + timedelta(days=day)
+            outcome = await classify_prompts(store, prompts, SETTINGS, chat, now=now)
+            assert outcome.failed == 3
+            with pytest.raises(StageError):
+                outcome.check("classify", SETTINGS)
+        assert store.failures("classifications") == {}
+
     async def test_one_failing_request_loses_no_other_verdict(self, tmp_path):
         """A refused prompt and an empty answer are recorded; the rest is saved."""
         store, prompts = _classified_store(tmp_path, 40)
@@ -175,7 +192,8 @@ class TestClassify:
             store, prompts, SETTINGS, chat, concurrency=2, abort_after=5, now=NOW
         )
         assert outcome.aborted and len(chat.requests) < 20
-        assert store.failures("classifications") == {}
+        failures = store.failures("classifications").values()
+        assert failures and all(failure.attempts == 0 for failure in failures)
 
     async def test_changing_the_model_asks_again(self, tmp_path):
         """A verdict of another model is not current."""

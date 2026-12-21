@@ -206,6 +206,7 @@ class TestSources:
         )
         assert outcome.aborted
         assert len(seen) < 30, "the remaining repositories are not fetched"
-        assert store.failures("sources") == {}
+        failures = store.failures("sources").values()
+        assert failures and all(failure.attempts == 0 for failure in failures)
         with pytest.raises(StageError):
             outcome.check("sources", SETTINGS)

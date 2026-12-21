@@ -202,7 +202,7 @@ def write_report(
     prompts = build_prompts(candidates, settings, today)
     selection = select(store, candidates, prompts, settings, previous)
     funnel.steps.append(selection.step)
-    selection.carried = carry_over(funnel, previous)
+    selection.carried = carry_over(funnel, previous, settings.declaration_cap)
     carried_days = _carried_days(store, selection.carried, today)
     problems = degradation(funnel, selection, previous, settings)
     volume = declaration_volume(candidates, settings.declaration_cap)

@@ -12,7 +12,8 @@ external, such as a network that is down or a disk that is full, is never
 recorded. The others are held back until a success shows that the stage works:
 
 - a run of failures long enough to mean a broken service or tool stops the
-  stage, and none of them is recorded;
+  stage. None of them counts as an attempt, but the repositories are noted, so
+  that broken ones that stand next to each other stop the stage only once;
 - failures of a run in which nothing succeeded are counted, so that one
   repository cannot fail every run for ever, but the next run may try again
   at once.
@@ -262,7 +263,7 @@ class FailureLog:
             self._stop(
                 f"{self._streak} repositories failed in a row, last: {reason} "
                 f"({clean_line(detail, MAX_DETAIL_CHARACTERS)}); none of these "
-                "failures was recorded"
+                "failures counts as an attempt"
             )
 
     def unusable(
@@ -285,8 +286,10 @@ class FailureLog:
             )
 
     def close(self) -> StageOutcome:
-        """Record the failures still held back, unless the stage was stopped."""
-        if not self.aborted:
+        """Record the failures still held back; without an attempt after a stop."""
+        if self.aborted:
+            self._note_held()
+        else:
             self._record_held()
         return self.outcome
 
@@ -308,6 +311,26 @@ class FailureLog:
             self._record(failure)
         self._held = []
         self._streak = 0
+
+    def _note_held(self) -> None:
+        """Make the repositories of a streak known, without counting an attempt.
+
+        The next run tries them again at once, and a repository that is known
+        does not count towards a streak.
+        """
+        for held in self._held:
+            if held.name in self.known:
+                continue
+            failure = Failure(
+                held.input_key,
+                0,
+                self.now.isoformat(),
+                held.reason,
+                clean_line(held.detail, MAX_DETAIL_CHARACTERS),
+            )
+            self.known[held.name] = failure
+            self.store.save_failure(self.stage, held.name, failure)
+        self._held = []
 
     def _record(self, held: _HeldFailure) -> None:
         """Store one more failed attempt of a repository."""

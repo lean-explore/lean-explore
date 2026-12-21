@@ -158,16 +158,29 @@ def select(
 
 
 def carry_over(
-    funnel: Funnel, previous: dict[str, dict[str, Any]]
+    funnel: Funnel, previous: dict[str, dict[str, Any]], declaration_cap: int
 ) -> list[dict[str, Any]]:
     """Return the previous entries of repositories without a current result.
+
+    An entry is unchanged but for ``max_declarations``, which a lower cap
+    lowers.
 
     Args:
         funnel: Funnel with every step, the ``classify`` step included.
         previous: Entries of the registry being replaced, by name.
+        declaration_cap: Most declarations an entry may allow now.
     """
     names = {package_name(key) for step in funnel.steps for key in step.unfinished}
-    return [previous[name] for name in sorted(names & previous.keys())]
+    entries = [previous[name] for name in sorted(names & previous.keys())]
+    return [
+        {
+            **entry,
+            "max_declarations": min(
+                entry.get("max_declarations", declaration_cap), declaration_cap
+            ),
+        }
+        for entry in entries
+    ]
 
 
 def _stage_shares(

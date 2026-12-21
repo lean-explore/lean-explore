@@ -32,7 +32,7 @@ from lean_explore.extract.discovery.storage import (
     StageOutcome,
     write_text_atomic,
 )
-from lean_explore.util.openrouter_client import rejects_every_request
+from lean_explore.util.openrouter_client import is_overload, rejects_every_request
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +167,7 @@ async def _classify_one(
             prompt.attempt_key,
             "request-failed",
             repr(error),
-            external=rejects_every_request(error),
+            external=rejects_every_request(error) or is_overload(error),
         )
         return
     record = {
