@@ -60,7 +60,9 @@ def _dependency_directories(package_config: PackageConfig) -> list[tuple[str, st
 
     Returns:
         Each dependency's name with the subdirectory that holds its modules.
-        A dependency that is not registered has no further dependencies.
+        A dependency that is not registered has no further dependencies. For
+        a curated package, one that a discovery tool found is left out: what
+        its files declare would change what the package is read as.
     """
     from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 
@@ -71,6 +73,8 @@ def _dependency_directories(package_config: PackageConfig) -> list[tuple[str, st
         if name in found:
             continue
         dependency = PACKAGE_REGISTRY.get(name)
+        if package_config.curated and dependency and not dependency.curated:
+            continue
         found[name] = dependency.source_subdirectory.strip("/") if dependency else ""
         waiting.extend(dependency.depends_on if dependency else [])
     return list(found.items())

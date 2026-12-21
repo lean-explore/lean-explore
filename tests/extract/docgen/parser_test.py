@@ -18,6 +18,7 @@ from lean_explore.extract.docgen.parser import (
     extract_declarations,
 )
 from lean_explore.extract.packages.config import PackageConfig
+from lean_explore.extract.source.parse_worker import ParsedPackage
 from lean_explore.extract.types import Declaration
 from lean_explore.models import Declaration as DBDeclaration
 from tests.extract.docgen.fixtures import (
@@ -165,7 +166,7 @@ class TestExtractDeclarations:
             "[mathlib] Using SQLite format (api-docs.db)",
             "[flt] Using BMP format (1 files)",
             "No doc-gen4 output found for physlean",
-            "Total declarations extracted: 5",
+            "Total declarations extracted: 4",
             "Filtered 1 auto-generated 'to*' projections",
             "Inserted 3 new declarations into database (skipped 1 duplicates)",
         ]:
@@ -210,7 +211,7 @@ def test_names_another_package_already_has_are_counted(monkeypatch, caplog, regi
     )
 
     with caplog.at_level(logging.WARNING, logger="lean_explore.extract"):
-        declarations = parser.extract_all_packages(Path("lean"))
+        declarations = parser.extract_all_packages(Path("lean")).declarations
 
     assert len(declarations) == 5
     assert "[batteries] 1 declarations skipped" in caplog.text
@@ -220,9 +221,9 @@ def test_names_another_package_already_has_are_counted(monkeypatch, caplog, regi
 
 
 def test_found_package_is_given_the_names_of_its_dependencies_alone(
-    monkeypatch, registry
+    monkeypatch, registry, tmp_path
 ):
-    """A curated package sees every earlier name; a found one what it imports."""
+    """A curated package sees the curated names; a found one what it imports."""
 
     def declaration(name: str) -> Declaration:
         return Declaration(
@@ -235,19 +236,15 @@ def test_found_package_is_given_the_names_of_its_dependencies_alone(
         )
 
     def package(name: str, depends_on=(), curated=True) -> PackageConfig:
-        return PackageConfig(
-            name=name,
-            git_url="u",
-            module_prefixes=[],
-            depends_on=list(depends_on),
-            curated=curated,
-        )
+        needed = list(depends_on)
+        return PackageConfig(name, "u", [], depends_on=needed, curated=curated)
 
     registry.clear()
     registry["base"] = package("base")
     registry["library"] = package("library", ["base"])
     registry["other"] = package("other")
     registry["alone"] = package("alone", curated=False)
+    registry["last"] = package("last", ["alone"])
     registry["user"] = package("user", ["library", "unregistered"], curated=False)
     given: dict[str, set[str]] = {}
 
@@ -255,13 +252,21 @@ def test_found_package_is_given_the_names_of_its_dependencies_alone(
         given[name] = set(known)
         return [declaration(f"{name}.x")]
 
-    monkeypatch.setattr(parser, "_extract_package", extract)
+    def extract_in_child(root, configuration, known):
+        return ParsedPackage(extract(root, configuration.name, known))
 
-    declarations = parser.extract_all_packages(Path("lean"))
+    monkeypatch.setattr(parser, "_extract_package", extract)
+    monkeypatch.setattr(parser, "parse_in_child", extract_in_child)
+    for name in ("alone", "user"):
+        (tmp_path / name / "source" / ".git").mkdir(parents=True)
+
+    declarations = parser.extract_all_packages(tmp_path).declarations
 
     assert given["other"] == {"base.x", "library.x"}
     assert given["alone"] == set()
     assert given["user"] == {"base.x", "library.x"}
-    assert [row.package for row in declarations] == list(registry)
-    only = parser.extract_all_packages(Path("lean"), ["base", "alone"])
+    assert given["last"] == {"base.x", "library.x", "other.x"}
+    curated_first = ["base", "library", "other", "last", "alone", "user"]
+    assert [row.package for row in declarations] == curated_first
+    only = parser.extract_all_packages(tmp_path, ["base", "alone"]).declarations
     assert [row.package for row in only] == ["base", "alone"]
