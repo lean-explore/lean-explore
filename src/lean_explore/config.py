@@ -33,13 +33,20 @@ def _get_active_cache_version() -> str:
 
 
 def _get_data_directory() -> pathlib.Path:
-    """Get the data directory path."""
+    """Get the data directory path, with symbolic links resolved.
+
+    The directory may be a link that names the version to serve. Resolving
+    it once, when the module is imported, keeps a process on the version the
+    link named when the process started: moving the link to another version
+    changes nothing for it, and every file it opens later comes from the
+    same version.
+    """
     return pathlib.Path(
         os.getenv(
             "LEAN_EXPLORE_DATA_DIR",
             pathlib.Path(__file__).parent.parent.parent / "data",
         )
-    )
+    ).resolve()
 
 
 def _get_timestamped_directories(data_directory: pathlib.Path) -> list[pathlib.Path]:

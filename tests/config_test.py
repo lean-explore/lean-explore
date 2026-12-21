@@ -136,6 +136,23 @@ class TestConfigClass:
         )
         assert fresh.PACKAGES_ROOT == home / "lean"
 
+    def test_linked_data_directory_is_resolved_at_import(self, home: Path, monkeypatch):
+        """A process stays on the version a link named when it started."""
+        first = home / "index" / "versions" / "20260101_000000"
+        second = home / "index" / "versions" / "20260102_000000"
+        make_extraction(first)
+        make_extraction(second)
+        link = home / "index" / "current"
+        link.symlink_to(first)
+        monkeypatch.setenv("LEAN_EXPLORE_DATA_DIR", str(link))
+
+        fresh = load_fresh_config().Config
+        link.unlink()
+        link.symlink_to(second)
+
+        assert fresh.ACTIVE_DATA_PATH == first.resolve()
+        assert str(first.resolve()) in fresh.EXTRACTION_DATABASE_URL
+
     def test_latest_and_new_extraction_paths(self, home: Path, monkeypatch):
         """New extraction directories are created and become the latest."""
         fresh = load_fresh_config().Config

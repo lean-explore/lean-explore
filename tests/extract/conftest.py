@@ -43,6 +43,8 @@ def previous_runs(tmp_path, monkeypatch) -> tuple[Path, Path]:
 def registry() -> Iterator[dict[str, PackageConfig]]:
     """Give the package registry to a test that replaces it, and restore it."""
     built_in = dict(PACKAGE_REGISTRY)
+    REGISTRY_FILES.clear()
+    UNREAD_REGISTRY_FILES.clear()
     yield PACKAGE_REGISTRY
     REGISTRY_FILES.clear()
     UNREAD_REGISTRY_FILES.clear()

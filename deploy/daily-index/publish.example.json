@@ -1,0 +1,23 @@
+{
+  "index_root": "/srv/lean-explore/index",
+  "incoming_directory": null,
+  "keep_versions": 3,
+  "embedding_model": null,
+  "embedding_batch_size": 250,
+  "embedding_max_seq_length": 512,
+  "embedding_devices": [],
+  "reuse_embeddings": true,
+  "carry_forward": [],
+  "require_embedding_view": false,
+  "max_shrink_fraction": 0.1,
+  "max_live_age_days": 7,
+  "min_free_gigabytes": 5,
+  "max_attempts": 3,
+  "switch_command": ["/usr/local/bin/switch-index.sh"],
+  "switch_timeout_seconds": 900,
+  "health_url": "http://127.0.0.1:8000/health",
+  "health_version_field": "index_version",
+  "health_timeout_seconds": 900,
+  "health_confirmations": 20,
+  "notify_command": ["/etc/lean-explore/notify.sh"]
+}

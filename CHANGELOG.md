@@ -45,6 +45,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which packages failed and why.
 - Extraction logs, per package, how many of its declarations another
   package already has.
+- Scheduled index update: `python -m lean_explore.extract.daily build`
+  fetches every package, updates one extraction in place, describes what
+  lacks a description, and writes and sends a version with a manifest.
+  Limits on the declarations sent per run and per window of days are checked
+  before the first request and before any description is cleared; a
+  declaration the model fails on is asked for a bounded number of times, and
+  an outage of the provider counts for none: a declaration that fails
+  while most requests do is asked for again beside a test question; and a version in which too many
+  declarations lack a description is held back.
+  `publish` verifies a received version against its manifest and the live
+  version, reuses the live version's embeddings when they were made with the
+  same model, builds the indices and loads them as the backend does,
+  switches a `current` link, and requires the backend's health URL to report
+  the new version several times in a row. Otherwise it goes back, and says
+  what the backend serves. A version is deleted only once the backend is
+  known to serve another one. A journal lets the next run finish or undo
+  whatever was interrupted, and a version that keeps failing is marked and
+  reported once. A backend that is down, a full disk and a live version that
+  has become old (`max_live_age_days`) are reported when they begin and then
+  once a day. `adopt` takes an existing index in as the first version;
+  `rollback` and `status` are for operators. systemd units and example
+  settings are in `deploy/daily-index/`.
+- `informalize_declarations` takes `exclude`, the names of declarations to
+  leave without a description, and `on_request`, called with the names in
+  each request and whether it was answered; `update_declarations` takes
+  `before_commit`, a check of its session and summary run inside its
+  transaction.
+- `LEAN_EXPLORE_DATA_DIR` may be a symbolic link; it is resolved once at
+  import, so a running process stays on the version it started with.
 - Search styles: `fusion`, `reranker` (the default, unchanged), `tree`,
   `tree+reranker` and `tree+jev`, chosen per search with a `ranking` argument
   on `SearchEngine.search`, `Service.search`, the MCP search tools, the API

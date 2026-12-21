@@ -11,10 +11,10 @@ from contextlib import closing
 import pytest
 
 from lean_explore.extract import embeddings
-from lean_explore.extract.embeddings import (
-    _load_embedding_caches,
-    generate_embeddings,
+from lean_explore.extract._embedding_cache import (
+    load_embedding_caches as _load_embedding_caches,
 )
+from lean_explore.extract.embeddings import generate_embeddings
 from tests.extract.builders import (
     FakeEmbeddingClient,
     create_database,
@@ -369,3 +369,32 @@ class TestDevices:
         await embed_new_database(tmp_path, informalized("A"), devices=("all",))
 
         assert [client.init_kwargs["device"] for client in embedders] == expected
+
+
+async def test_only_the_given_databases_are_a_cache(tmp_path, previous_runs, embedder):
+    """Embeddings are copied from the named databases and from no other."""
+    data_directory, _ = previous_runs
+    old = make_declaration("Old", informalization="About A.", embedding=[9.0] * 4)
+    write_database(data_directory / "lean_explore.db", [old])
+    live = make_declaration("Live", informalization="About B.", embedding=[7.0] * 4)
+    live_database = write_database(tmp_path / "live" / "lean_explore.db", [live])
+    rows = [make_declaration(n, informalization=f"About {n}.") for n in "AB"]
+
+    stored = await embed_new_database(tmp_path, rows, cache_databases=[live_database])
+
+    assert embedder.batches == [["About A."]]
+    assert stored["B"].informalization_embedding == [7.0] * 4
+
+
+async def test_no_database_is_a_cache_when_none_is_given(
+    tmp_path, previous_runs, embedder
+):
+    """An empty list embeds every description again."""
+    data_directory, _ = previous_runs
+    old = make_declaration("Old", informalization="About A.", embedding=[9.0] * 4)
+    write_database(data_directory / "lean_explore.db", [old])
+    rows = [make_declaration("A", informalization="About A.")]
+
+    await embed_new_database(tmp_path, rows, cache_databases=[])
+
+    assert embedder.batches == [["About A."]]

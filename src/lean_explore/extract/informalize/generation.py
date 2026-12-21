@@ -14,7 +14,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 
 from rich.progress import Progress, TaskID
@@ -173,6 +173,9 @@ class InformalizationRun:
     generator: TextGenerator
     max_concurrent: int
     commit_batch_size: int
+    on_request: Callable[[Sequence[str], bool], None] | None = None
+    """Called after each request with the names asked for and whether the
+    model answered at all; not for a request the provider rejected for good."""
     answered: int = 0
     unanswered: int = 0
     processed: int = 0
@@ -238,6 +241,8 @@ class InformalizationRun:
                 raise
             except Exception as error:  # One bad request must not end the run.
                 logger.warning("Request for %s failed: %s", group[0].name, error)
+        if self.on_request is not None:
+            self.on_request([target.name for target in group], bool(answer))
         if len(group) > 1:
             return parse_group_answer(answer, [target.name for target in group])
         return {group[0].name: answer.strip()} if answer and answer.strip() else {}

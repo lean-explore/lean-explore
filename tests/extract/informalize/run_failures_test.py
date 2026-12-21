@@ -6,8 +6,13 @@ import pytest
 
 from lean_explore.extract.informalize import generation
 from lean_explore.extract.informalize.generation import ProviderUnavailableError
+from lean_explore.extract.informalize.pipeline import informalize_declarations
 from lean_explore.util.text_generation import ProviderConfigurationError
-from tests.extract.builders import FakeTextGenerator
+from tests.extract.builders import (
+    FakeTextGenerator,
+    create_database,
+    make_declaration,
+)
 from tests.extract.informalize.generation_test import FailingGenerator, _run, _target
 
 
@@ -133,3 +138,33 @@ class TestFallbackOwnership:
 
         assert finished == []
         assert run._in_flight == 0
+
+
+class TestRequestReports:
+    """Tests for telling the caller about each request."""
+
+    async def test_each_request_is_reported_with_its_outcome(
+        self, tmp_path, previous_runs
+    ):
+        """A request without an answer is told apart, a rejected one left out."""
+        reported = []
+        engine = await create_database(
+            tmp_path / "lean_explore.db", [make_declaration(name) for name in "ABC"]
+        )
+        rejecting = FailingGenerator(ProviderConfigurationError("402"))
+
+        for model in (FakeTextGenerator(empty_for={"B"}), rejecting):
+            try:
+                await informalize_declarations(
+                    engine,
+                    generator=model,
+                    group_size=1,
+                    on_request=lambda names, answered: reported.append(
+                        (list(names), answered)
+                    ),
+                )
+            except ProviderConfigurationError:
+                pass
+        await engine.dispose()
+
+        assert sorted(reported) == [(["A"], True), (["B"], False), (["C"], True)]

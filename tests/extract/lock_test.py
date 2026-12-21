@@ -7,6 +7,7 @@ from lean_explore.extract.lock import (
     discovery_lock,
     embeddings_lock,
     extraction_lock,
+    run_lock,
     sources_lock,
 )
 
@@ -60,6 +61,22 @@ def test_embeddings_are_generated_by_one_run_at_a_time(tmp_path):
                         pass
 
     with embeddings_lock(tmp_path):
+        pass
+
+
+def test_scheduled_runs_do_not_overlap(tmp_path):
+    """A run finds the directory held, and free once the holder is done."""
+    directory = tmp_path / "work"
+
+    with run_lock(directory, "index build"):
+        with pytest.raises(ExtractionBusyError, match="Another index build"):
+            with run_lock(directory, "index build"):
+                pass
+        # The run's own locks on what it works with are other files.
+        with extraction_lock(directory, exclusive=True):
+            pass
+
+    with run_lock(directory, "index build"):
         pass
 
 

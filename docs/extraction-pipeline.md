@@ -652,6 +652,8 @@ On FLT at commit ee47fd2a, the source path stores 3,069 declarations where doc-g
 
 ## See also
 
+- [Scheduled index update](../deploy/daily-index/README.md): build, send and
+  publish index versions from timers.
 - [Configuration](./configuration.md): environment variables and cache/data
   paths.
 - [Local Search Backend](./local-backend.md): how to consume your

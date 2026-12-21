@@ -1,0 +1,32 @@
+{
+  "work_directory": "/srv/lean-explore/index-build",
+  "registries": [
+    "/srv/lean-explore/engine/registry/packages.json",
+    "/srv/lean-explore/index-build/discovered.json"
+  ],
+  "allow_file_urls": false,
+  "registry_allowed_hosts": ["github.com"],
+  "prune_removed": false,
+  "prune_max_fraction": 0.05,
+  "prune_after_days": 7,
+  "keep_builds": 3,
+  "informalize": {
+    "enabled": true,
+    "provider": "openrouter",
+    "model": null,
+    "reasoning_effort": null,
+    "group_size": 8,
+    "max_concurrent": 10,
+    "max_generated": 100000,
+    "window_days": 7,
+    "max_generated_in_window": 300000,
+    "max_attempts": 3,
+    "max_undescribed_fraction": 0.02
+  },
+  "transfer": {
+    "enabled": true,
+    "destination": "backend-user@serving-host.example:",
+    "ssh_command": "ssh -i /etc/lean-explore/index-transfer.key -o BatchMode=yes -o UserKnownHostsFile=/etc/lean-explore/known_hosts"
+  },
+  "notify_command": ["/etc/lean-explore/notify.sh"]
+}

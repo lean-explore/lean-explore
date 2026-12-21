@@ -1,0 +1,12 @@
+[Unit]
+Description=Report that %i failed
+
+[Service]
+Type=oneshot
+# Remembers what was told, so that a timer does not repeat it at every run.
+StateDirectory=lean-explore-index
+User=backend-user
+Environment=LEAN_EXPLORE_INDEX_STAGE=%i
+Environment=LEAN_EXPLORE_INDEX_STATUS=failure
+Environment="LEAN_EXPLORE_INDEX_SUMMARY=%i ended in failure; see journalctl -u %i"
+ExecStart=/etc/lean-explore/notify.sh %i

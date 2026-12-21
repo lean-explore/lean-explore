@@ -19,7 +19,7 @@ and sent to the model several per request (see ``generation``).
 """
 
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 
@@ -58,6 +58,7 @@ from lean_explore.util.text_generation import TextGenerator, create_text_generat
 __all__ = [
     "InformalizationResult",
     "Target",
+    "generator_for_run",
     "informalize_declarations",
 ]
 
@@ -206,6 +207,7 @@ async def _generate_phase(
     group_size: int,
     max_concurrent: int,
     commit_batch_size: int,
+    on_request: Callable[[Sequence[str], bool], None] | None,
 ) -> None:
     """Generate informalizations for cache misses with the model.
 
@@ -216,6 +218,7 @@ async def _generate_phase(
         group_size: Largest number of declarations in one request.
         max_concurrent: Maximum number of concurrent requests.
         commit_batch_size: Number of updates to batch before committing.
+        on_request: Told of each request, as in ``informalize_declarations``.
     """
     logger.info("Phase 2: Sending requests for remaining declarations...")
     run = InformalizationRun(
@@ -223,6 +226,7 @@ async def _generate_phase(
         generator=generator,
         max_concurrent=max_concurrent,
         commit_batch_size=commit_batch_size,
+        on_request=on_request,
     )
     groups = plan_groups(remaining, group_size)
     logger.info("Planned %d requests for %d declarations", len(groups), len(remaining))
@@ -249,7 +253,7 @@ async def _load_targets(
 
 
 @asynccontextmanager
-async def _generator_for_run(
+async def generator_for_run(
     generator: TextGenerator | None,
     provider: str,
     model: str | None,
@@ -297,6 +301,8 @@ async def informalize_declarations(
     limit: int | None = None,
     generator: TextGenerator | None = None,
     packages: Sequence[str] = (),
+    exclude: Collection[str] = (),
+    on_request: Callable[[Sequence[str], bool], None] | None = None,
 ) -> None:
     """Generate informalizations for declarations missing them.
 
@@ -319,6 +325,11 @@ async def informalize_declarations(
             that is repeated, for a failure or for names missing from an
             answer, can follow requests of a later package. Empty describes
             every declaration.
+        exclude: Names of declarations to leave without a description, such
+            as those the model has failed on too often.
+        on_request: Called after each request with the names it asked for and
+            whether the model answered at all. It is not called for a request
+            that the provider rejects for a reason no retry can fix.
 
     Raises:
         ValueError: If the provider or a package is unknown or ``group_size``
@@ -342,6 +353,7 @@ async def informalize_declarations(
 
     async with AsyncSession(search_db_engine, expire_on_commit=False) as session:
         targets = await _load_targets(session, limit, ranks)
+        targets = [target for target in targets if target.name not in exclude]
         if not targets:
             return
         await _ensure_fingerprint_table(session)
@@ -349,7 +361,7 @@ async def informalize_declarations(
             session, targets, cache, commit_batch_size, ranks
         )
         if remaining:
-            async with _generator_for_run(
+            async with generator_for_run(
                 generator, provider, model, reasoning_effort
             ) as run_generator:
                 await _generate_phase(
@@ -359,4 +371,5 @@ async def informalize_declarations(
                     group_size=group_size,
                     max_concurrent=max_concurrent,
                     commit_batch_size=commit_batch_size,
+                    on_request=on_request,
                 )

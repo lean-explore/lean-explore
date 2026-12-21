@@ -1,0 +1,40 @@
+[Unit]
+Description=Embed, index and switch to a received LeanExplore index version
+# After a reboot the backend starts first: a run that was switching it asks it
+# which version it serves. Set this to the backend's unit.
+After=lean-explore-backend.service
+# Tells a person when the run ended without reporting itself: killed, out of
+# memory, timed out, or with settings that it could not read.
+OnFailure=lean-explore-index-failure@%n.service
+
+[Service]
+Type=oneshot
+# The user the backend runs as: it owns the index root, receives the
+# transfers, and may run the switch command.
+User=backend-user
+EnvironmentFile=/etc/lean-explore/index-publish.env
+ExecStart=/srv/lean-explore/engine/.venv/bin/python -m lean_explore.extract.daily publish /etc/lean-explore/index-publish.json
+# A failure after a run that succeeded is news again.
+StateDirectory=lean-explore-index
+ExecStartPost=-/bin/rm -f /var/lib/lean-explore-index/%n.told
+# 75 means another run holds the lock. 4 means that publishing failed and that
+# the next run repeats it, or that a person was told of the cause within a day.
+SuccessExitStatus=75 4
+# Embedding a night's new descriptions takes minutes on a GPU. Embedding
+# every description, as after a change of model or on a CPU, takes many
+# hours: do that by hand (see "First run" in the README) or raise this.
+TimeoutStartSec=24h
+# The switch command gets this long to clean up when the unit is stopped.
+TimeoutStopSec=120
+Nice=10
+IOSchedulingClass=idle
+# This host also runs the backend. Building the indices needs memory, and
+# without a limit the kernel may kill the backend to find it: the limit and
+# the score make this run the one that is stopped. Set the limit below what
+# the host can spare beside the backend.
+MemoryHigh=12G
+MemoryMax=16G
+OOMScoreAdjust=500
+# The switch command runs with this restriction too: sudo does not work in it.
+NoNewPrivileges=yes
+PrivateTmp=yes

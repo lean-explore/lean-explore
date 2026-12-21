@@ -33,7 +33,7 @@ stored descriptions are still checked against it.
 import json
 import logging
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -120,7 +120,9 @@ class UpdateSummary:
     """What an update changed.
 
     Attributes:
-        skipped: Nothing was parsed, as every package is at its recorded commit.
+        skipped: Nothing was done, as every package is at its recorded commit.
+        parsed: The packages were parsed. Otherwise ``refused`` and
+            ``limited`` are empty and say nothing about them.
         added: Declarations inserted.
         changed: Declarations whose extracted columns were replaced.
         reindexed: Those of them whose module, docstring, source or
@@ -140,6 +142,7 @@ class UpdateSummary:
     """
 
     skipped: bool = False
+    parsed: bool = False
     added: int = 0
     changed: int = 0
     reindexed: int = 0
@@ -284,6 +287,7 @@ async def _apply(
     bookkeeping = prune_state(absent, pruning.departed, state) | unused
     await record_state(session, versions | bookkeeping)
     return UpdateSummary(
+        parsed=True,
         added=len(changes.added),
         changed=len(changes.changed),
         reindexed=changes.reindexed,
@@ -389,11 +393,42 @@ def _report(summary: UpdateSummary) -> None:
     )
 
 
+async def _compare_versions(
+    engine: AsyncEngine,
+    versions: dict[str, str],
+    prune: Prune,
+    clones: Collection[str],
+) -> tuple[dict[str, str], bool, bool]:
+    """Compare what the database records with the fetched packages.
+
+    Args:
+        engine: SQLAlchemy async engine of the extraction database.
+        versions: The versions of the fetched sources.
+        prune: Whether unregistered packages are to be removed.
+        clones: Packages with a clone that are not registered.
+
+    Returns:
+        The stored state, whether every package is at its recorded commit,
+        and whether there is nothing at all for an update to do.
+    """
+    async with AsyncSession(engine) as session, session.begin():
+        state = await stored_state(session)
+        owners = await load_owners(session)
+    absent = absent_packages({*owners.values(), *clones}, state)
+    recorded = {k: v for k, v in state.items() if k not in _BOOKKEEPING}
+    unmoved = all_versioned(versions) and commits(recorded) == commits(versions)
+    settled = json.loads(state.get(ABSENT_KEY, "{}")) == absent
+    current = unmoved and recorded == versions and settled
+    return state, unmoved, current and not due_packages(absent, prune)
+
+
 async def update_declarations(
     engine: AsyncEngine,
     lean_root: Path = Path("lean"),
     index_directory: Path | None = None,
     prune: Prune = Prune(),
+    before_commit: Callable[[AsyncSession, UpdateSummary], Awaitable[None]]
+    | None = None,
 ) -> UpdateSummary:
     """Bring the database's declarations up to date with the fetched sources.
 
@@ -411,6 +446,10 @@ async def update_declarations(
             fails leaves no indices, never indices for another database.
         prune: Whether to remove the declarations and clones of packages
             that are no longer in the registry.
+        before_commit: Called with the session and the summary once
+            everything is written and before it is committed. If it raises,
+            nothing of the update is kept, no index is removed, and the
+            error is passed on.
 
     Returns:
         What the update changed.
@@ -422,14 +461,8 @@ async def update_declarations(
     """
     versions = current_versions(lean_root)
     clones = unregistered_clones(lean_root)
-    async with AsyncSession(engine) as session, session.begin():
-        state = await stored_state(session)
-        owners = await load_owners(session)
-    absent = absent_packages({*owners.values(), *clones}, state)
-    recorded = {k: v for k, v in state.items() if k not in _BOOKKEEPING}
-    unmoved = all_versioned(versions) and commits(recorded) == commits(versions)
-    settled = json.loads(state.get(ABSENT_KEY, "{}")) == absent
-    if unmoved and recorded == versions and settled and not due_packages(absent, prune):
+    state, unmoved, current = await _compare_versions(engine, versions, prune, clones)
+    if current:
         logger.info("Every package is at its recorded commit; nothing to update")
         return UpdateSummary(skipped=True)
 
@@ -444,6 +477,8 @@ async def update_declarations(
             )
         else:
             summary = await _apply(session, extraction, versions, state, prune, clones)
+        if before_commit is not None:
+            await before_commit(session, summary)
         if index_directory is not None:
             _remove_outdated_indices(index_directory, summary)
     remove_clones(lean_root, summary.departed)
