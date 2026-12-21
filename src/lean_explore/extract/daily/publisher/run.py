@@ -20,13 +20,12 @@ import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
-from lean_explore.extract.daily.checks import (
-    DATABASE_NAME,
+from lean_explore.extract.daily.publisher.checks import (
     PublishError,
     check_indices,
     check_received,
 )
-from lean_explore.extract.daily.journal import (
+from lean_explore.extract.daily.publisher.journal import (
     Journal,
     advance,
     clear_journal,
@@ -37,36 +36,35 @@ from lean_explore.extract.daily.journal import (
     mark_failed,
     read_journal,
 )
-from lean_explore.extract.daily.manifest import (
-    MANIFEST_NAME,
-    Manifest,
-    read_manifest,
-    verify_files,
-    write_manifest,
-)
-from lean_explore.extract.daily.settings import PublishSettings
-from lean_explore.extract.daily.staging import (
+from lean_explore.extract.daily.publisher.staging import (
     EMBEDDING_DETAIL,
     carry_forward,
     embed_and_index,
     stage_received,
 )
-from lean_explore.extract.daily.switching import (
+from lean_explore.extract.daily.publisher.switching import (
     PublishOptions,
     go_back,
     go_live,
     probe_before_switch,
 )
+from lean_explore.extract.daily.settings import PublishSettings
 from lean_explore.extract.daily.versions import (
+    DATABASE_NAME,
+    MANIFEST_NAME,
     STAGING_DIRECTORY,
     VERSION_PATTERN,
+    Manifest,
     Switch,
     current_version,
     looks_like_index_root,
     previous_version,
     prune,
+    read_manifest,
+    verify_files,
     version_directory,
     withdraw,
+    write_manifest,
 )
 from lean_explore.extract.lock import run_lock
 

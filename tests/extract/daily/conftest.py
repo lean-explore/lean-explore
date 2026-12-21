@@ -17,8 +17,8 @@ from pathlib import Path
 import pytest
 
 from lean_explore.extract import update as update_module
-from lean_explore.extract.daily import publish as publish_module
-from lean_explore.extract.daily import staging as staging_module
+from lean_explore.extract.daily.publisher import run as publish_module
+from lean_explore.extract.daily.publisher import staging as staging_module
 from lean_explore.extract.daily.settings import (
     BuildSettings,
     InformalizeOptions,

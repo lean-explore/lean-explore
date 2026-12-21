@@ -6,14 +6,19 @@ import sys
 import pytest
 from click.testing import CliRunner
 
-from lean_explore.extract.daily import adopt as adopt_module
 from lean_explore.extract.daily.__main__ import (
     LOCKED_EXIT_STATUS,
     REPEATED_EXIT_STATUS,
     main,
 )
-from lean_explore.extract.daily.manifest import Manifest, read_manifest, write_manifest
-from lean_explore.extract.daily.versions import current_version, publish
+from lean_explore.extract.daily.publisher import adoption as adopt_module
+from lean_explore.extract.daily.versions import (
+    Manifest,
+    current_version,
+    publish,
+    read_manifest,
+    write_manifest,
+)
 from lean_explore.extract.lock import run_lock
 from tests.extract.builders import make_declaration, write_database
 from tests.extract.daily.conftest import DECLARATIONS

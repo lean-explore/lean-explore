@@ -11,9 +11,9 @@ from dataclasses import replace
 
 import pytest
 
-from lean_explore.extract.daily.build import BuildOptions, run_build
-from lean_explore.extract.daily.manifest import read_manifest, verify_files
+from lean_explore.extract.daily.builder import BuildOptions, run_build
 from lean_explore.extract.daily.settings import InformalizeOptions
+from lean_explore.extract.daily.versions import read_manifest, verify_files
 from tests.extract.builders import FakeTextGenerator
 from tests.extract.daily.conftest import at
 from tests.extract.source.fixtures import commit_files, git, make_repository

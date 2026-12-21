@@ -7,14 +7,17 @@ leaves; the next run is then made on that state.
 
 from pathlib import Path
 
-from lean_explore.extract.daily.manifest import Manifest, write_manifest
-from lean_explore.extract.daily.publish import (
+from lean_explore.extract.daily.publisher import (
     PublishError,
     PublishOptions,
     run_publish,
 )
 from lean_explore.extract.daily.settings import PublishSettings
-from lean_explore.extract.daily.versions import current_version
+from lean_explore.extract.daily.versions import (
+    Manifest,
+    current_version,
+    write_manifest,
+)
 from tests.extract.builders import make_declaration, write_database
 
 FIRST, SECOND, THIRD = "20261201_030000", "20261202_030000", "20261203_030000"

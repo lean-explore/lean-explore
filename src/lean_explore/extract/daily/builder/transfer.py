@@ -18,8 +18,11 @@ import shlex
 import subprocess
 from pathlib import Path
 
-from lean_explore.extract.daily.manifest import MANIFEST_NAME, read_manifest
-from lean_explore.extract.daily.versions import looks_like_index_root
+from lean_explore.extract.daily.versions import (
+    MANIFEST_NAME,
+    looks_like_index_root,
+    read_manifest,
+)
 
 logger = logging.getLogger(__name__)
 

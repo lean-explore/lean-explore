@@ -16,8 +16,8 @@ from pathlib import Path
 import pytest
 
 import lean_explore
-from lean_explore.extract.daily.manifest import read_manifest
-from tests.extract.daily.publishing import FIRST, SECOND, THIRD, receive
+from lean_explore.extract.daily.versions import read_manifest
+from tests.extract.daily.publisher.publishing import FIRST, SECOND, THIRD, receive
 
 PUBLISH_SCRIPT = """
 import asyncio, hashlib, json, sys
@@ -25,7 +25,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import faiss, numpy as np
 from lean_explore.extract import embeddings
-from lean_explore.extract.daily.publish import PublishOptions, run_publish
+from lean_explore.extract.daily.publisher import (PublishOptions, run_publish)
 from lean_explore.extract.daily.settings import load_publish_settings
 
 faiss.get_num_gpus = lambda: 0  # Some macOS wheels report a GPU but lack GpuIndex
@@ -58,8 +58,8 @@ CHECK_SCRIPT = """
 import json, shutil, sqlite3, sys
 from pathlib import Path
 import faiss
-from lean_explore.extract.daily.adopt import adopt
-from lean_explore.extract.daily.checks import PublishError, check_indices
+from lean_explore.extract.daily.publisher import (adopt)
+from lean_explore.extract.daily.publisher import (PublishError, check_indices)
 from lean_explore.extract.daily.settings import PublishSettings
 
 faiss.get_num_gpus = lambda: 0

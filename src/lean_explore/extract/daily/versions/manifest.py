@@ -12,8 +12,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from lean_explore.extract.daily.state import write_json_atomically
-from lean_explore.extract.daily.versions import VERSION_PATTERN
+from lean_explore.extract.daily.versions.directories import VERSION_PATTERN
+from lean_explore.extract.daily.versions.files import write_json_atomically
 
 MANIFEST_NAME = "manifest.json"
 """File name of the manifest inside a version directory."""

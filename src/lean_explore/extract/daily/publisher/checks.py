@@ -16,8 +16,12 @@ import struct
 from contextlib import closing
 from pathlib import Path
 
-from lean_explore.extract.daily.manifest import DATABASE_NAME, Manifest
-from lean_explore.extract.daily.snapshot import database_counts, read_only_uri
+from lean_explore.extract.daily.versions import (
+    DATABASE_NAME,
+    Manifest,
+    database_counts,
+    read_only_uri,
+)
 from lean_explore.search.embedding_view import EMBEDDING_VIEW_DIRNAME, EmbeddingView
 from lean_explore.search.indexes import SearchIndexes
 from lean_explore.search.text_base import TEXT_INDEX_DIRNAME, declarations_fingerprint

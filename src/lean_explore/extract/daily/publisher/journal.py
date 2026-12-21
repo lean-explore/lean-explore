@@ -23,8 +23,7 @@ import json
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from lean_explore.extract.daily.state import write_json_atomically
-from lean_explore.extract.daily.versions import fsync_directory
+from lean_explore.extract.daily.versions import fsync_directory, write_json_atomically
 
 JOURNAL_NAME = "publish-journal.json"
 ATTEMPTS_NAME = "publish-attempts.json"

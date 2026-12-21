@@ -6,10 +6,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from lean_explore.extract.daily import health
-from lean_explore.extract.daily.checks import PublishError
-from lean_explore.extract.daily.health import (
+from lean_explore.extract.daily.publisher import (
+    PublishError,
     check_serving,
+    health,
     served_version,
     wait_until_healthy,
 )

@@ -13,19 +13,23 @@ from dataclasses import replace
 
 import pytest
 
-from lean_explore.extract.daily import publish as publish_module
-from lean_explore.extract.daily.journal import failure_marker, read_journal
-from lean_explore.extract.daily.manifest import read_manifest, write_manifest
-from lean_explore.extract.daily.publish import PublishError
-from lean_explore.extract.daily.staging import stage_received
+from lean_explore.extract.daily.publisher import (
+    PublishError,
+    failure_marker,
+    read_journal,
+    stage_received,
+)
+from lean_explore.extract.daily.publisher import run as publish_module
 from lean_explore.extract.daily.versions import (
     current_version,
     list_versions,
     previous_version,
+    read_manifest,
     rollback,
+    write_manifest,
 )
 from lean_explore.extract.lock import ExtractionBusyError, run_lock
-from tests.extract.daily.publishing import (
+from tests.extract.daily.publisher.publishing import (
     FIRST,
     SECOND,
     cannot_serve,

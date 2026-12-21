@@ -22,22 +22,27 @@ from pathlib import Path
 
 import click
 
-from lean_explore.extract.daily.adopt import adopt
-from lean_explore.extract.daily.build import BuildOptions, run_build
-from lean_explore.extract.daily.manifest import read_manifest, verify_files
+from lean_explore.extract.daily.builder import BuildOptions, run_build
 from lean_explore.extract.daily.notify import notify
-from lean_explore.extract.daily.publish import PublishOptions, run_publish
+from lean_explore.extract.daily.publisher import (
+    PublishOptions,
+    adopt,
+    check_backend,
+    run_publish,
+    run_switch_command,
+)
 from lean_explore.extract.daily.settings import (
     PublishSettings,
     load_build_settings,
     load_publish_settings,
 )
-from lean_explore.extract.daily.switching import check_backend, run_switch_command
 from lean_explore.extract.daily.versions import (
     current_version,
     list_versions,
     previous_version,
+    read_manifest,
     rollback,
+    verify_files,
     version_directory,
 )
 from lean_explore.extract.lock import ExtractionBusyError, run_lock

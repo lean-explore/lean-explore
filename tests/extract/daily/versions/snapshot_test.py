@@ -3,7 +3,7 @@
 import sqlite3
 from contextlib import closing
 
-from lean_explore.extract.daily.snapshot import (
+from lean_explore.extract.daily.versions import (
     compare_databases,
     database_counts,
     snapshot_database,

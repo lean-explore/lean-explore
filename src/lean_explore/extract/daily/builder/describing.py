@@ -26,8 +26,8 @@ from datetime import date, timedelta
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from lean_explore.extract.daily.builder.state import BuildState, generated_since
 from lean_explore.extract.daily.settings import InformalizeOptions
-from lean_explore.extract.daily.state import BuildState, generated_since
 from lean_explore.extract.informalize.pipeline import (
     InformalizationBudgetError,
     informalize_declarations,

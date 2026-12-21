@@ -2,16 +2,19 @@
 
 import pytest
 
-from lean_explore.extract.daily import publish as publish_module
-from lean_explore.extract.daily import switching as switching_module
-from lean_explore.extract.daily.journal import failure_marker, read_journal
-from lean_explore.extract.daily.publish import PublishError
+from lean_explore.extract.daily.publisher import (
+    PublishError,
+    failure_marker,
+    read_journal,
+)
+from lean_explore.extract.daily.publisher import run as publish_module
+from lean_explore.extract.daily.publisher import switching as switching_module
 from lean_explore.extract.daily.versions import (
     current_version,
     list_versions,
     previous_version,
 )
-from tests.extract.daily.publishing import (
+from tests.extract.daily.publisher.publishing import (
     FIRST,
     SECOND,
     Killed,

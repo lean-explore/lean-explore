@@ -2,14 +2,14 @@
 
 import pytest
 
-from lean_explore.extract.daily.manifest import Manifest, write_manifest
-from lean_explore.extract.daily.publish import received_versions
-from lean_explore.extract.daily.transfer import (
+from lean_explore.extract.daily.builder import (
     TransferError,
     rsync_commands,
     send_version,
     version_destination,
 )
+from lean_explore.extract.daily.publisher import received_versions
+from lean_explore.extract.daily.versions import Manifest, write_manifest
 from tests.extract.daily.conftest import requires_rsync
 
 VERSION = "20261201_030000"

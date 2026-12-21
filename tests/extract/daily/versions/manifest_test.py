@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from lean_explore.extract.daily.manifest import (
+from lean_explore.extract.daily.versions import (
     Manifest,
     read_manifest,
     verify_files,

@@ -13,20 +13,26 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-from lean_explore.extract.daily.checks import DATABASE_NAME, check_indices
-from lean_explore.extract.daily.manifest import MANIFEST_NAME, Manifest, write_manifest
+from lean_explore.extract.daily.publisher.checks import check_indices
+from lean_explore.extract.daily.publisher.staging import (
+    EMBEDDING_DETAIL,
+    embedding_record,
+)
 from lean_explore.extract.daily.settings import PublishSettings
-from lean_explore.extract.daily.snapshot import database_counts
-from lean_explore.extract.daily.staging import EMBEDDING_DETAIL, embedding_record
 from lean_explore.extract.daily.versions import (
+    DATABASE_NAME,
+    MANIFEST_NAME,
     STAGING_DIRECTORY,
     VERSION_PATTERN,
+    Manifest,
     Switch,
     current_version,
+    database_counts,
     list_versions,
     make_live,
     move_into_versions,
     new_version_name,
+    write_manifest,
 )
 
 logger = logging.getLogger(__name__)

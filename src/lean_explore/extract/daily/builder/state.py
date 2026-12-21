@@ -9,12 +9,11 @@ days is checked against.
 """
 
 import json
-import os
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
 
-from lean_explore.extract.daily.versions import fsync_directory
+from lean_explore.extract.daily.versions import write_json_atomically
 
 
 @dataclass
@@ -62,24 +61,6 @@ def with_generated(
         if date.fromisoformat(recorded) > oldest
     ]
     return replace(state, generated=[*kept, [day.isoformat(), count]])
-
-
-def write_json_atomically(path: Path, document: object) -> None:
-    """Write a JSON file so that readers see the old or the new file, never half.
-
-    Args:
-        path: Destination file.
-        document: JSON-serializable value.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    with open(temporary, "w", encoding="utf-8") as handle:
-        json.dump(document, handle, indent=2, sort_keys=True)
-        handle.write("\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
-    fsync_directory(path.parent)
 
 
 def save_state(path: Path, state: BuildState) -> None:

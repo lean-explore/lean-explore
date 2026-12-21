@@ -17,7 +17,7 @@ import json
 import time
 import urllib.request
 
-from lean_explore.extract.daily.checks import PublishError
+from lean_explore.extract.daily.publisher.checks import PublishError
 
 REQUEST_TIMEOUT_SECONDS = 30
 """Longest one request to the health URL may take."""
