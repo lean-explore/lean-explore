@@ -8,16 +8,16 @@ import pytest
 
 from lean_explore.extract.packages.config import PackageConfig, VersionStrategy
 from lean_explore.extract.source import fetch
+from lean_explore.extract.source.commit import checked_out_commit
 from lean_explore.extract.source.fetch import (
     FETCH_REPORT_FILENAME,
     FETCH_SETTINGS,
     FetchSettings,
-    checked_out_commit,
     checkout_sources,
     default_branch,
-    fetch_latest_tag,
     fetch_package_sources,
     fetch_sources,
+    newest_tag,
     package_ref,
     read_commit,
     source_directory,
@@ -80,7 +80,7 @@ def test_clone_tag(origin, tmp_path):
 def test_git_failure_raises(tmp_path):
     """A failed git command raises with git's message."""
     missing = (tmp_path / "missing").as_uri()
-    with pytest.raises(RuntimeError, match="git clone"):
+    with pytest.raises(RuntimeError, match="git fetch"):
         checkout_sources(missing, "main", tmp_path / "clone")
 
 
@@ -94,7 +94,7 @@ def test_default_branch(origin, tmp_path):
 
 def test_package_ref_follows_the_version_strategy(origin, monkeypatch):
     """LATEST uses the default branch and TAGGED the newest tag."""
-    monkeypatch.setattr(fetch, "fetch_latest_tag", lambda git_url, policy: "v9")
+    monkeypatch.setattr(fetch, "newest_tag", lambda git_url, policy: "v9")
     latest = PackageConfig(
         name="pkg",
         git_url=origin.as_uri(),
@@ -125,7 +125,7 @@ def _pinned(origin, git_ref):
 
 def test_pinned_ref_takes_the_place_of_the_version_strategy(origin, monkeypatch):
     """A package that pins a ref is not asked for its branch or newest tag."""
-    monkeypatch.setattr(fetch, "fetch_latest_tag", lambda git_url, policy: "v9")
+    monkeypatch.setattr(fetch, "newest_tag", lambda git_url, policy: "v9")
     assert package_ref(_pinned(origin, "v1")) == "v1"
 
 
@@ -178,7 +178,6 @@ def test_option_like_ref_or_address_never_reaches_git(
 def settings():
     """Give a test the fetch settings to change, and restore them."""
     saved = dataclasses.replace(FETCH_SETTINGS)
-    FETCH_SETTINGS.allow_file_urls = True
     yield FETCH_SETTINGS
     for name, value in dataclasses.asdict(saved).items():
         setattr(FETCH_SETTINGS, name, value)
@@ -203,7 +202,6 @@ def test_defaults_leave_room_for_the_largest_repositories():
     assert defaults.max_repository_megabytes >= 2048
     assert defaults.max_files >= 50_000
     assert defaults.max_lean_file_megabytes >= 4
-    assert not defaults.allow_file_urls
 
 
 def test_failed_first_fetch_leaves_no_clone(origin, tmp_path):
@@ -277,17 +275,26 @@ def test_latest_tag_is_asked_of_the_remote(origin):
         git(origin, "tag", tag)
     git(origin, "tag", "-a", "v1.9.0", "-m", "annotated")
 
-    assert fetch_latest_tag(origin.as_uri()) == "v1.10.0"
+    assert newest_tag(origin.as_uri()) == "v1.10.0"
 
     tagged = PackageConfig(name="pkg", git_url=origin.as_uri(), module_prefixes=["Pkg"])
     assert package_ref(tagged) == "v1.10.0"
+
+
+def test_tags_that_are_no_versions_are_ordered_by_their_numbers(tmp_path):
+    """A remote lists its tags by name; the newest of them is the last."""
+    origin = make_repository(tmp_path / "nightly", {"A.lean": "def a := 1\n"})
+    for tag in ("nightly-2025-9-30", "nightly-2025-10-2", "nightly-2024-12-31"):
+        git(origin, "tag", tag)
+
+    assert newest_tag(origin.as_uri()) == "nightly-2025-10-2"
 
 
 def test_repository_without_tags_has_no_latest_tag(tmp_path):
     """There is nothing to extract at."""
     bare = make_repository(tmp_path / "bare", {"A.lean": "def a := 1\n"})
     with pytest.raises(RuntimeError, match="No tags"):
-        fetch_latest_tag(bare.as_uri())
+        newest_tag(bare.as_uri())
 
 
 def test_one_failure_does_not_stop_the_other_packages(origin, tmp_path):
@@ -302,6 +309,8 @@ def test_one_failure_does_not_stop_the_other_packages(origin, tmp_path):
             name="other", git_url=other.as_uri(), module_prefixes=[], git_ref="main"
         ),
     ]
+
+    configs = [dataclasses.replace(config, curated=False) for config in configs]
 
     report = fetch_sources(configs, lean_root)
 
@@ -322,17 +331,15 @@ def test_no_package_fetched_is_an_error(tmp_path):
     assert fetch_sources([], tmp_path / "lean").fetched == ()
 
 
-def test_uncurated_package_needs_leave_to_be_read_from_this_machine(
-    origin, tmp_path, settings
-):
-    """A repository of this machine is fetched only when the flag is given."""
-    settings.allow_file_urls = False
-    with pytest.raises(GitError):
-        fetch_package_sources(_found(origin), tmp_path / "lean")
+def test_uncurated_package_reaches_this_machine_only_by_its_own_address(origin):
+    """One whose entry names a host cannot be sent to a local repository."""
+    local = _found(origin)
+    remote = dataclasses.replace(local, git_url="https://github.com/owner/found")
 
-    settings.allow_file_urls = True
-    directory = fetch_package_sources(_found(origin), tmp_path / "lean")
-    assert (directory / "Pkg" / "A.lean").exists()
+    assert fetch.git_policy(local).allow_file_urls
+    assert not fetch.git_policy(remote).allow_file_urls
+    assert fetch.git_policy(local).isolated and fetch.git_policy(remote).isolated
+    assert not fetch.git_policy(dataclasses.replace(remote, curated=True)).isolated
 
 
 def test_links_of_an_uncurated_package_are_checked_out_as_files(

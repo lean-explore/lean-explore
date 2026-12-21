@@ -23,6 +23,7 @@ from lean_explore.extract.docgen.build import (
 )
 from lean_explore.extract.packages.config import ExtractionMethod
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
+from lean_explore.extract.source.fetch import FetchReport
 
 SQLITE_TOOLCHAIN = "leanprover/lean4:v4.29.0-rc2"
 LEGACY_TOOLCHAIN = "leanprover/lean4:v4.29.0-rc1"
@@ -281,8 +282,11 @@ class TestRunDocGen4:
         monkeypatch.setattr(
             build,
             "fetch_sources",
-            lambda configs, root: recorded_run.append(
-                ("fetch", [config.name for config in configs], root)
+            lambda configs, root: (
+                recorded_run.append(
+                    ("fetch", [config.name for config in configs], root)
+                )
+                or FetchReport(fetched=("flt",))
             ),
         )
 

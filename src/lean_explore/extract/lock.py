@@ -18,6 +18,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from lean_explore.extract.source.child_processes import children_end_with_the_run
+
 logger = logging.getLogger(__name__)
 
 LOCK_FILENAME = ".lock"
@@ -34,13 +36,17 @@ class ExtractionBusyError(RuntimeError):
 @contextmanager
 def _directory_lock(
     directory: Path, exclusive: bool, busy: str, filename: str = LOCK_FILENAME
-) -> Iterator[None]:
-    """Hold a lock on a file in a directory; fail at once if it is taken."""
+) -> Iterator[int | None]:
+    """Hold a lock on a file in a directory; fail at once if it is taken.
+
+    Yields:
+        The descriptor of the locked file, if there are file locks.
+    """
     try:
         import fcntl
     except ImportError:  # pragma: no cover - not a POSIX system
         logger.warning("File locks are unavailable; running without one")
-        yield
+        yield None
         return
     mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
     with open(directory / filename, "a") as handle:
@@ -48,7 +54,7 @@ def _directory_lock(
             fcntl.flock(handle, mode | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ExtractionBusyError(busy) from error
-        yield
+        yield handle.fileno()
 
 
 @contextmanager
@@ -101,6 +107,9 @@ def embeddings_lock(extraction_path: Path) -> Iterator[None]:
 def sources_lock(lean_root: Path) -> Iterator[None]:
     """Hold the package sources while they are fetched or parsed.
 
+    The programs that work on them end with the block, also when a signal
+    ends the run, and keep the lock for as long as they last.
+
     Args:
         lean_root: Root directory containing the package workspaces; it is
             created if it does not exist.
@@ -116,5 +125,8 @@ def sources_lock(lean_root: Path) -> Iterator[None]:
         f"Another run is fetching or parsing the sources under {lean_root}; "
         "wait for it to finish or stop it first"
     )
-    with _directory_lock(lean_root, True, busy):
+    with (
+        _directory_lock(lean_root, True, busy) as descriptor,
+        children_end_with_the_run(descriptor),
+    ):
         yield

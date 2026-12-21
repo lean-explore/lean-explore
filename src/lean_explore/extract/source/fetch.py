@@ -7,46 +7,50 @@ needed.
 
 Every git command runs under the policy of its package (see
 :mod:`lean_explore.extract.source.git`). A package that the operator named
-is fetched as git fetches by default, over ``https`` or from this machine. A
-package that a tool found is fetched over ``https`` alone, without
-redirects, and its symbolic links are checked out as plain files; what it
-may put on disk is bounded by ``FETCH_SETTINGS``.
+is fetched as the user who runs the extraction would fetch it, with the
+machine's git configuration. A package that a tool found is fetched without
+it, over ``https`` alone and without redirects, and its symbolic links are
+checked out as plain files; what it may put on disk is bounded by
+``FETCH_SETTINGS``.
 
-A new clone is made beside its place and moved there once it is complete, so
-a fetch that fails leaves no half clone behind. Fetching several packages
-(``fetch_sources``) keeps going when one of them fails and says which did.
+How a clone is made and moved is in :mod:`lean_explore.extract.source.checkout`.
+Fetching several packages (``fetch_sources``) keeps going when one of them
+fails and says which did. It is an error only when a curated package is then
+left without a checkout that can be read.
 """
 
 import json
 import logging
 import os
-import re
-import shutil
-from collections.abc import Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from lean_explore.extract.packages.config import PackageConfig, VersionStrategy
-from lean_explore.extract.packages.github import _select_latest_tag
-from lean_explore.extract.source.commit import checked_out_commit, read_commit
-from lean_explore.extract.source.git import (
-    TRUSTED,
-    GitError,
-    GitPolicy,
-    SizeLimit,
-    git_lines,
-    run_git,
+from lean_explore.extract.packages.github import select_latest_tag, semver_key
+from lean_explore.extract.source.checkout import (
+    TreeLimits,
+    checkout_problem,
+    checkout_sources,
 )
+from lean_explore.extract.source.child_processes import children_end_with_the_run
+from lean_explore.extract.source.commit import read_commit
+from lean_explore.extract.source.git import TRUSTED, GitPolicy, run_git
 
 logger = logging.getLogger(__name__)
 
-_COMMIT_HASH = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 _MEGABYTE = 1024 * 1024
 
-FETCH_REPORT_FILENAME = "fetch-report.json"
-"""File under the workspaces root that says how the last fetch of each went."""
+_POLL_SECONDS = 0.5
+"""How often a fetch of several packages looks whether the run is to end."""
+
+FETCH_REPORT_FILENAME = ".fetch-report.json"
+"""File under the workspaces root that says how the last fetch of each went.
+
+The root also holds a directory for each package, named after it. No package
+name begins with a dot, so none can take the file's place.
+"""
 
 
 @dataclass
@@ -60,16 +64,14 @@ class FetchSettings:
     either is under 1 MiB.
 
     Attributes:
-        allow_file_urls: Let a package that nobody curated be fetched from a
-            repository of this machine.
         timeout_seconds: How long one git command may run.
-        max_repository_megabytes: Size a clone, with its checkout, may have.
+        max_repository_megabytes: Size the files of a commit may have in all,
+            and a download of it.
         max_files: Files a commit may hold.
         max_lean_file_megabytes: Size one ``.lean`` file may have.
         parallel: Packages fetched at once.
     """
 
-    allow_file_urls: bool = False
     timeout_seconds: float = 3600.0
     max_repository_megabytes: int = 4096
     max_files: int = 100_000
@@ -79,15 +81,6 @@ class FetchSettings:
 
 FETCH_SETTINGS = FetchSettings()
 """The settings in effect, changed in place for the rest of the process."""
-
-
-@dataclass(frozen=True)
-class TreeLimits:
-    """Bounds on the commit a clone is moved to, all in bytes or files."""
-
-    max_bytes: int
-    max_files: int
-    max_lean_file_bytes: int
 
 
 @dataclass(frozen=True)
@@ -130,13 +123,14 @@ def git_policy(package_config: PackageConfig) -> GitPolicy:
     timeout = FETCH_SETTINGS.timeout_seconds
     if package_config.curated:
         return replace(TRUSTED, timeout_seconds=timeout)
-    return GitPolicy(
-        allow_file_urls=FETCH_SETTINGS.allow_file_urls, timeout_seconds=timeout
-    )
+    # Whether a found package may name a repository of this machine is decided
+    # where its entry is read; one that names none never reaches any.
+    local = package_config.git_url.startswith("file://")
+    return GitPolicy(allow_file_urls=local, timeout_seconds=timeout)
 
 
 def tree_limits(package_config: PackageConfig) -> TreeLimits | None:
-    """Return the bounds on a package's clone; none for a curated package."""
+    """Return the bounds on what is fetched; none for a curated package."""
     if package_config.curated:
         return None
     return TreeLimits(
@@ -144,142 +138,6 @@ def tree_limits(package_config: PackageConfig) -> TreeLimits | None:
         max_files=FETCH_SETTINGS.max_files,
         max_lean_file_bytes=FETCH_SETTINGS.max_lean_file_megabytes * _MEGABYTE,
     )
-
-
-def _check_tree(directory: Path, revision: str, limits: TreeLimits) -> None:
-    """Refuse a commit that holds more than the limits allow.
-
-    The commit is listed, not checked out, and the listing is left as soon
-    as a limit is passed, so a small download that unpacks into millions of
-    files is refused before any of them is written.
-
-    Raises:
-        GitError: If the commit has too many files, a Lean file that is too
-            large, or more bytes in all than a clone may have.
-    """
-    listing = git_lines(["ls-tree", "-r", "-l", "--full-tree", revision], directory)
-    with closing(listing):
-        _check_listing(listing, limits)
-
-
-def _check_listing(listing: Iterator[str], limits: TreeLimits) -> None:
-    """Add up a listing of ``git ls-tree -r -l`` and stop at a limit.
-
-    Raises:
-        GitError: If a limit is passed.
-    """
-    files = total = 0
-    for line in listing:
-        files += 1
-        if files > limits.max_files:
-            raise GitError(f"the commit holds more than {limits.max_files} files")
-        entry, _, path = line.partition("\t")
-        size = entry.split()[-1]
-        if not size.isdigit():
-            continue  # A submodule, which is not fetched.
-        total += int(size)
-        is_lean = path.strip('"').endswith(".lean")
-        if is_lean and int(size) > limits.max_lean_file_bytes:
-            raise GitError(f"{path} is larger than {limits.max_lean_file_bytes} bytes")
-        if total > limits.max_bytes:
-            raise GitError(f"the commit holds more than {limits.max_bytes} bytes")
-
-
-def _move_to_fetched(
-    directory: Path, git_ref: str, policy: GitPolicy, limits: TreeLimits | None
-) -> None:
-    """Fetch a ref into a clone and check it out, within the limits."""
-    size_limit = SizeLimit(directory, limits.max_bytes) if limits else None
-    run_git(
-        ["fetch", "--depth", "1", "--no-tags", "--", "origin", git_ref],
-        directory,
-        policy,
-        size_limit,
-    )
-    if limits:
-        _check_tree(directory, "FETCH_HEAD", limits)
-    run_git(["checkout", "--force", "--detach", "FETCH_HEAD"], directory, policy)
-
-
-def _clone(
-    git_url: str,
-    git_ref: str,
-    directory: Path,
-    policy: GitPolicy,
-    limits: TreeLimits | None,
-) -> None:
-    """Make a new clone at a ref in a directory that does not exist yet."""
-    if _COMMIT_HASH.fullmatch(git_ref):
-        # ``clone --branch`` takes a branch or a tag; a commit is fetched
-        # into an empty repository instead.
-        directory.mkdir(parents=True)
-        run_git(["init", "--quiet"], directory, policy)
-        run_git(["config", "remote.origin.url", git_url], directory, policy)
-        _move_to_fetched(directory, git_ref.lower(), policy, limits)
-        return
-    size_limit = SizeLimit(directory, limits.max_bytes) if limits else None
-    options = ["--depth", "1", "--no-tags", "--no-checkout", "--branch", git_ref]
-    run_git(
-        ["clone", *options, "--", git_url, str(directory)], None, policy, size_limit
-    )
-    if limits:
-        _check_tree(directory, "HEAD", limits)
-    run_git(["checkout", "--force", "HEAD"], directory, policy)
-
-
-def _remove_partial_packs(directory: Path) -> None:
-    """Remove what a fetch that was stopped left in a clone's object store."""
-    for leftover in (directory / ".git" / "objects" / "pack").glob("tmp_*"):
-        leftover.unlink(missing_ok=True)
-
-
-def checkout_sources(
-    git_url: str,
-    git_ref: str,
-    directory: Path,
-    policy: GitPolicy = TRUSTED,
-    limits: TreeLimits | None = None,
-) -> None:
-    """Clone a repository at a ref, or move an existing clone to that ref.
-
-    A new clone is made in a directory beside ``directory`` and moved into
-    place when it is complete. A directory left without a commit by an
-    earlier failure counts as no clone and is replaced.
-
-    Args:
-        git_url: Repository URL or path.
-        git_ref: Branch, tag or full commit hash to check out.
-        directory: Clone directory.
-        policy: What git may do for this repository.
-        limits: Bounds on the commit and on the clone; None for no bound.
-
-    Raises:
-        ValueError: If the ref or the address would be read by git as an
-            option.
-        GitError: If git fails, or the repository passes a limit. A clone
-            that existed is then still at the commit it was at.
-    """
-    if git_ref.startswith("-") or git_url.startswith("-"):
-        raise ValueError(f"Refusing to pass {git_ref!r} of {git_url!r} to git")
-    if checked_out_commit(directory) is not None:
-        # From the configured address, not the clone's remote: a package
-        # that moved to another repository is fetched from the new one.
-        run_git(["config", "remote.origin.url", git_url], directory, policy)
-        try:
-            _move_to_fetched(directory, git_ref, policy, limits)
-        except GitError:
-            _remove_partial_packs(directory)
-            raise
-        return
-    partial = directory.with_name(f"{directory.name}.partial")
-    shutil.rmtree(partial, ignore_errors=True)
-    partial.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        _clone(git_url, git_ref, partial, policy, limits)
-        shutil.rmtree(directory, ignore_errors=True)
-        os.replace(partial, directory)
-    finally:
-        shutil.rmtree(partial, ignore_errors=True)
 
 
 def default_branch(git_url: str, policy: GitPolicy = TRUSTED) -> str:
@@ -302,7 +160,12 @@ def default_branch(git_url: str, policy: GitPolicy = TRUSTED) -> str:
     raise RuntimeError(f"Could not find the default branch of {git_url}")
 
 
-def fetch_latest_tag(git_url: str, policy: GitPolicy = TRUSTED) -> str:
+def _tag_order(tag: str) -> tuple[list[int], str]:
+    """Order tags by the numbers in them, and by name where those agree."""
+    return semver_key(tag), tag
+
+
+def newest_tag(git_url: str, policy: GitPolicy = TRUSTED) -> str:
     """Return a repository's newest release tag, as the remote lists its tags.
 
     The remote is asked over the git protocol, which needs no account and
@@ -313,8 +176,8 @@ def fetch_latest_tag(git_url: str, policy: GitPolicy = TRUSTED) -> str:
         policy: What git may do for this repository.
 
     Returns:
-        The newest tag that looks like a version, or the first tag listed
-        if none does.
+        The newest tag that looks like a version, or, if none does, the tag
+        with the highest numbers in it.
 
     Raises:
         RuntimeError: If the repository has no tags.
@@ -327,7 +190,8 @@ def fetch_latest_tag(git_url: str, policy: GitPolicy = TRUSTED) -> str:
     ]
     if not tags:
         raise RuntimeError(f"No tags found for {git_url}")
-    return _select_latest_tag(tags)
+    # A remote lists its tags by name, so ``nightly-1`` before ``nightly-2``.
+    return select_latest_tag(sorted(tags, key=_tag_order, reverse=True))
 
 
 def package_ref(package_config: PackageConfig) -> str:
@@ -348,7 +212,7 @@ def package_ref(package_config: PackageConfig) -> str:
     policy = git_policy(package_config)
     if package_config.version_strategy is VersionStrategy.LATEST:
         return default_branch(package_config.git_url, policy)
-    return fetch_latest_tag(package_config.git_url, policy)
+    return newest_tag(package_config.git_url, policy)
 
 
 def fetch_package_sources(package_config: PackageConfig, lean_root: Path) -> Path:
@@ -400,6 +264,34 @@ def write_fetch_report(lean_root: Path, report: FetchReport) -> None:
     os.replace(partial, path)
 
 
+def _require_curated_checkouts(
+    package_configs: Sequence[PackageConfig], failed: dict[str, str], lean_root: Path
+) -> None:
+    """Refuse to go on without the sources of a package somebody chose.
+
+    What was read from the other packages would pass for the whole index.
+
+    Raises:
+        RuntimeError: If a curated package could not be fetched and has no
+            whole checkout from an earlier run.
+    """
+    missing = [
+        config.name
+        for config in package_configs
+        if config.curated
+        and config.name in failed
+        and checkout_problem(
+            source_directory(lean_root, config.name), git_policy(config)
+        )
+    ]
+    if missing:
+        reasons = "; ".join(f"{name}: {failed[name]}" for name in missing)
+        raise RuntimeError(
+            f"Could not fetch {', '.join(missing)}, and there is no earlier "
+            f"checkout to read instead ({reasons})"
+        )
+
+
 def fetch_sources(
     package_configs: Sequence[PackageConfig], lean_root: Path
 ) -> FetchReport:
@@ -418,15 +310,20 @@ def fetch_sources(
 
     Raises:
         RuntimeError: If packages were given and none could be fetched, as
-            when there is no network.
+            when there is no network, or if a curated package could not be
+            fetched and has no checkout to read instead.
     """
     workers = max(1, FETCH_SETTINGS.parallel)
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        outcomes = list(
-            pool.map(
-                lambda config: _fetch_or_explain(config, lean_root), package_configs
-            )
-        )
+    with children_end_with_the_run(), ThreadPoolExecutor(workers) as pool:
+        fetches = [
+            pool.submit(_fetch_or_explain, config, lean_root)
+            for config in package_configs
+        ]
+        # A signal can reach the process in any thread, and is handled in this
+        # one, which does not notice it while it waits without an end.
+        while wait(fetches, timeout=_POLL_SECONDS).not_done:
+            pass
+    outcomes = [fetch.result() for fetch in fetches]
     failed = {
         config.name: outcome
         for config, outcome in zip(package_configs, outcomes, strict=True)
@@ -444,4 +341,5 @@ def fetch_sources(
         )
     if package_configs and not fetched:
         raise RuntimeError("No package could be fetched; see the errors above")
+    _require_curated_checkouts(package_configs, failed, lean_root)
     return report

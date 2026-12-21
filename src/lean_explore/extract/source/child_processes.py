@@ -1,0 +1,142 @@
+"""Run the programs an extraction starts so that none outlives it.
+
+Fetching and parsing start other programs, which work on the package sources
+that the run holds a lock on. A program that went on after the run had ended
+could change a clone that the next run is reading, so:
+
+- Each program is started through ``child_process``, in a process group of
+  its own, and is stopped with everything it started when the block that uses
+  it is left, however that happens.
+- While ``children_end_with_the_run`` is in effect, a signal that ends the
+  run stops the programs first.
+- Each program inherits the lock's file. A run that is killed outright cannot
+  stop anything, but the lock is then held until its last program has ended.
+
+A program is asked to stop with ``SIGTERM``, on which git removes its lock
+files, and is killed if it has not after ``GRACE_SECONDS``.
+"""
+
+import os
+import signal
+import subprocess
+import threading
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from types import FrameType
+from typing import Any, NoReturn
+
+GRACE_SECONDS = 5.0
+"""How long a program may take to stop when asked to, before it is killed."""
+
+_ENDING_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
+
+_guard = threading.RLock()
+_running: set[subprocess.Popen] = set()
+_inherited: set[int] = set()
+_ending = threading.Event()
+
+
+class RunEndingError(RuntimeError):
+    """A program was not started, because a signal is ending the run."""
+
+
+def _signal_group(process: subprocess.Popen, number: int) -> None:
+    """Send a signal to a program and to everything it started."""
+    try:
+        os.killpg(process.pid, number)
+    except (ProcessLookupError, PermissionError):
+        # The group is gone, or holds only processes that have ended and
+        # are waiting to be collected, which some systems refuse to signal.
+        process.send_signal(number)
+
+
+def stop(process: subprocess.Popen) -> None:
+    """End a program with everything it started, and wait until it has.
+
+    Args:
+        process: A program that ``child_process`` started.
+    """
+    _signal_group(process, signal.SIGTERM)
+    try:
+        process.wait(GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+    # Also when it has ended: what it started may not have.
+    _signal_group(process, signal.SIGKILL)
+    process.wait()
+
+
+@contextmanager
+def child_process(command: Sequence[str], **options: Any) -> Iterator[subprocess.Popen]:
+    """Start a program and stop it when the block is left.
+
+    Args:
+        command: The program and its arguments.
+        **options: Further arguments of ``subprocess.Popen``.
+
+    Yields:
+        The started program.
+
+    Raises:
+        RunEndingError: If the run is being ended by a signal.
+    """
+    with _guard:
+        if _ending.is_set():
+            raise RunEndingError("the run is being stopped")
+        process = subprocess.Popen(
+            command, start_new_session=True, pass_fds=tuple(_inherited), **options
+        )
+        _running.add(process)
+    try:
+        yield process
+    finally:
+        if process.poll() is None:
+            stop(process)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
+        _running.discard(process)
+
+
+def _end_run(number: int, frame: FrameType | None) -> NoReturn:
+    """Handle a signal that ends the run: stop every program, then leave."""
+    _ending.set()
+    with _guard:
+        running = list(_running)
+    for process in running:
+        _signal_group(process, signal.SIGTERM)
+    for process in running:
+        stop(process)
+    if number == signal.SIGINT:
+        raise KeyboardInterrupt
+    raise SystemExit(128 + number)
+
+
+@contextmanager
+def children_end_with_the_run(lock_descriptor: int | None = None) -> Iterator[None]:
+    """Make sure that programs started in the block do not outlive the run.
+
+    Args:
+        lock_descriptor: Descriptor of the file whose lock says that the run
+            is using what the programs work on; None if there is no lock.
+
+    Yields:
+        Nothing. Signal handlers can only be set in the main thread, so in
+        another one the programs do no more than inherit the lock.
+    """
+    previous: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for name in _ENDING_SIGNALS:
+            number = getattr(signal, name, None)
+            # One that is ignored, as under nohup, stays ignored.
+            if number and signal.getsignal(number) is not signal.SIG_IGN:
+                previous[number] = signal.signal(number, _end_run) or signal.SIG_DFL
+    if lock_descriptor is not None:
+        _inherited.add(lock_descriptor)
+    try:
+        yield
+    finally:
+        _inherited.discard(lock_descriptor)  # type: ignore[arg-type]
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        _ending.clear()
