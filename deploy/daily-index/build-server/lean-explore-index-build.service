@@ -3,7 +3,7 @@ Description=Build and send a new LeanExplore index version
 Wants=network-online.target
 After=network-online.target
 # Tells a person when the run ended without reporting itself: killed, out of
-# memory, or timed out.
+# memory, timed out, or with settings that it could not read.
 OnFailure=lean-explore-index-failure@%n.service
 
 [Service]
@@ -18,6 +18,9 @@ EnvironmentFile=/etc/lean-explore/index-build.env
 # reads the file the last successful discovery wrote.
 #ExecStartPre=-/srv/lean-explore/engine/.venv/bin/python -m your_discovery_module --output /srv/lean-explore/index-build/discovered.json
 ExecStart=/srv/lean-explore/engine/.venv/bin/python -m lean_explore.extract.daily build /etc/lean-explore/index-build.json
+# A failure after a run that succeeded is news again.
+StateDirectory=lean-explore-index
+ExecStartPost=-/bin/rm -f /var/lib/lean-explore-index/%n.told
 # 75 means another run holds the lock.
 SuccessExitStatus=75
 # A night's run takes minutes to a few hours. The first run, which describes

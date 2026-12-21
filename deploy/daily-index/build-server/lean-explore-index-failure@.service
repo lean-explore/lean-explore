@@ -3,6 +3,8 @@ Description=Report that %i failed
 
 [Service]
 Type=oneshot
+# Remembers what was told, so that a timer does not repeat it at every run.
+StateDirectory=lean-explore-index
 User=lean-index
 Environment=LEAN_EXPLORE_INDEX_STAGE=%i
 Environment=LEAN_EXPLORE_INDEX_STATUS=failure
