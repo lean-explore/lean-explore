@@ -19,36 +19,30 @@ and sent to the model several per request (see ``generation``).
 """
 
 import logging
-from collections.abc import Collection, Iterator, Sequence
-from pathlib import Path
+from collections.abc import AsyncIterator, Collection, Sequence
+from contextlib import asynccontextmanager
 
-from sqlalchemy import ColumnElement, and_, case, create_engine, or_, select
+from sqlalchemy import ColumnElement, and_, case, or_, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
-from sqlalchemy.orm import Session
 
-from lean_explore.extract._cache import (
-    chunked,
-    discover_database_files,
-    load_cache_from_databases,
-    split_cache_hits,
-)
+from lean_explore.extract._cache import discover_database_files
 from lean_explore.extract.informalize.generation import (
-    CacheKey,
     InformalizationCache,
     InformalizationResult,
     InformalizationRun,
     Target,
     process_groups,
-    store_informalizations,
 )
 from lean_explore.extract.informalize.grouping import plan_groups
+from lean_explore.extract.informalize.reuse import (
+    apply_cache_to_targets,
+    load_informalization_cache,
+)
 from lean_explore.extract.informalize.targets import (
     DECLARATION_COLUMNS,
     DeclarationRow,
-    has_table,
     load_targets,
 )
-from lean_explore.extract.informalize.terms import parse_dependencies
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.models import (
     Declaration,
@@ -180,103 +174,6 @@ async def _get_rows_to_process(
     return [tuple(row) for row in result]  # type: ignore[misc]
 
 
-# --- Cross-Database Cache Loading ---
-
-
-def _read_cached_informalizations(db_path: Path) -> Iterator[tuple[CacheKey, str]]:
-    """Yield informalization cache entries stored in one database.
-
-    Args:
-        db_path: Path to a lean_explore.db file.
-
-    Yields:
-        (cache key, informalization) for each declaration that was described
-        with a recorded fingerprint. The key holds the declarations the
-        stored row refers to, which are those the description was made for.
-        A database written before fingerprints were recorded yields nothing.
-    """
-    engine = create_engine(f"sqlite:///{db_path}")
-    try:
-        with Session(engine) as session:
-            if not has_table(session.connection(), InformalizationInput.__tablename__):
-                return
-            statement = select(
-                Declaration.name,
-                InformalizationInput.fingerprint,
-                Declaration.dependencies,
-                Declaration.informalization,
-            ).join(InformalizationInput, InformalizationInput.name == Declaration.name)
-            for name, fingerprint, dependencies, text in session.execute(statement):
-                if text is not None:
-                    references = tuple(parse_dependencies(dependencies))
-                    yield (name, fingerprint, references), text
-    finally:
-        engine.dispose()
-
-
-def _load_cache_from_databases(database_files: list[Path]) -> InformalizationCache:
-    """Load informalizations from all discovered databases.
-
-    Args:
-        database_files: List of database file paths to scan
-
-    Returns:
-        Dictionary mapping each cache key to its informalization
-    """
-    return load_cache_from_databases(
-        database_files, _read_cached_informalizations, "informalizations"
-    )
-
-
-async def _apply_cache_to_targets(
-    session: AsyncSession,
-    targets: list[Target],
-    cache: InformalizationCache,
-    commit_batch_size: int = 1000,
-) -> tuple[int, list[Target]]:
-    """Apply cached informalizations to declarations.
-
-    This is a fast first pass that applies all cache hits before any request
-    is sent, so the log shows how many requests the run needs.
-
-    Args:
-        session: Async database session
-        targets: Declarations to check against the cache
-        cache: Map of cache key to cached informalizations
-        commit_batch_size: Number of updates to batch before committing
-
-    Returns:
-        Tuple of (cache_hits_count, list of targets still needing a request)
-    """
-    hits, remaining = split_cache_hits(targets, cache, key=lambda t: t.cache_key)
-    logger.info(
-        "Cache matching complete: %d hits, %d misses", len(hits), len(remaining)
-    )
-    if not hits:
-        return 0, remaining
-
-    total_batches = (len(hits) + commit_batch_size - 1) // commit_batch_size
-    logger.info(
-        "Applying %d cached informalizations in %d batches...",
-        len(hits),
-        total_batches,
-    )
-    for batch_number, batch in enumerate(chunked(hits, commit_batch_size), 1):
-        await store_informalizations(
-            session,
-            [
-                InformalizationResult(
-                    t.id, t.name, informal, t.fingerprint, t.term_names
-                )
-                for t, informal in batch
-            ],
-        )
-        if batch_number % 10 == 0 or batch_number == total_batches:
-            logger.info("Committed batch %d/%d", batch_number, total_batches)
-
-    return len(hits), remaining
-
-
 # --- Pipeline Phases ---
 
 
@@ -302,7 +199,7 @@ async def _apply_cache_phase(
         the selected packages one after the other.
     """
     logger.info("Phase 1: Applying cached informalizations...")
-    cache_hits, remaining = await _apply_cache_to_targets(
+    cache_hits, remaining = await apply_cache_to_targets(
         session, targets, cache, commit_batch_size
     )
     logger.info(
@@ -367,6 +264,40 @@ async def _load_targets(
         logger.info("No declarations to process")
         return []
     return await load_targets(session, rows)
+
+
+@asynccontextmanager
+async def _generator_for_run(
+    generator: TextGenerator | None,
+    provider: str,
+    model: str | None,
+    reasoning_effort: str | None,
+) -> AsyncIterator[TextGenerator]:
+    """Yield the model of a run, creating it unless the caller passed one.
+
+    A provider that keeps a server running is stopped when the block ends if
+    it was created here; one passed in belongs to the caller.
+
+    Args:
+        generator: The caller's model, or None to create one.
+        provider: Model provider to create one for.
+        model: Model to use; None selects the provider's default.
+        reasoning_effort: Reasoning effort to request; None selects the
+            provider's default.
+
+    Raises:
+        ValueError: If the provider is unknown.
+        RuntimeError: If the provider cannot be set up.
+    """
+    own = generator is None
+    if generator is None:
+        generator = create_text_generator(provider, model, reasoning_effort)
+    try:
+        yield generator
+    finally:
+        close = getattr(generator, "close", None)
+        if own and close is not None:
+            await close()
 
 
 # --- Public API ---
@@ -435,7 +366,7 @@ async def informalize_declarations(
 
     ranks = _package_ranks(packages)
     logger.info("Discovering existing databases for cache...")
-    cache = _load_cache_from_databases(discover_database_files())
+    cache = load_informalization_cache(discover_database_files())
 
     async with AsyncSession(search_db_engine, expire_on_commit=False) as session:
         targets = await _load_targets(session, limit, ranks)
@@ -449,21 +380,14 @@ async def informalize_declarations(
         if max_generated is not None and len(remaining) > max_generated:
             raise InformalizationBudgetError(len(remaining), max_generated)
         if remaining:
-            own = generator is None
-            if generator is None:
-                generator = create_text_generator(provider, model, reasoning_effort)
-            try:
+            async with _generator_for_run(
+                generator, provider, model, reasoning_effort
+            ) as run_generator:
                 await _generate_phase(
                     session,
                     remaining,
-                    generator,
+                    run_generator,
                     group_size=group_size,
                     max_concurrent=max_concurrent,
                     commit_batch_size=commit_batch_size,
                 )
-            finally:
-                # A provider that keeps a server running is stopped here; one
-                # passed in belongs to the caller.
-                close = getattr(generator, "close", None)
-                if own and close is not None:
-                    await close()

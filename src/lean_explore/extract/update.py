@@ -334,6 +334,36 @@ def _parse(lean_root: Path, refused: dict[str, str]) -> list[Declaration]:
     return extract_all_packages(lean_root, wanted)
 
 
+def _remove_outdated_indices(index_directory: Path, summary: UpdateSummary) -> None:
+    """Remove the search indices that an update leaves out of date."""
+    if summary.outdates_indices:
+        remove_search_indices(index_directory)
+    elif summary.outdates_text_index:
+        remove_text_index(index_directory)
+
+
+def _remove_clones_and_report(
+    lean_root: Path, summary: UpdateSummary, prune: Prune
+) -> None:
+    """Deal with unregistered clones after a committed update, and log it.
+
+    Clones are deleted only when pruning is on, no declaration of an
+    unregistered package was kept and every registry file could be read.
+    """
+    permitted = prune.enabled and not summary.orphaned and not UNREAD_REGISTRY_FILES
+    remove_unregistered_clones(lean_root, remove=permitted)
+    logger.info(
+        "Update: %d added, %d changed, %d removed, %d pruned, %d descriptions "
+        "cleared, %d packages left out",
+        summary.added,
+        summary.changed,
+        summary.removed,
+        summary.pruned,
+        summary.stale,
+        len(summary.refused),
+    )
+
+
 async def update_declarations(
     engine: AsyncEngine,
     lean_root: Path = Path("lean"),
@@ -392,20 +422,6 @@ async def update_declarations(
         if before_commit is not None:
             await before_commit(session)
         if index_directory is not None:
-            if summary.outdates_indices:
-                remove_search_indices(index_directory)
-            elif summary.outdates_text_index:
-                remove_text_index(index_directory)
-    permitted = prune.enabled and not summary.orphaned and not UNREAD_REGISTRY_FILES
-    remove_unregistered_clones(lean_root, remove=permitted)
-    logger.info(
-        "Update: %d added, %d changed, %d removed, %d pruned, %d descriptions "
-        "cleared, %d packages left out",
-        summary.added,
-        summary.changed,
-        summary.removed,
-        summary.pruned,
-        summary.stale,
-        len(summary.refused),
-    )
+            _remove_outdated_indices(index_directory, summary)
+    _remove_clones_and_report(lean_root, summary, prune)
     return summary
