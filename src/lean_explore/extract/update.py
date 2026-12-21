@@ -364,6 +364,29 @@ def _remove_clones_and_report(
     )
 
 
+async def _compare_versions(
+    engine: AsyncEngine, versions: dict[str, str], prune: Prune
+) -> tuple[dict[str, str], bool, bool]:
+    """Compare what the database records with the fetched packages.
+
+    Args:
+        engine: SQLAlchemy async engine of the extraction database.
+        versions: The versions of the fetched sources.
+        prune: Whether unregistered packages are to be removed.
+
+    Returns:
+        The stored state, whether every package is at its recorded commit,
+        and whether there is nothing at all for an update to do.
+    """
+    async with AsyncSession(engine) as session:
+        state = await stored_state(session)
+    recorded = {key: value for key, value in state.items() if key != NEXT_ID_KEY}
+    unmoved = all_versioned(versions) and commits(recorded) == commits(versions)
+    prunable = prune.enabled and await unregistered_count(engine)
+    current = unmoved and recorded == versions and not prunable
+    return state, unmoved, current
+
+
 async def update_declarations(
     engine: AsyncEngine,
     lean_root: Path = Path("lean"),
@@ -400,12 +423,8 @@ async def update_declarations(
             plainly incomplete.
     """
     versions = current_versions(lean_root)
-    async with AsyncSession(engine) as session:
-        state = await stored_state(session)
-    recorded = {key: value for key, value in state.items() if key != NEXT_ID_KEY}
-    unmoved = all_versioned(versions) and commits(recorded) == commits(versions)
-    prunable = prune.enabled and await unregistered_count(engine)
-    if unmoved and recorded == versions and not prunable:
+    state, unmoved, current = await _compare_versions(engine, versions, prune)
+    if current:
         logger.info("Every package is at its recorded commit; nothing to update")
         return UpdateSummary(skipped=True)
 
