@@ -34,7 +34,7 @@ async def test_unchanged_declarations_keep_everything(tmp_path, previous_runs, s
     summary = await update_declarations(engine)
 
     after = await load_by_name(engine)
-    assert summary == update.UpdateSummary()
+    assert summary == update.UpdateSummary(parsed=True)
     assert {name: row.id for name, row in after.items()} == {
         name: row.id for name, row in before.items()
     }
