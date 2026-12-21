@@ -68,7 +68,7 @@ from lean_explore.extract.packages.registry_file import (
 from lean_explore.extract.packages.workspace import get_extraction_order
 from lean_explore.extract.prune import Prune
 from lean_explore.extract.resolve import database_url_for, require_openrouter_key
-from lean_explore.extract.source.fetch import FETCH_SETTINGS, fetch_sources
+from lean_explore.extract.source.fetch import fetch_sources
 from lean_explore.extract.update import update_declarations
 from lean_explore.extract.versions import PROMPT_KEY, current_versions
 from lean_explore.models import create_schema
@@ -127,7 +127,8 @@ class _Run:
     Attributes:
         started: When the run started; the version is named after it.
         described: What the description step did.
-        details: Packages that could not be fetched or were left out.
+        details: Packages that could not be fetched, were left out, or
+            had more declarations than were taken.
     """
 
     started: datetime
@@ -142,10 +143,17 @@ class _Run:
             for name, reason in self.details["not_fetched"].items()
         }
         for name, reason in self.details["left_out"].items():
-            found[f"left out {name}"] = f"Package {name} was left out: {reason}"
+            found[f"left out {name}"] = (
+                f"Package {name} was left out and keeps the declarations it "
+                f"had: {reason}"
+            )
+        for name, reason in self.details["limited"].items():
+            found[f"limited {name}"] = f"Package {name} was not taken whole: {reason}"
         for path in UNREAD_REGISTRY_FILES:
             if Path(path).exists():
-                found[f"registry {path}"] = f"Registry file {path} cannot be read"
+                found[f"registry {path}"] = (
+                    f"Registry file {path} cannot be read in full"
+                )
         if self.described.failure:
             found["descriptions"] = (
                 f"The model did not describe everything: {self.described.failure}"
@@ -165,15 +173,29 @@ async def _refresh_declarations(
     may send, or clear a description that the run may not replace.
     """
     check = limit_check(settings.informalize, run.started.date())
-    prune = Prune(settings.prune_removed, settings.prune_max_fraction)
+    prune = Prune(
+        settings.prune_removed,
+        settings.prune_max_fraction,
+        settings.prune_after_days,
+    )
     with sources_lock(layout.lean_root):
         configurations = [PACKAGE_REGISTRY[name] for name in get_extraction_order()]
         report = fetch_sources(configurations, layout.lean_root)
         summary = await update_declarations(
             engine, layout.lean_root, prune=prune, before_commit=check
         )
+    state = load_state(layout.state_file)
+    if summary.parsed:
+        state = replace(
+            state, left_out=dict(summary.refused), limited=dict(summary.limited)
+        )
+        save_state(layout.state_file, state)
+    # A run that parses nothing leaves these packages as the last parse did.
     run.details["not_fetched"] = dict(report.failed)
-    run.details["left_out"] = dict(summary.refused)
+    for key, reasons in (("left_out", state.left_out), ("limited", state.limited)):
+        run.details[key] = {
+            name: reason for name, reason in reasons.items() if name in PACKAGE_REGISTRY
+        }
 
 
 async def bring_up_to_date(
@@ -290,7 +312,7 @@ def _make_version(
         version=version,
         previous_version=state.version,
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        packages=manifest_packages(packages, sources),
+        packages=manifest_packages(packages, sources, run.details["left_out"]),
         counts=counts,
         details={
             "prompt_version": sources.get(PROMPT_KEY),
@@ -336,6 +358,10 @@ async def run_build(settings: BuildSettings, options: BuildOptions) -> BuildResu
     Raises:
         ExtractionBusyError: If another build run is in progress.
         RegistryError: If the first registry file is malformed.
+        RuntimeError: If no package could be fetched, or a curated one could
+            not and has no whole checkout of an earlier run.
+        UpdateRefusedError: If the checkout of a curated package cannot be
+            trusted; the working database is as it was.
         InformalizationBudgetError: If more declarations need a description
             than the settings allow; nothing is sent to the model and no
             version is made.
@@ -345,20 +371,15 @@ async def run_build(settings: BuildSettings, options: BuildOptions) -> BuildResu
     """
     layout = WorkLayout(settings.work_directory)
     informalize = settings.informalize
-    file_urls = FETCH_SETTINGS.allow_file_urls
     with run_lock(layout.root, "index build"):
-        FETCH_SETTINGS.allow_file_urls = settings.allow_file_urls
-        try:
-            packages = install_registry_files(
-                settings.registries,
-                settings.allow_file_urls,
-                settings.registry_allowed_hosts,
-            )
-            if informalize.enabled and options.generator is None:
-                if informalize.provider == "openrouter":
-                    require_openrouter_key()
-            result = await _build_version(settings, options, packages)
-        finally:
-            FETCH_SETTINGS.allow_file_urls = file_urls
+        packages = install_registry_files(
+            settings.registries,
+            settings.allow_file_urls,
+            settings.registry_allowed_hosts,
+        )
+        if informalize.enabled and options.generator is None:
+            if informalize.provider == "openrouter":
+                require_openrouter_key()
+        result = await _build_version(settings, options, packages)
         send_pending(settings)
         return result

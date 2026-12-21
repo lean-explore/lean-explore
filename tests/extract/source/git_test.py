@@ -9,7 +9,6 @@ import pytest
 from lean_explore.extract.source import git as git_module
 from lean_explore.extract.source.git import (
     TRUSTED,
-    UNTRUSTED,
     GitError,
     GitPolicy,
     SizeLimit,
@@ -28,7 +27,7 @@ def test_environment_carries_no_secrets_and_reads_no_configuration(monkeypatch):
     monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i key")
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
 
-    environment = git_environment()
+    environment = git_environment(GitPolicy())
 
     assert "OPENROUTER_API_KEY" not in environment
     assert "GIT_SSH_COMMAND" not in environment and "HOME" not in environment
@@ -40,25 +39,27 @@ def test_environment_carries_no_secrets_and_reads_no_configuration(monkeypatch):
 
 
 def test_configuration_of_the_machine_is_not_read(tmp_path, monkeypatch):
-    """A setting in the user's configuration has no effect on a command."""
+    """The user's settings count for a named repository alone."""
     home = tmp_path / "home"
     home.mkdir()
     (home / ".gitconfig").write_text("[user]\n\tname = From The Machine\n")
     monkeypatch.setenv("HOME", str(home))
     repository = make_repository(tmp_path / "r", {"A.lean": "def a := 1\n"})
 
-    assert run_git(["config", "--default", "none", "user.name"], repository) == "none"
+    asked = ["config", "--default", "none", "user.name"]
+    assert run_git(asked, repository, GitPolicy()) == "none"
+    assert run_git(asked, repository, TRUSTED) == "From The Machine"
 
 
 def test_options_of_the_untrusted_policy():
     """A repository a tool found gets https alone, no redirects and no links."""
-    options = git_options(UNTRUSTED)
+    options = git_options(GitPolicy())
     settings = dict(option.split("=", 1) for option in options[1::2])
 
     assert options[0::2] == ["-c"] * (len(options) // 2)
     assert settings["protocol.allow"] == "never"
     assert settings["protocol.https.allow"] == "always"
-    assert "protocol.file.allow" not in settings
+    assert settings["protocol.file.allow"] == "never"
     assert settings["http.followRedirects"] == "false"
     assert settings["core.symlinks"] == "false"
     assert settings["core.hooksPath"] == os.devnull
@@ -66,13 +67,19 @@ def test_options_of_the_untrusted_policy():
     assert settings["submodule.recurse"] == "false"
 
 
-def test_trusted_policy_keeps_links_and_reads_this_machine():
-    """A repository the operator named is fetched as git does by default."""
+def test_named_repository_is_fetched_as_the_user_would(monkeypatch):
+    """Proxies, credentials and transports of the machine are left alone."""
+    monkeypatch.setenv("GIT_SSH_COMMAND", "ssh -i key")
+    monkeypatch.setenv("GIT_DIR", "/elsewhere/.git")
     settings = dict(option.split("=", 1) for option in git_options(TRUSTED)[1::2])
+    environment = git_environment(TRUSTED)
 
-    assert settings["protocol.file.allow"] == "always"
-    assert settings["http.followRedirects"] == "initial"
-    assert "core.symlinks" not in settings
+    assert not any(key.startswith(("protocol.", "http.follow")) for key in settings)
+    assert "credential.helper" not in settings and "core.symlinks" not in settings
+    assert settings["core.hooksPath"] == os.devnull
+    assert environment["GIT_SSH_COMMAND"] == "ssh -i key"
+    assert environment["GIT_TERMINAL_PROMPT"] == "0"
+    assert "GIT_CONFIG_GLOBAL" not in environment and "GIT_DIR" not in environment
 
 
 @pytest.mark.parametrize(
@@ -82,7 +89,7 @@ def test_other_transports_are_refused(tmp_path, address):
     """Without leave to read this machine, only https reaches a repository."""
     origin = make_repository(tmp_path / "origin", {"A.lean": "def a := 1\n"})
     with pytest.raises(GitError):
-        run_git(["ls-remote", "--", address.format(path=origin)], policy=UNTRUSTED)
+        run_git(["ls-remote", "--", address.format(path=origin)], policy=GitPolicy())
     allowed = GitPolicy(allow_file_urls=True)
     assert run_git(["ls-remote", "--", origin.as_uri()], policy=allowed)
 
@@ -95,7 +102,7 @@ def test_hooks_of_a_clone_do_not_run(tmp_path):
     hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
     hook.chmod(0o755)
 
-    run_git(["checkout", "--force", "--detach", "HEAD"], repository, UNTRUSTED)
+    run_git(["checkout", "--force", "--detach", "HEAD"], repository, GitPolicy())
 
     assert not marker.exists()
 
@@ -147,10 +154,28 @@ def test_command_that_writes_too_much_is_stopped(tmp_path, monkeypatch):
         "time.sleep(60)\n",
     )
 
-    with pytest.raises(GitError, match="grew past"):
+    with pytest.raises(GitError, match="wrote more than"):
         run_git(["fetch"], size_limit=SizeLimit(target, 100_000))
 
     assert directory_size(target) == 200_000
+
+
+def test_limit_counts_what_the_command_writes(tmp_path, monkeypatch):
+    """A clone that already holds more than the limit can still be fetched into."""
+    target = tmp_path / "clone"
+    target.mkdir()
+    (target / "earlier").write_bytes(b"x" * 200_000)
+    _fake_git(
+        tmp_path,
+        monkeypatch,
+        "import time\n"
+        f"open({str(target / 'pack')!r}, 'wb').write(b'x' * 50_000)\n"
+        "time.sleep(0.5)\n",
+    )
+
+    run_git(["fetch"], size_limit=SizeLimit(target, 100_000))
+
+    assert directory_size(target) == 250_000
 
 
 def test_listing_can_be_left_early(tmp_path, monkeypatch):

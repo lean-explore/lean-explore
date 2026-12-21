@@ -46,14 +46,14 @@ class TestParsing:
     def test_minimal_entry_gets_defaults(self):
         """Optional fields default to a package without filters."""
         package = parse_package(entry())
-        assert package.trusted is False
         assert package.include == () and package.depends_on == ()
         assert package.module_root == ""
 
-    def test_unknown_fields_are_kept(self):
-        """Fields the registry does not know are kept aside."""
-        package = parse_package(entry(description="Graph theory", topics=["graphs"]))
-        assert package.extra == {"description": "Graph theory", "topics": ["graphs"]}
+    def test_fields_that_are_not_read_may_hold_anything(self):
+        """What a tool records for itself neither counts nor refuses an entry."""
+        recorded = {"stars": 3.0, "trusted": "yes", "toolchain": None, "topics": [1]}
+
+        assert parse_package(entry(**recorded)) == parse_package(entry())
 
     @pytest.mark.parametrize(
         "fields",
@@ -71,7 +71,6 @@ class TestParsing:
             {"ref": "main branch"},
             {"ref": ""},
             {"licence": " "},
-            {"trusted": "yes"},
             {"include": ["../outside/**"]},
             {"include": ["/etc/**"]},
             {"include": ["Demo/[z-a].lean"]},
@@ -83,7 +82,9 @@ class TestParsing:
             {"module_prefixes": ["Demo."]},
             {"depends_on": ["../mathlib"]},
             {"depends_on": "mathlib"},
-            {"stars": True},
+            {"max_declarations": 0},
+            {"max_declarations": True},
+            {"max_declarations": "10"},
         ],
     )
     def test_malformed_fields_are_refused(self, fields):

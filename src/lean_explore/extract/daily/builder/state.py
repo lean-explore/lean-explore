@@ -1,7 +1,8 @@
 """Remember what the last build run made, across runs.
 
 The state file records the last version that was built, what its packages
-were read as, and the last version the serving server received. It is
+were read as, the last version the serving server received, and what the
+last parse could not read in full. It is
 written by renaming a finished file over the old one, so a run that fails
 leaves the previous state in place.
 """
@@ -23,11 +24,16 @@ class BuildState:
             name, and the prompt version its descriptions were checked
             against, as ``lean_explore.extract.versions`` reports them.
         sent_version: The last version sent to the serving server.
+        left_out: Why each package that the last parse left out was, by name.
+        limited: Of which packages the last parse did not take every
+            declaration, and how many it left out.
     """
 
     version: str | None = None
     sources: dict[str, str] = field(default_factory=dict)
     sent_version: str | None = None
+    left_out: dict[str, str] = field(default_factory=dict)
+    limited: dict[str, str] = field(default_factory=dict)
 
 
 def load_state(path: Path) -> BuildState:

@@ -2,6 +2,7 @@
 
 import os
 import re
+import signal
 import subprocess
 from pathlib import Path
 
@@ -90,6 +91,6 @@ def test_units_treat_only_quiet_statuses_as_success():
             accepted[unit.stem] = {int(status) for status in found[1].split()}
 
     assert accepted == {
-        "lean-explore-index-build": {LOCKED_EXIT_STATUS},
+        "lean-explore-index-build": {LOCKED_EXIT_STATUS, 128 + signal.SIGTERM},
         "lean-explore-index-publish": {LOCKED_EXIT_STATUS, REPEATED_EXIT_STATUS},
     }

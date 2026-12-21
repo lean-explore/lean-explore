@@ -11,9 +11,11 @@ import pytest
 
 from lean_explore.config import Config
 from lean_explore.extract import update as update_module
+from lean_explore.extract.docgen.parser import Extraction
 from lean_explore.extract.packages.config import PackageConfig
 from lean_explore.extract.packages.registry import (
     PACKAGE_REGISTRY,
+    REGISTRY_FILES,
     UNREAD_REGISTRY_FILES,
 )
 from tests.extract.builders import FakeEmbeddingClient
@@ -41,11 +43,13 @@ def previous_runs(tmp_path, monkeypatch) -> tuple[Path, Path]:
 def registry() -> Iterator[dict[str, PackageConfig]]:
     """Give the package registry to a test that replaces it, and restore it."""
     built_in = dict(PACKAGE_REGISTRY)
+    REGISTRY_FILES.clear()
     UNREAD_REGISTRY_FILES.clear()
     yield PACKAGE_REGISTRY
+    REGISTRY_FILES.clear()
+    UNREAD_REGISTRY_FILES.clear()
     PACKAGE_REGISTRY.clear()
     PACKAGE_REGISTRY.update(built_in)
-    UNREAD_REGISTRY_FILES.clear()
 
 
 @pytest.fixture
@@ -55,10 +59,10 @@ def sources(monkeypatch):
 
     def extract(lean_root):
         found["parses"] += 1
-        return list(found["declarations"])
+        return Extraction(list(found["declarations"]))
 
     monkeypatch.setattr(update_module, "extract_all_packages", extract)
-    monkeypatch.setattr(update_module, "incomplete_checkouts", lambda *_: [])
+    monkeypatch.setattr(update_module, "incomplete_checkouts", lambda *_: {})
     monkeypatch.setattr(
         update_module, "current_versions", lambda root: found["versions"]
     )

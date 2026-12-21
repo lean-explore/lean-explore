@@ -90,7 +90,7 @@ def fetch_lean_toolchain(git_url: str, ref: str = "main") -> str:
         ) from error
 
 
-def _semver_key(tag: str) -> list[int]:
+def semver_key(tag: str) -> list[int]:
     """Sort key comparing tags by every integer they contain.
 
     Known bug (kept for behavior compatibility): the ``rc`` number is just
@@ -100,7 +100,7 @@ def _semver_key(tag: str) -> list[int]:
     return [int(part) for part in re.findall(r"\d+", tag)]
 
 
-def _select_latest_tag(tag_names: list[str]) -> str:
+def select_latest_tag(tag_names: list[str]) -> str:
     """Pick the newest semver-like tag, or the first tag if none look semver.
 
     Args:
@@ -112,7 +112,7 @@ def _select_latest_tag(tag_names: list[str]) -> str:
     semver_tags = [name for name in tag_names if _SEMVER_TAG_PATTERN.match(name)]
     if not semver_tags:
         return tag_names[0]
-    return max(semver_tags, key=_semver_key)
+    return max(semver_tags, key=semver_key)
 
 
 def fetch_latest_tag(git_url: str) -> str:
@@ -144,7 +144,7 @@ def fetch_latest_tag(git_url: str) -> str:
 
     if not tags:
         raise RuntimeError(f"No tags found for {git_url}")
-    return _select_latest_tag([tag["name"] for tag in tags])
+    return select_latest_tag([tag["name"] for tag in tags])
 
 
 def extract_lean_version(toolchain: str) -> str:

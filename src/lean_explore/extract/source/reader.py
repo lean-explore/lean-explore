@@ -129,26 +129,23 @@ def source_link_base(git_url: str, commit: str) -> str:
 
 def package_files(
     source_root: Path,
-    include_module: Callable[[str], bool],
+    include_file: Callable[[str, str], bool],
     repository_root: Path | None = None,
-    include_file: Callable[[str, str], bool] | None = None,
 ) -> list[Path]:
-    """List the package's Lean files whose modules the package includes.
+    """List the Lean files that the package includes.
 
     Args:
         source_root: Directory that the package's module names are counted
             from: its repository checkout or a directory of it.
-        include_module: Predicate selecting the package's modules by name.
+        include_file: Predicate selecting the package's files. It is given
+            the module name and the file's path below ``source_root`` as it
+            is on disk, which the module name does not determine when a
+            directory has a dot in its name.
         repository_root: The checkout that the files must be part of. A
             repository can hold a link to any path of the machine that reads
             it; a file that such a link leads to outside the checkout is not
             the package's and is left out, and nothing is read if
             ``source_root`` itself leads outside. None reads every file.
-        include_file: Predicate that takes the place of ``include_module``
-            for a package that selects files by path. It is given the
-            module name and the file's path below ``source_root`` as it is
-            on disk, which the module name does not determine when a
-            directory has a dot in its name.
 
     Returns:
         The matching ``.lean`` files, sorted by path.
@@ -157,11 +154,7 @@ def package_files(
     for path in lean_files(source_root, repository_root):
         relative = path.relative_to(source_root)
         module_name = ".".join(relative.with_suffix("").parts)
-        if include_file is not None:
-            included = include_file(module_name, relative.as_posix())
-        else:
-            included = include_module(module_name)
-        if included:
+        if include_file(module_name, relative.as_posix()):
             selected.append(path)
     return selected
 
@@ -297,19 +290,19 @@ def _set_dependencies(
 def parse_package_sources(
     source_root: Path,
     link_base: str,
-    include_module: Callable[[str], bool],
+    include_file: Callable[[str, str], bool],
     include_approximate: bool = False,
     known_names: Collection[str] = (),
     context_paths: Sequence[Path] = (),
     repository_root: Path | None = None,
-    include_file: Callable[[str, str], bool] | None = None,
 ) -> list[Declaration]:
     """Parse a package checkout into declaration rows.
 
     Args:
         source_root: Root of the package's repository checkout.
         link_base: URL prefix for source links, from ``source_link_base``.
-        include_module: Predicate selecting the package's modules.
+        include_file: Predicate selecting the package's files by module name
+            and path; see ``package_files``.
         include_approximate: Also keep names that a naming rule derived, such
             as ``to_additive`` translations without a written name. They are
             guesses and can name declarations that do not exist.
@@ -323,14 +316,11 @@ def parse_package_sources(
             end with its module name, as ``.../Init/Core.lean`` does.
         repository_root: The checkout that every file read must be part of;
             see ``package_files``.
-        include_file: Predicate selecting the package's files by module
-            name and path, in place of ``include_module``; see
-            ``package_files``.
 
     Returns:
         One row per stored declaration name, in file order.
     """
-    paths = package_files(source_root, include_module, repository_root, include_file)
+    paths = package_files(source_root, include_file, repository_root)
     known_names = frozenset(known_names)
     rows = _read_rows(
         paths, source_root, link_base, include_approximate, known_names, context_paths
@@ -376,9 +366,8 @@ def extract_source_package(
     return parse_package_sources(
         directory,
         link_base,
-        package_config.should_include_module,
+        package_config.should_include_file,
         known_names=known_names,
         context_paths=context_paths,
         repository_root=repository_root,
-        include_file=package_config.should_include_file,
     )

@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "LeanExplore package registry",
-  "description": "Lean repositories that the extraction pipeline fetches and parses. Fields not listed here are kept and ignored. The pipeline checks more than a schema can say: an address is rewritten to https://<host>/<owner>/<repository>, a file after the first may only name the allowed hosts (github.com unless told otherwise), and a glob may have at most 16 wildcards.",
+  "description": "Lean repositories that the extraction pipeline fetches and parses. Fields not listed here, such as the stars and the toolchain that the discovery tool records, are ignored. The pipeline checks more than a schema can say: an address is rewritten to https://<host>/<owner>/<repository>, a file after the first may only name the allowed hosts (github.com unless told otherwise), and a glob may have at most 16 wildcards.",
   "type": "object",
   "required": [
     "version",
@@ -67,27 +67,15 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 200,
+          "pattern": "\\S",
           "description": "SPDX licence identifier or expression. NOASSERTION, NONE and UNLICENSED entries are skipped. The spelling license is read too."
         },
         "license": {
           "type": "string",
           "minLength": 1,
           "maxLength": 200,
+          "pattern": "\\S",
           "description": "Read when licence is absent."
-        },
-        "toolchain": {
-          "type": "string",
-          "maxLength": 200,
-          "description": "Content of the repository's lean-toolchain file. Recorded, not used."
-        },
-        "stars": {
-          "type": "integer",
-          "description": "Repository stars when the entry was written. Recorded, not used."
-        },
-        "trusted": {
-          "type": "boolean",
-          "default": false,
-          "description": "Whether somebody has read the package's build scripts. Recorded, not used: extraction reads sources and builds no package."
         },
         "include": {
           "type": "array",
@@ -102,7 +90,7 @@
               }
             ]
           },
-          "description": "Path globs, relative to the repository root, of the Lean files to index. * and ? match within one directory name, [abc] and [!abc] one character, and a component that is exactly ** any number of directories."
+          "description": "Path globs, relative to the repository root, of the Lean files to index. A glob names files, so a directory is written src/**, not src. * and ? match within one directory name, [abc] and [!abc] one character, and a component that is exactly ** any number of directories."
         },
         "module_root": {
           "allOf": [
@@ -132,6 +120,11 @@
             "$ref": "#/$defs/name"
           },
           "description": "Registry names of the packages it imports. Their sources give notation and names to the parser."
+        },
+        "max_declarations": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Most declarations to take from the package. Which ones are taken is decided by their names and does not change from day to day. Without it a package of the first file is taken whole, and one of a later file is held to --parse-max-declarations."
         }
       }
     }

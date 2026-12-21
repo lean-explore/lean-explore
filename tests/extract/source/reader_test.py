@@ -74,7 +74,7 @@ def package(tmp_path):
     return root
 
 
-def _include_pkg(module: str) -> bool:
+def _include_pkg(module: str, path: str) -> bool:
     return module == "Pkg" or module.startswith("Pkg.")
 
 
@@ -226,7 +226,7 @@ class TestStoragePolicy:
         """Dependencies of the rows of a package with shadowing names."""
         (tmp_path / "Pkg.lean").write_text(SHADOWS, encoding="utf-8")
         rows = parse_package_sources(
-            tmp_path, BASE, lambda module: True, known_names=["Nat"]
+            tmp_path, BASE, lambda module, path: True, known_names=["Nat"]
         )
         return {row.name: row.dependencies for row in rows}
 
@@ -339,11 +339,11 @@ class TestSourceExtraction:
             extraction=ExtractionMethod.SOURCE,
         )
         monkeypatch.setattr(
-            "lean_explore.extract.packages.registry.PACKAGE_REGISTRY",
+            "lean_explore.extract.docgen.parser.PACKAGE_REGISTRY",
             {"pkg": dataclasses.replace(config)},
         )
         monkeypatch.setattr(
-            "lean_explore.extract.packages.workspace.get_extraction_order",
+            "lean_explore.extract.docgen.parser.get_extraction_order",
             lambda: ["pkg"],
         )
         monkeypatch.chdir(temp_directory)
@@ -368,3 +368,22 @@ class TestSourceExtraction:
         assert {row.source_link.split("#")[0] for row in stored} == {
             f"https://github.com/owner/pkg/blob/{commit}/Pkg/A.lean"
         }
+
+
+def test_extracted_package_is_confined_to_its_checkout(tmp_path):
+    """A link in a repository does not have a file of the machine indexed."""
+    pytest.importorskip("lean_source_parser")
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "Key.lean").write_text("def secretKey := 1\n", encoding="utf-8")
+    checkout = tmp_path / "lean" / "pkg" / "source"
+    make_repository(checkout, {"Pkg/A.lean": "def a := 1\n"})
+    (checkout / "Pkg" / "Key.lean").symlink_to(secret / "Key.lean")
+    (checkout / "linked").symlink_to(secret, target_is_directory=True)
+    package = PackageConfig("pkg", "https://example.org/o/p", [], include=["**"])
+    linked = dataclasses.replace(package, source_subdirectory="linked")
+
+    rows = extract_source_package(tmp_path / "lean", package)
+
+    assert [row.name for row in rows] == ["a"]
+    assert extract_source_package(tmp_path / "lean", linked) == []

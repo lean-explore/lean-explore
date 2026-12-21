@@ -11,6 +11,7 @@ from lean_explore.extract import __main__ as pipeline
 from lean_explore.extract.__main__ import main
 from lean_explore.extract.prune import Prune
 from lean_explore.extract.source.fetch import FETCH_SETTINGS, FetchSettings
+from lean_explore.extract.source.parse_worker import PARSE_SETTINGS, ParseSettings
 
 
 def _registry_file(path, repo="https://example.org/owner/demo", name="demo"):
@@ -94,18 +95,19 @@ def test_missing_or_malformed_registry_file_is_a_usage_error(installed, tmp_path
 @pytest.fixture
 def fetch_settings():
     """Restore the fetch settings that a command line changed."""
-    saved = dataclasses.asdict(FETCH_SETTINGS)
+    saved = [(s, dataclasses.asdict(s)) for s in (FETCH_SETTINGS, PARSE_SETTINGS)]
     yield FETCH_SETTINGS
-    for name, value in saved.items():
-        setattr(FETCH_SETTINGS, name, value)
+    for settings, values in saved:
+        for name, value in values.items():
+            setattr(settings, name, value)
 
 
 def test_nothing_is_pruned_and_the_limits_are_the_defaults(installed, fetch_settings):
     """Without the options a run deletes nothing and fetches as documented."""
     assert _invoke().exit_code == 0
 
-    assert installed["prune"] == Prune(enabled=False, max_fraction=0.05)
-    assert fetch_settings == FetchSettings()
+    assert installed["prune"] == Prune(False, max_fraction=0.05, after_days=7)
+    assert fetch_settings == FetchSettings() and PARSE_SETTINGS == ParseSettings()
 
 
 def test_prune_and_fetch_options_reach_the_pipeline(installed, fetch_settings):
@@ -114,6 +116,14 @@ def test_prune_and_fetch_options_reach_the_pipeline(installed, fetch_settings):
         "--prune-removed",
         "--prune-max-fraction",
         "0.2",
+        "--prune-after-days",
+        "3",
+        "--parse-timeout",
+        "5",
+        "--parse-max-megabytes",
+        "500",
+        "--parse-max-declarations",
+        "50",
         "--fetch-parallel",
         "2",
         "--fetch-timeout",
@@ -127,7 +137,8 @@ def test_prune_and_fetch_options_reach_the_pipeline(installed, fetch_settings):
     )
 
     assert result.exit_code == 0, result.output
-    assert installed["prune"] == Prune(enabled=True, max_fraction=0.2)
+    assert installed["prune"] == Prune(True, max_fraction=0.2, after_days=3)
+    assert PARSE_SETTINGS == ParseSettings(5, 500, 50)
     assert fetch_settings == FetchSettings(
         parallel=2,
         timeout_seconds=60,

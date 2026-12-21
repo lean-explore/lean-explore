@@ -18,12 +18,12 @@ from lean_explore.extract.packages.registry import (
     BUILT_IN_PACKAGES,
     PACKAGE_REGISTRY,
 )
+from lean_explore.extract.source.checkout import checkout_problem
 from lean_explore.extract.source.fetch import (
     git_policy,
     read_commit,
     source_directory,
 )
-from lean_explore.extract.source.git import GitError, run_git
 
 _CHECKS_AT_ONCE = 8
 """Checkouts looked at together; each is two short git commands."""
@@ -71,14 +71,15 @@ def _read_as(configuration: PackageConfig) -> str:
     The address appears in every source link, and the prefixes and the
     subdirectory decide which files are modules, so a change to any of them
     needs the package read again although its commit is the same. So do
-    the path globs and a pinned ref, which only some packages have: they are
-    left out of the digest of a package without them, whose digest is then
-    the one recorded before they existed.
+    the path globs, a pinned ref and a cap on the declarations, which only
+    some packages have: they are left out of the digest of a package without
+    them, whose digest is then the one recorded before they existed.
 
     The dependencies decide which files give the package its notation and
     names, so they need it read again too. They are left out for a package
     that has the dependencies the built-in list gives it, for the same
-    reason: its digest stays the one already recorded.
+    reason: its digest stays the one already recorded. An edit of the
+    dependencies in the built-in list itself is therefore not noticed.
     """
     settings: list[object] = [
         configuration.git_url,
@@ -87,13 +88,17 @@ def _read_as(configuration: PackageConfig) -> str:
     ]
     if configuration.include or configuration.git_ref:
         settings += [configuration.include, configuration.git_ref]
+    if configuration.max_declarations is not None:
+        settings.append({"max_declarations": configuration.max_declarations})
+    if not configuration.curated:
+        settings.append({"curated": False})
     built_in = BUILT_IN_PACKAGES.get(configuration.name)
     if built_in is None or built_in.depends_on != configuration.depends_on:
         settings.append(configuration.depends_on)
     return hashlib.sha256(json.dumps(settings).encode()).hexdigest()[:12]
 
 
-def incomplete_checkouts(lean_root: Path, packages: Iterable[str]) -> list[str]:
+def incomplete_checkouts(lean_root: Path, packages: Iterable[str]) -> dict[str, str]:
     """Find the fetched packages whose checkout is not the whole commit.
 
     Args:
@@ -101,33 +106,18 @@ def incomplete_checkouts(lean_root: Path, packages: Iterable[str]) -> list[str]:
         packages: Registry names of the packages to look at.
 
     Returns:
-        The packages whose checkout is sparse, or has tracked files that
-        are missing or modified. What is read from such a checkout is not
-        what the recorded commit holds.
+        What is wrong with each such checkout, by package. What is read from
+        it is not what the recorded commit holds.
     """
     names = list(packages)
     with ThreadPoolExecutor(max_workers=_CHECKS_AT_ONCE) as pool:
-        complete = list(pool.map(lambda name: _is_complete(lean_root, name), names))
-    return [name for name, whole in zip(names, complete, strict=True) if not whole]
-
-
-def _is_complete(lean_root: Path, name: str) -> bool:
-    """Whether a package's checkout is the whole of its commit.
-
-    A clone that git cannot read is not.
-    """
-    directory = source_directory(lean_root, name)
-    policy = git_policy(PACKAGE_REGISTRY[name])
-    try:
-        sparse = run_git(
-            ["config", "--default", "false", "core.sparseCheckout"], directory, policy
+        problems = pool.map(
+            lambda name: checkout_problem(
+                source_directory(lean_root, name), git_policy(PACKAGE_REGISTRY[name])
+            ),
+            names,
         )
-        changed = run_git(
-            ["status", "--porcelain", "--untracked-files=no"], directory, policy
-        )
-    except GitError:
-        return False
-    return sparse != "true" and not changed
+        return {n: p for n, p in zip(names, problems, strict=True) if p is not None}
 
 
 def all_versioned(versions: dict[str, str]) -> bool:
@@ -143,5 +133,8 @@ def all_versioned(versions: dict[str, str]) -> bool:
 
 
 def commits(versions: dict[str, str]) -> dict[str, str]:
-    """Return the package commits among the recorded versions."""
-    return {name: commit for name, commit in versions.items() if name != PROMPT_KEY}
+    """Return the entries of packages in a recorded state.
+
+    Its other keys are in parentheses, which no package name can have.
+    """
+    return {name: value for name, value in versions.items() if name[0] != "("}

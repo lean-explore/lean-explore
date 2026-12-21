@@ -10,7 +10,7 @@ so most build tests read the package with ``read_definition_lines`` instead;
 import json
 import re
 import shutil
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +25,7 @@ from lean_explore.extract.daily.settings import (
     InformalizeOptions,
     PublishSettings,
 )
+from lean_explore.extract.docgen.parser import Extraction
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.extract.packages.workspace import get_extraction_order
 from lean_explore.extract.source.fetch import read_commit, source_directory
@@ -52,7 +53,9 @@ def at(day: int) -> datetime:
     return datetime(2026, 12, day, 3, 0, tzinfo=timezone.utc)
 
 
-def read_definition_lines(lean_root: Path) -> list[Declaration]:
+def read_definition_lines(
+    lean_root: Path, names: Collection[str] | None = None
+) -> Extraction:
     """Read every fetched package's one-line definitions, as the parser would.
 
     Stands in for ``extract_all_packages``: the rows have the module, source
@@ -60,12 +63,14 @@ def read_definition_lines(lean_root: Path) -> list[Declaration]:
     """
     declarations = []
     for name in get_extraction_order():
+        if names is not None and name not in names:
+            continue
         configuration = PACKAGE_REGISTRY[name]
         root = source_directory(lean_root, name)
         if not root.is_dir():
             continue  # Never fetched.
         base = source_link_base(configuration.git_url, read_commit(root))
-        for path in package_files(root, configuration.should_include_module, root):
+        for path in package_files(root, configuration.should_include_file):
             relative = path.relative_to(root)
             for number, line in enumerate(path.read_text().splitlines(), 1):
                 match = _DEFINITION.fullmatch(line)
@@ -81,7 +86,7 @@ def read_definition_lines(lean_root: Path) -> list[Declaration]:
                             package=name,
                         )
                     )
-    return declarations
+    return Extraction(declarations)
 
 
 @pytest.fixture

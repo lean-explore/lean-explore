@@ -11,8 +11,13 @@ from lean_explore.extract.packages.registry_file import (
     DEFAULT_ALLOWED_HOSTS,
     install_registry_files,
 )
-from lean_explore.extract.prune import DEFAULT_PRUNE_FRACTION, Prune
+from lean_explore.extract.prune import (
+    DEFAULT_PRUNE_DAYS,
+    DEFAULT_PRUNE_FRACTION,
+    Prune,
+)
 from lean_explore.extract.source.fetch import FETCH_SETTINGS
+from lean_explore.extract.source.parse_worker import PARSE_SETTINGS
 
 CommandT = TypeVar("CommandT", bound=Callable[..., object])
 
@@ -146,7 +151,8 @@ _REGISTRY_OPTIONS = [
         type=click.IntRange(min=1),
         default=FETCH_SETTINGS.max_repository_megabytes,
         show_default=True,
-        help="Size a clone of a package that nobody curated may have",
+        help="Size the files of a commit, and a download, of a package that "
+        "nobody curated may have",
     ),
     click.option(
         "--fetch-max-files",
@@ -161,6 +167,30 @@ _REGISTRY_OPTIONS = [
         default=FETCH_SETTINGS.max_lean_file_megabytes,
         show_default=True,
         help="Size one .lean file of a package that nobody curated may have",
+    ),
+    click.option(
+        "--parse-timeout",
+        type=click.FloatRange(min=1),
+        default=PARSE_SETTINGS.timeout_seconds,
+        show_default=True,
+        help="Seconds parsing a package that nobody curated may take before the "
+        "package is left out",
+    ),
+    click.option(
+        "--parse-max-megabytes",
+        type=click.IntRange(min=1),
+        default=PARSE_SETTINGS.max_megabytes,
+        show_default=True,
+        help="Memory parsing a package that nobody curated may use before the "
+        "package is left out",
+    ),
+    click.option(
+        "--parse-max-declarations",
+        type=click.IntRange(min=1),
+        default=PARSE_SETTINGS.max_declarations,
+        show_default=True,
+        help="Declarations taken from a package that nobody curated and whose "
+        "entry sets no max_declarations",
     ),
 ]
 
@@ -179,6 +209,14 @@ _PRUNE_OPTIONS = [
         show_default=True,
         help="Largest share of the stored declarations that --prune-removed "
         "deletes in one run; past it nothing is deleted",
+    ),
+    click.option(
+        "--prune-after-days",
+        type=click.FloatRange(min=0),
+        default=DEFAULT_PRUNE_DAYS,
+        show_default=True,
+        help="Days a package must have been absent from the registry before "
+        "--prune-removed deletes it",
     ),
 ]
 
@@ -208,17 +246,23 @@ def prune_options(command: CommandT) -> CommandT:
 
     @functools.wraps(command)
     def with_prune(
-        *arguments: Any, prune_removed: bool, prune_max_fraction: float, **options: Any
+        *arguments: Any,
+        prune_removed: bool,
+        prune_max_fraction: float,
+        prune_after_days: float,
+        **options: Any,
     ) -> object:
-        prune = Prune(enabled=prune_removed, max_fraction=prune_max_fraction)
+        prune = Prune(prune_removed, prune_max_fraction, prune_after_days)
         return command(*arguments, prune=prune, **options)
 
     return _add_options(cast(CommandT, with_prune), _PRUNE_OPTIONS)
 
 
-def _apply_fetch_options(options: dict[str, Any], allow_file_urls: bool) -> None:
-    """Take the fetch options out of a command's options and put them in effect."""
-    FETCH_SETTINGS.allow_file_urls = allow_file_urls
+def _apply_source_options(options: dict[str, Any]) -> None:
+    """Take the options for fetching and parsing out of a command's options.
+
+    They are put in effect for the rest of the process.
+    """
     FETCH_SETTINGS.parallel = options.pop("fetch_parallel")
     FETCH_SETTINGS.timeout_seconds = options.pop("fetch_timeout")
     FETCH_SETTINGS.max_repository_megabytes = options.pop("fetch_max_megabytes")
@@ -226,14 +270,17 @@ def _apply_fetch_options(options: dict[str, Any], allow_file_urls: bool) -> None
     FETCH_SETTINGS.max_lean_file_megabytes = options.pop(
         "fetch_max_lean_file_megabytes"
     )
+    PARSE_SETTINGS.timeout_seconds = options.pop("parse_timeout")
+    PARSE_SETTINGS.max_megabytes = options.pop("parse_max_megabytes")
+    PARSE_SETTINGS.max_declarations = options.pop("parse_max_declarations")
 
 
 def registry_options(command: CommandT) -> CommandT:
-    """Add the options that say which packages to extract and how to fetch them.
+    """Add the options that say which packages to extract, and within what limits.
 
-    The registry files they name are installed, and the fetch settings put
-    in effect, before the command runs; the command itself does not receive
-    the options.
+    The registry files they name are installed, and the settings for fetching
+    and parsing put in effect, before the command runs; the command itself
+    does not receive the options.
 
     Raises:
         click.UsageError: When the command is called, if the first registry
@@ -248,7 +295,7 @@ def registry_options(command: CommandT) -> CommandT:
         registry_allowed_hosts: str,
         **options: Any,
     ) -> object:
-        _apply_fetch_options(options, registry_allow_file_urls)
+        _apply_source_options(options)
         hosts = [host.lower() for host in split_names(registry_allowed_hosts)]
         try:
             install_registry_files(registry, registry_allow_file_urls, hosts)

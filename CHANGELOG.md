@@ -19,24 +19,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `github.com` by default), and its entries cannot take the name or a module
   prefix of a curated or built-in package. See `docs/extraction-pipeline.md`.
 - A package configuration can pin the branch, tag or commit to extract
-  (`git_ref`) and name the files to index with path globs (`include`).
+  (`git_ref`, for packages read from their sources), name the files to index
+  with path globs (`include`) and cap the declarations taken from it
+  (`max_declarations`).
+- A package of a registry file after the first is parsed in a process of its
+  own with a time limit and a memory limit (`--parse-timeout`,
+  `--parse-max-megabytes`), and is left out with its reason when it fails or
+  passes one. At most `max_declarations` of its entry, or
+  `--parse-max-declarations`, are taken from it, the same ones each time.
 - `extract --update` records which package each declaration was read from,
   in a new `declaration_packages` table that an existing database gets on
   its first run. Packages without module prefixes, or with modules of the
-  same name, keep their own rows, and a name that two packages declare stays
-  with the package that has it. Rows stored before the table existed are
+  same name, keep their own rows. A name that two packages declare goes to
+  the curated one. Rows stored before the table existed are
   told apart by module prefix, as before.
 - `extract --update --prune-removed` deletes the declarations and clones of
-  packages that are no longer in the registry, unless that is more than
-  `--prune-max-fraction` of the index or a registry file could not be read.
+  packages that have been absent from the registry for `--prune-after-days`,
+  unless that is more than `--prune-max-fraction` of the index or a registry
+  file is missing, malformed or no longer named.
   Without the flag they are kept, as before, and the log says how many
   there are.
-- Fetching several source packages goes on when one of them fails: that
-  package keeps the checkout it had, and `lean/fetch-report.json` says which
-  packages failed and why. Packages are fetched a few at a time
-  (`--fetch-parallel`), each git command has a time limit
-  (`--fetch-timeout`), and a new clone is moved into place only when
-  complete.
+- Packages are fetched a few at a time (`--fetch-parallel`), each git command
+  has a time limit (`--fetch-timeout`), and `lean/.fetch-report.json` says
+  which packages failed and why.
 - Extraction logs, per package, how many of its declarations another
   package already has.
 - Scheduled index update: `python -m lean_explore.extract.daily build`
@@ -143,6 +148,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configured address.
 
 ### Changed
+- Extraction with registry files goes on when a package cannot be fetched and
+  has a checkout from an earlier run. Without them any failed fetch still
+  fails the run, once the other packages have been fetched.
+- The newest tag of a package read from its sources is found with
+  `git ls-remote`, not the GitHub API, so it needs no API allowance.
+- A source clone keeps one commit, recovers from an interrupted git command,
+  and is never deleted while git recognises it as a repository: one that has
+  to be replaced is kept as `source.replaced`. Interrupting a run stops the
+  git commands it started.
+- Git runs no hook and downloads no Git LFS object for the clones of the
+  extraction, and accepts clones that belong to another user.
+- `--informalize-packages` selects by the recorded package, so packages
+  without module prefixes can be named.
 - **Behaviour change:** package filters given the old names PhysLean and
   HepLean now also match Physlib, and `lean4` matches Init, Std and Lean, in
   every search style including the default; the name given still matches

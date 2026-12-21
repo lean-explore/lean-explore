@@ -14,7 +14,7 @@ from pathlib import Path
 
 from lean_explore.extract.packages.config import ExtractionMethod, PackageConfig
 from lean_explore.extract.packages.github import extract_lean_version
-from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
+from lean_explore.extract.packages.registry import PACKAGE_REGISTRY, REGISTRY_FILES
 from lean_explore.extract.packages.workspace import (
     get_extraction_order,
     get_package_toolchain,
@@ -349,8 +349,9 @@ async def run_doc_gen4(
 
     Packages configured with ``ExtractionMethod.SOURCE`` are not built: their
     sources are fetched instead, for the build-free extraction path. They
-    are fetched first, several at a time, and one that cannot be fetched
-    does not stop the others (see ``fetch_sources``).
+    are fetched first, several at a time. With registry files, one that
+    cannot be fetched does not stop the run (see ``fetch_sources``); with the
+    built-in list, every package is expected to be there.
 
     Args:
         packages: List of package names to process. If None, processes all packages
@@ -362,8 +363,9 @@ async def run_doc_gen4(
 
     Raises:
         ValueError: If a package is not in the registry.
-        RuntimeError: If a build step fails, or no source package at all
-            could be fetched.
+        RuntimeError: If a build step fails, or if sources could not be
+            fetched: those of any package of the built-in list, or of a
+            curated package that has no earlier checkout to read.
     """
     if packages is None:
         packages = get_extraction_order()
@@ -375,7 +377,9 @@ async def run_doc_gen4(
     configs = [PACKAGE_REGISTRY[name] for name in packages]
     from_source = [c for c in configs if c.extraction is ExtractionMethod.SOURCE]
     if from_source:
-        fetch_sources(from_source, WORKSPACES_ROOT)
+        report = fetch_sources(from_source, WORKSPACES_ROOT)
+        if report.failed and not REGISTRY_FILES:
+            raise RuntimeError(f"Could not fetch {', '.join(sorted(report.failed))}")
     for config in configs:
         if config.extraction is ExtractionMethod.SOURCE:
             continue

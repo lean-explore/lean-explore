@@ -19,9 +19,9 @@ Four stages, run in order:
 
 1. **Fetch** (optional, `--run-doc-gen4`): clones each registered package
    at the ref its version strategy selects, into `lean/<package>/source/`.
-   Nothing is built. A package that cannot be fetched keeps the checkout it
-   had and does not stop the others; `lean/fetch-report.json` says which
-   failed (see [Fetching](#fetching)). For a package configured to be
+   Nothing is built. When a package cannot be fetched the others still are,
+   and `lean/.fetch-report.json` says which failed; whether the run then goes
+   on is described under [Fetching](#fetching). For a package configured to be
    built, this stage instead runs Lake + doc-gen4 in its workspace, which
    is slow.
 2. **Parse** (`--parse-docs`): reads each package's sources with the
@@ -250,7 +250,10 @@ python -m lean_explore.extract --run-doc-gen4 --update \
   built-in packages and those of the first registry file. A package of a
   later registry file in one of these states is instead left out of the
   update on its own: its rows stay as they are, the other packages are
-  updated, and the log names it with the reason.
+  updated, and the log names it with the reason. The next update tries it
+  again. The same holds for such a package that could not be parsed (see
+  [What to expect](#what-to-expect-from-packages-that-nobody-curated)),
+  except that it is parsed again only once some package has moved.
 - Which package a declaration was read from is stored in the
   `declaration_packages` table, which `--update` and `--parse-docs` fill in
   and a database made earlier gets on its first run. A row stored before
@@ -261,10 +264,17 @@ python -m lean_explore.extract --run-doc-gen4 --update \
   clone. The log says how many declarations and clones that is. With
   `--prune-removed` they are deleted instead: the declarations recorded for
   packages that are no longer registered, and `lean/<name>/source` of each.
-  Nothing is pruned when that would delete more than
-  `--prune-max-fraction` (0.05) of the stored declarations in one run, or
-  while a registry file named for the run is missing or unreadable; either
-  suggests that the registry is wrong, not the index.
+  A registry that is wrong must not be taken for one that a package was
+  removed from, so nothing is pruned
+  - in a run without `--registry`, in one that names fewer registry files
+    than an earlier update of the extraction did, and while one of the files
+    is missing, cannot be read or has a malformed entry. To retire a file for
+    good, keep one with no packages in its place;
+  - before the package has been absent for `--prune-after-days` (7) days, in
+    every update since the first that missed it;
+  - when more than `--prune-max-fraction` (0.05) of the stored declarations
+    would go in one run, or more than half of those that the files after the
+    first have contributed (a larger `--prune-max-fraction` raises this too).
 - A description stays while what it was made from still holds: the
   statement, its note, the definitions that were quoted for it, and the
   declarations the statement refers to, in order of first use. The names of
@@ -287,9 +297,11 @@ python -m lean_explore.extract --run-doc-gen4 --update \
   when the copy is replaced.
 - The commit each package was read at is stored in the `extraction_state`
   table, with a digest of its address, module prefixes and source
-  directory, and for packages that have them its path globs, pinned ref and
-  dependencies, so that changing those in the registry reads the package
-  again. When every package is still at its stored commit, nothing is parsed
+  directory, and for packages that have them its path globs, pinned ref, cap
+  and dependencies, so that changing those in a registry file reads the
+  package again. (The dependencies are compared with those of the built-in
+  list, so an edit of a package's dependencies in that list is not noticed
+  until some package moves.) When every package is still at its stored commit, nothing is parsed
   and no git command is run;
   if only `PROMPT_VERSION` is new, the stored descriptions are checked
   against it. A package moving means all of them are parsed again, since one
@@ -362,8 +374,10 @@ commonly used flags:
 | `--fetch-parallel` | `4` | Packages fetched at once. |
 | `--fetch-timeout` | `3600` | Seconds one git command may run. |
 | `--fetch-max-megabytes`, `--fetch-max-files`, `--fetch-max-lean-file-megabytes` | `4096`, `100000`, `16` | Size limits for packages that nobody curated. |
+| `--parse-timeout`, `--parse-max-megabytes`, `--parse-max-declarations` | `900`, `8192`, `10000` | Seconds and memory that parsing a package nobody curated may take, and the declarations taken from one whose entry sets no `max_declarations`. |
 | `--prune-removed` | off | With `--update`, delete the declarations and clones of packages no longer in the registry. |
 | `--prune-max-fraction` | `0.05` | Largest share of the stored declarations that `--prune-removed` deletes in one run. |
+| `--prune-after-days` | `7` | Days a package must have been absent from the registry before `--prune-removed` deletes it. |
 | `--verbose` | off | Verbose logging. |
 
 *When you pass any stage flag explicitly, stages you did not mention default
@@ -448,14 +462,18 @@ A file is `{"version": 1, "packages": [...]}`. Each package is an object:
 | `repo` | yes | `https://<host>/<owner>/<repository>`, optionally ending in `.git`. No user name, password, port, query or fragment, and the host is a domain name, not `localhost` or an IP address. |
 | `ref` | yes | `HEAD` for the default branch, `latest-tag` for the newest release tag, or a branch, a tag or a full commit hash (40 or 64 hexadecimal digits) to pin. |
 | `licence` | yes | SPDX identifier or expression; `license` is read too. A package whose licence is `NOASSERTION`, `NONE` or `UNLICENSED` is left out. |
-| `include` | no | Up to 64 path globs, from the repository root, of the Lean files to index. `*` and `?` match within one directory name, `[abc]` and `[!abc]` one character, and a component that is exactly `**` any number of directories. A glob has at most 256 characters and 16 wildcards. |
+| `include` | no | Up to 64 path globs, from the repository root, of the Lean files to index. A glob names files: a directory is written `src/**`, not `src`. `*` and `?` match within one directory name, `[abc]` and `[!abc]` one character, and a component that is exactly `**` any number of directories. A glob has at most 256 characters and 16 wildcards. |
 | `module_root` | no | Directory, from the repository root, that module names are counted from. |
 | `module_prefixes` | no | Module name prefixes that belong to the package. |
 | `depends_on` | no | Registry names of the packages it imports; their sources give the parser notation and names. |
-| `toolchain`, `stars`, `trusted` | no | Recorded, not used. |
+| `max_declarations` | no | Most declarations to take from the package (see [What to expect](#what-to-expect-from-packages-that-nobody-curated)). |
 
-Other fields are kept and ignored, so a tool that writes a registry can
-record more. A package with neither `include` nor `module_prefixes` indexes
+Other fields are ignored, whatever they hold, so a tool that writes a
+registry can record more, such as the stars of the repository. The log warns
+of a `depends_on` name that no file lists, and of a package whose sources
+are there but yield no declaration, as with a misspelt glob or prefix.
+
+A package with neither `include` nor `module_prefixes` indexes
 every `.lean` file of its repository; with both, a file must match both.
 With `include`, a `lakefile.lean` is never indexed, at the root or below
 it. Nothing under `.git`, `.lake` or `lake-packages` is ever read, and no
@@ -489,24 +507,26 @@ of the pipeline treats them:
 
 | | Curated package | Package of a later file |
 |---|---|---|
-| Fetched over | `https`, or `file` | `https` only (`file` with `--registry-allow-file-urls`) |
-| Redirects | the first request may be redirected, as for a renamed repository | none |
+| Fetched | as the user who runs the pipeline would fetch it, with the machine's git configuration | without that configuration, over `https` only (`file` with `--registry-allow-file-urls`), no redirects |
 | Symbolic links | checked out as links | checked out as small files holding the target |
 | Size | not limited | `--fetch-max-megabytes` (4096), `--fetch-max-files` (100000), `--fetch-max-lean-file-megabytes` (16) |
-| A checkout that cannot be trusted | stops the update | leaves that package out of the update |
-| Names its signatures can refer to | those of every package extracted before it | those of the packages it depends on |
+| No checkout, or one that cannot be trusted | stops the run | leaves that package out |
+| Parsed | in the pipeline's own process | in a process of its own, for at most `--parse-timeout` seconds (900) and `--parse-max-megabytes` (8192) |
+| Declarations taken | all, unless the entry sets `max_declarations` | at most `max_declarations`, or else `--parse-max-declarations` (10000) |
+| Names its signatures can refer to | those of every curated package extracted before it | those of the packages it depends on |
 
 ### Fetching
 
-Every git command of the extraction is run with a configuration and an
-environment of its own (`lean_explore.extract.source.git`): the machine's
-git configuration is not read, so no credential helper, URL rewrite or
-filter takes part; variables that hold keys are not passed on; git never
-asks for a password, runs no hook, fetches no submodule and downloads no
-Git LFS object; and a command that runs longer than `--fetch-timeout`
-seconds (3600) is stopped with every process it started. The newest tag of
-a `latest-tag` package is asked of the repository with `git ls-remote`,
-which needs no account and works on any host.
+Every git command of the extraction goes through
+`lean_explore.extract.source.git`. Git never asks for a password, runs no
+hook, fetches no submodule and downloads no Git LFS object, and a command
+that runs longer than `--fetch-timeout` seconds (3600) is stopped with every
+process it started. For a curated package it otherwise works as it does for
+the user who runs the pipeline, so a proxy, certificate, credential helper or
+URL rewrite of the machine takes effect. For any other package the machine's
+git configuration is not read, and variables that hold keys are not passed
+on. The newest tag of a `latest-tag` package is asked of the repository with
+`git ls-remote`, which needs no account and works on any host.
 
 The size limits are checked on the commit before any of its files is
 written, and a download that outgrows `--fetch-max-megabytes` is stopped.
@@ -516,17 +536,35 @@ one of Mathlib about 9,000 files and 100 MiB.
 
 `--fetch-parallel` packages (4) are fetched at once. A package that cannot
 be fetched, because its repository is gone, a pinned commit no longer
-exists or a limit is passed, does not stop the others: it keeps the
-checkout it had, and so its stored declarations. A new clone is made beside
-its place and moved there when complete, so a failed fetch leaves no half
-clone. `lean/fetch-report.json` lists the packages that were fetched and
-why each of the others was not, and the run fails only if no package at all
-could be fetched.
+exists or a limit is passed, does not stop the others from being fetched.
+`lean/.fetch-report.json` lists the packages that were fetched and why each
+of the others was not. The run then
+
+- fails if there is no `--registry`, or if no package at all was fetched;
+- fails if a curated package has no whole checkout from an earlier run, as
+  what is left would pass for the whole index;
+- otherwise goes on: the package keeps the checkout it had, and so its
+  stored declarations.
+
+A clone in `lean/<name>/source` holds one commit; what only earlier commits
+had is dropped when it moves. A new one is made beside its place and moved
+there when complete, so a failed fetch leaves no half clone, and lock files
+that an interrupted git left are removed before the next fetch. A clone that
+git cannot move is replaced by a new one. If git still recognises the old
+directory as a repository, or it belongs to a curated package, it is not
+deleted but kept as `lean/<name>/source.replaced`. For a curated package an
+earlier `source.replaced` is not overwritten: the fetch fails until somebody
+has looked at it and deleted it.
+
+Interrupting the run (Ctrl-C, `SIGTERM` or `SIGHUP`) stops the git and parser
+processes it started. Should the run be killed outright, those processes hold
+the lock on the sources until they end, so no other run works on the same
+clones.
 
 ### What to expect from packages that nobody curated
 
 - A registry package is always read from its sources. Nothing of it is built
-  or run, also when its entry says `trusted`.
+  or run.
 - Only files of the checkout are read. The parser is given the package's own
   files and, as context, those of the packages it depends on. Each of these
   directories is walked without following directory links, a file that a
@@ -534,11 +572,24 @@ could be fetched.
   `module_root` that is itself a link out of the checkout yields no files.
   The toolchain named in a checkout's `lean-toolchain` file is looked up
   only among the installed elan toolchains.
-- A declaration name is stored once. The package that has a name keeps it
-  for as long as it declares it, wherever the registry files list the
-  packages; a name that nobody has yet goes to the package extracted first.
-  The log says how many declarations of each package another package
-  already has.
+- Nothing in such a package ends the run. One that the parser crashes on,
+  or that takes longer or more memory than allowed, is left out with every
+  package that depends on it: the reason is logged and their stored rows
+  stay. A declaration longer than 100,000 characters is left out on its own.
+- A package with more declarations than its cap has some of them left out.
+  Which ones is decided by their names, so the choice stays the same from
+  day to day, and a declaration that is added displaces at most one other.
+  The log says how many were left out.
+- A declaration name is stored once. A curated package has it before any
+  other, also when it starts to declare the name later; among curated
+  packages it goes to the one extracted first. Among the others the package
+  that has a name keeps it for as long as it declares it, wherever the
+  registry files list the packages. The log says how many declarations of
+  each package another package already has.
+- Such a package has no influence on what is stored for a curated one or on
+  the prompts for its descriptions: a curated package that names it in
+  `depends_on` is read without its files, and the uses of a term in it do
+  not count towards the term being too common to quote.
 - Two packages can each have a module of one name, such as `Main`. Which
   package a stored declaration was read from is recorded with it (the
   `declaration_packages` table), so an update deletes a declaration that is
@@ -546,8 +597,11 @@ could be fetched.
 - A package that is taken out of the registry files keeps its rows and its
   clone unless `--prune-removed` is given (see
   [Keep one extraction up to date](#keep-one-extraction-up-to-date)).
-- `--informalize-packages` selects declarations by module prefix, so it
-  cannot name a package without prefixes.
+- `--informalize-packages` selects the declarations that are recorded for a
+  package, so it can name one without module prefixes. For a curated package
+  it also selects those without a record whose module has one of its
+  prefixes.
+- Declarations of two packages are never described in one request.
 
 ## Packages without a build
 

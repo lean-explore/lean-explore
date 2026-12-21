@@ -114,6 +114,8 @@ class BuildSettings:
             are no longer in the registry files.
         prune_max_fraction: Largest share of the declarations that
             ``prune_removed`` deletes in one run.
+        prune_after_days: Days a package must have been absent from the
+            registry files before ``prune_removed`` deletes it.
         keep_builds: Built versions kept on the build server.
         informalize: Informalization options.
         transfer: Transfer options.
@@ -126,6 +128,7 @@ class BuildSettings:
     registry_allowed_hosts: list[str] = field(default_factory=lambda: ["github.com"])
     prune_removed: bool = False
     prune_max_fraction: float = 0.05
+    prune_after_days: float = 7.0
     keep_builds: int = 3
     informalize: InformalizeOptions = InformalizeOptions()
     transfer: TransferOptions = TransferOptions()
@@ -239,6 +242,7 @@ _RANGES: dict[str, tuple[float, float | None]] = {
     "max_attempts": (1, 100),
     "max_undescribed_fraction": (0, 1),
     "prune_max_fraction": (0, 1),
+    "prune_after_days": (0, 3650),
     "max_shrink_fraction": (0, 1),
     "keep_builds": (1, 1000),
     "keep_versions": (1, 1000),

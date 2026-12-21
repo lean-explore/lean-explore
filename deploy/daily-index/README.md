@@ -14,7 +14,7 @@ Read "First run" before enabling a timer. The first run on a server that already
 
 1. Takes a lock on the work directory, so two runs never overlap. A run that finds the lock held exits with status 75.
 2. Reads the registry files (see Registry files) and installs their packages as the packages to extract.
-3. Fetches each package's sources at the commit its ref names today. A package that cannot be fetched keeps the checkout it had, the manifest names it under `details.not_fetched`, and a person is told. The run fails only if no package at all could be fetched.
+3. Fetches each package's sources at the commit its ref names today. A package that cannot be fetched keeps the checkout it had, the manifest names it under `details.not_fetched`, and a person is told. The run fails if no package at all could be fetched, or if a curated package could not and has no whole checkout from an earlier run: what is left would pass for the whole index.
 4. Updates the working database in place, in one transaction. Packages at the commit of the last run are not read again. A declaration keeps its id, and keeps its description unless the text the description was made from changed. See "Keep one extraction up to date" in `docs/extraction-pipeline.md`.
 5. Checks the limits, still inside that transaction. If the update would leave more declarations to describe than this run may send (see Limits on spending), the run fails here: the update is not committed, so no description is cleared, nothing is sent, and no version is made.
 6. Describes the declarations without a description. A description made before from the same inputs is reused; the rest are sent to the model. A model that answers for only some declarations, or for none, does not stop the run; if it described nothing it was asked for, or the provider refused, a person is told and the manifest says why under `details.description_failure`.
@@ -133,7 +133,7 @@ A run that has something to say runs `notify_command` with three variables in it
 | Status | When | How often |
 | --- | --- | --- |
 | `success` | A version was made or published, or an interrupted run was settled. | Each time. |
-| `degraded` | The build ran, but the model described nothing or its provider refused, or a package could not be fetched or was left out. | The model: every run. A package: when it is new, then once a week. |
+| `degraded` | The build ran, but the model described nothing or its provider refused, a package could not be fetched, was left out or was not taken whole, or a registry file could not be read in full. | The model: every run. A package: when it is new, then once a week. |
 | `held` | Too many declarations lack a description, so no version was made. | Every run. |
 | `failure` | A build failed, or a version was given up. | Each time. |
 | `failure` | Publishing cannot go on for another reason: the backend is down or did not follow a switch, the disk is full, or the live version is older than `max_live_age_days` and nothing newer can be published. | When it is new, then once a day. |
@@ -159,7 +159,7 @@ Nothing here notices a server that is off. The serving server notices a build se
 | 5 | The run failed. A person was told. |
 | 75 | Another run holds the lock. |
 
-The units treat 75, and for publish 4, as success.
+The units treat 75, for publish 4, and for build 143 as success. A build that is asked to stop, as by `systemctl stop`, ends with 143 while it fetches or parses: it first stops the git and parser processes it started, and its update is undone. Nobody is told, and the next build repeats the work.
 
 ### Layout on disk
 
@@ -168,10 +168,10 @@ The build server's work directory:
 ```
 <work_directory>/
   lean/<package>/source/        clone at the commit of the last run
-  lean/fetch-report.json        which packages the last run fetched, and why not the others
+  lean/.fetch-report.json       which packages the last run fetched, and why not the others
   extraction/lean_explore.db    working database, updated in place; also counts what was sent to the model
   builds/<version>/             lean_explore.db and manifest.json
-  state.json                    last version, what it was read from, last version sent
+  state.json                    last version, what it was read from, last version sent, packages not read in full
   notices.json                  problems a person was told of, and when
   .run.lock
 ```
@@ -213,9 +213,11 @@ Hosts, users and paths in these files are placeholders.
 
 The first file is the curated one and must be there and well formed. A later file that does not exist, or cannot be read, is left out with an error in the log. That is the hook for package discovery: list a second file, such as `discovered.json` in the work directory, and let a discovery step write it before the build. The build unit has a commented `ExecStartPre` line for that step. Packages of a later file are fetched only from the hosts in `registry_allowed_hosts`, with size limits, and cannot take the name or a module prefix of a curated package; a malformed entry is skipped and the others are used.
 
+No package of a later file can stop the build. Each is parsed in a process of its own, for at most 900 seconds and with at most 8 GB of memory. One that cannot be parsed, or whose checkout cannot be trusted, is left out with the packages that depend on it, and keeps the declarations it had. From one with more declarations than its `max_declarations`, or 10,000 if its entry sets none, the same ones are taken every night. A person is told of both, and the manifest names them under `details.left_out` and `details.limited`; it gives no commit for a package that was left out. A curated package in such a state stops the build instead, and the database stays as it was. See "What to expect from packages that nobody curated" in `docs/extraction-pipeline.md`.
+
 An entry of a registry file may come from a repository nobody has read. The build therefore only clones and reads a package: no Lake, no build script, no git hook. A package's `repo` must be an `https://` address unless `allow_file_urls` is set, which is meant for tests.
 
-A package that is removed from the registry files is no longer fetched or read. Its declarations and its clone stay, and the log says how many there are, unless `prune_removed` is set: then they are deleted, provided that is no more than `prune_max_fraction` of the declarations in one run and every listed registry file could be read.
+A package that is removed from the registry files is no longer fetched or read. Its declarations and its clone stay, and the log says how many there are, unless `prune_removed` is set: then they are deleted once the package has been absent for `prune_after_days` days, provided that is no more than `prune_max_fraction` of the declarations in one run and every listed registry file was there and could be read in full. A listed file that does not exist, such as a `discovered.json` that nothing writes, therefore stops all pruning.
 
 ## Settings
 
@@ -231,6 +233,7 @@ A settings file is checked when a run starts. An unknown key, a missing one, a v
 | `registry_allowed_hosts` | `["github.com"]` | Hosts that packages of a later registry file may be fetched from. |
 | `prune_removed` | `false` | Delete the declarations and clones of packages no longer in the registry files. |
 | `prune_max_fraction` | `0.05` | Largest share of the declarations that is pruned in one run. |
+| `prune_after_days` | `7` | Days a package must have been absent before it is pruned. |
 | `keep_builds` | `3` | Built versions kept. |
 | `informalize.enabled` | `true` | Describe declarations. |
 | `informalize.provider` | `openrouter` | `openrouter`, `codex`, `codex-server` or `claude`. |
@@ -346,7 +349,7 @@ Do these in order, by hand, before enabling either timer.
 3. **Check the health URL.** It must answer 200 with the adopted version in `index_version` now, and must fail while the backend is stopped. It must answer with `null` in `index_version` when the search engine did not load. Then time a switch: with the variables from The switch and the health check in its environment, run `switch_command` as the backend user, or restart the backend if the command does nothing on a version that is served already. Set `switch_timeout_seconds` well above that time.
 4. **Seed the build server.** Copy the database of the served index to `<work_directory>/extraction/lean_explore.db`. Its declarations keep their ids, and its descriptions are kept where the update finds them current. A database whose descriptions have no rows in `informalization_inputs` gets all of them cleared; the limits stop that run, and that is the time to decide whether to pay for the whole index.
 5. **Find out what a run would send.** Run `build SETTINGS --max-generated 0` with the transfer disabled. It fetches and parses, changes nothing, and fails with "N declarations need a description". Choose the limits from N.
-6. **Build once**, with the limits you chose, as the unit: `systemctl start lean-explore-index-build.service`. If the first run has to describe much, it may outlast `TimeoutStartSec`; raise it with a drop-in for that run. Read `builds/<version>/manifest.json`: `declarations` against the served index, `undescribed`, and `details.not_fetched`.
+6. **Build once**, with the limits you chose, as the unit: `systemctl start lean-explore-index-build.service`. If the first run has to describe much, it may outlast `TimeoutStartSec`; raise it with a drop-in for that run. Read `builds/<version>/manifest.json`: `declarations` against the served index, `undescribed`, `details.not_fetched`, `details.left_out` and `details.limited`.
 7. **Check the transfer key.** From the build server, as `lean-index`, confirm that the key can neither list nor write outside the incoming directory. Then enable `transfer` and start the build unit again; it sends the version it built. On the serving server, `<index_root>/incoming/<version>/manifest.json` must exist. If the files arrived somewhere else, such as a directory below `incoming` named after a path, the destination is wrong; nothing was deleted, and `publish` will keep answering `nothing` until it is fixed.
 8. **Publish once by hand**, as the unit or through `systemd-run`, with a second shell ready to run `rollback`. Watch the journal. Afterwards check `status --verify`, the manifest's `vectors` and `names` against `declarations`, that `previous` is the adopted version, and a few real queries, including for declarations that were added.
 9. **Roll back and forward once**, on purpose: `rollback`, check the backend, `rollback` again. Both run the switch command as the timer will.

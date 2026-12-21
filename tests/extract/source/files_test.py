@@ -55,7 +55,7 @@ def test_walk_does_not_start_from_a_root_that_leads_outside(tmp_path):
     os.symlink(outside, checkout / "src")
 
     assert lean_files(checkout / "src", checkout) == []
-    assert package_files(checkout / "src", lambda module: True, checkout) == []
+    assert package_files(checkout / "src", lambda module, path: True, checkout) == []
     assert lean_files(checkout / "src") == [checkout / "src" / "Secret" / "Keys.lean"]
 
 

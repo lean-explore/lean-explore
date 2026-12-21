@@ -289,6 +289,46 @@ async def test_package_that_cannot_be_fetched_is_named_in_the_manifest(
         await build(build_settings, 4)
 
 
+async def test_curated_package_without_any_checkout_stops_the_build(
+    build_settings, registry_file
+):
+    """What was read from the others would pass for the whole index."""
+    await build(build_settings, 1)
+    document = json.loads(registry_file.read_text())
+    gone = {**document["packages"][0], "name": "gone", "repo": "file:///nowhere/gone"}
+    document["packages"].append(gone)
+    registry_file.write_text(json.dumps(document))
+
+    with pytest.raises(RuntimeError, match="Could not fetch gone"):
+        await build(build_settings, 2)
+
+    layout = WorkLayout(build_settings.work_directory)
+    assert load_state(layout.state_file).version == FIRST
+    assert len(rows(layout.extraction / "lean_explore.db")) == DECLARATIONS
+
+
+async def test_package_that_left_the_registry_is_pruned_after_the_days_set(
+    build_settings, tmp_path
+):
+    """The setting reaches the update, and the clone goes with the rows."""
+    origin = make_repository(
+        tmp_path / "origins" / "other", {"Other.lean": "def o : Nat := 1\n"}
+    )
+    curated, found = build_settings.registries
+    document = json.loads(curated.read_text())
+    document["packages"][0] |= {"name": "other", "repo": origin.as_uri()}
+    found.write_text(json.dumps(document))
+    waiting = replace(build_settings, prune_removed=True, prune_max_fraction=1.0)
+    assert (await build(waiting, 1)).counts["declarations"] == DECLARATIONS + 1
+    found.write_text(json.dumps({"version": 1, "packages": []}))
+
+    assert (await build(waiting, 2)).counts["removed"] == 0
+    result = await build(replace(waiting, prune_after_days=0.0), 3)
+
+    assert result.status == "built" and result.counts["removed"] == 1
+    assert not (waiting.work_directory / "lean" / "other").exists()
+
+
 async def test_version_is_named_after_the_start_of_its_run(build_settings):
     """The name does not depend on how long the build took."""
     result = await build(build_settings, 1)

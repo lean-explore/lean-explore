@@ -78,6 +78,9 @@ class Target:
     declarations the other way round.
     """
 
+    package: str | None = None
+    """Registry name of the package the declaration is stored for, if any."""
+
     @property
     def term_names(self) -> tuple[str, ...]:
         """Names of the quoted definitions, in the order shown."""

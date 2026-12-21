@@ -8,6 +8,7 @@
   "registry_allowed_hosts": ["github.com"],
   "prune_removed": false,
   "prune_max_fraction": 0.05,
+  "prune_after_days": 7,
   "keep_builds": 3,
   "informalize": {
     "enabled": true,

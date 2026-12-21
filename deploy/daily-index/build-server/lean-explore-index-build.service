@@ -21,8 +21,9 @@ ExecStart=/srv/lean-explore/engine/.venv/bin/python -m lean_explore.extract.dail
 # A failure after a run that succeeded is news again.
 StateDirectory=lean-explore-index
 ExecStartPost=-/bin/rm -f /var/lib/lean-explore-index/%n.told
-# 75 means another run holds the lock.
-SuccessExitStatus=75
+# 75 means another run holds the lock. 143 is a run that was asked to stop,
+# as by "systemctl stop"; one that times out is still a failure.
+SuccessExitStatus=75 143
 # A night's run takes minutes to a few hours. The first run, which describes
 # whatever has no description yet, can take more than a day; see "First run"
 # in the README before relying on this limit.

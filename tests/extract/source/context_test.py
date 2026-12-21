@@ -151,7 +151,7 @@ class TestContextInReferences:
         rows = parse_package_sources(
             root,
             BASE,
-            lambda module: True,
+            lambda module, path: True,
             known_names=known,
             context_paths=context_paths,
         )

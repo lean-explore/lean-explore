@@ -76,6 +76,9 @@ PROBLEM_REMINDER = timedelta(days=6, hours=12)
 """How long a problem that does not stop the nightly build goes unmentioned
 after a person was told of it: a week of builds, whatever hour they start."""
 
+_PROBLEMS_TOLD = 20
+"""Problems spelled out in one notification; the log has them all."""
+
 _SETTINGS = click.argument(
     "settings_file", type=click.Path(exists=True, dir_okay=False, path_type=Path)
 )
@@ -172,7 +175,9 @@ def _report_build(settings: BuildSettings, result: BuildResult) -> None:
         for name in result.problems
         if name == "descriptions" or notices.due(name, PROBLEM_REMINDER)
     ]
-    problems = [result.problems[name] for name in due]
+    problems = [result.problems[name] for name in due[:_PROBLEMS_TOLD]]
+    if len(due) > len(problems):
+        problems.append(f"and {len(due) - len(problems)} more problems; see the log")
     for problem in result.problems.values():
         logger.error("%s", problem)
     told, command = True, settings.notify_command

@@ -2,7 +2,7 @@
 
 import logging
 import shutil
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -58,14 +58,20 @@ class WorkLayout:
 
 
 def manifest_packages(
-    packages: Sequence[RegistryPackage], sources: dict[str, str]
+    packages: Sequence[RegistryPackage],
+    sources: dict[str, str],
+    left_out: Collection[str],
 ) -> list[dict[str, str]]:
-    """Describe each package of a version: where it is and what was read."""
+    """Describe each package of a version: where it is and what was read.
+
+    No commit is given for a package that was left out: its declarations are
+    those of an earlier one.
+    """
     registered = {package.name: package for package in packages}
     described = []
     for name, configuration in PACKAGE_REGISTRY.items():
         entry = {"name": name, "repo": configuration.git_url}
-        if name in sources:
+        if name in sources and name not in left_out:
             entry["commit"] = sources[name].split()[0]
         if name in registered:
             entry["ref"] = registered[name].ref

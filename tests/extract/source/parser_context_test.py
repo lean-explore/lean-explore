@@ -35,7 +35,7 @@ def projection_package(tmp_path):
     return root
 
 
-def _package_module(module):
+def _package_module(module, path):
     return module == "Pkg" or module.startswith("Pkg.")
 
 

@@ -12,9 +12,12 @@ parsed again and the stored rows are made to match, by declaration name.
   belongs to is recorded with it (see ``lean_explore.extract.ownership``).
 - A package whose checkout cannot be trusted stops the update if somebody
   curated it, and is left out on its own if a discovery tool found it (see
-  ``lean_explore.extract.update_sources``).
+  ``lean_explore.extract.update_sources``). So is a found package that could
+  not be parsed. One whose checkout could not be trusted is tried again by
+  the next update, and one that could not be parsed once any package moves.
 - The rows of a package that is no longer in the registry stay, unless the
-  caller asks for them to be removed and they are few enough.
+  caller asks for them to be removed and the registry can be trusted to
+  have lost it (see ``lean_explore.extract.prune``).
 - A description stays while the statement it was made from, the definitions
   that were quoted for it and the declarations its statement refers to are
   unchanged. Otherwise the description and its embedding are cleared, so the
@@ -30,32 +33,35 @@ stored descriptions are still checked against it.
 import json
 import logging
 from collections import Counter
-from collections.abc import Awaitable, Callable, Collection
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Collection, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from lean_explore.extract.docgen.parser import extract_all_packages
+from lean_explore.extract.docgen.parser import Extraction, extract_all_packages
 from lean_explore.extract.docgen.writer import declaration_values
 from lean_explore.extract.ownership import (
     choose_declarations,
     load_owners,
     package_by_prefix,
     package_of,
+    packages_of_rows,
     record_owners,
 )
-from lean_explore.extract.packages.registry import (
-    PACKAGE_REGISTRY,
-    UNREAD_REGISTRY_FILES,
-)
+from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.extract.prune import (
+    ABSENT_KEY,
+    FILES_KEY,
     Prune,
+    absent_packages,
+    due_packages,
+    prune_state,
+    registry_doubt,
     remove_unregistered_clones,
     to_prune,
-    unregistered_count,
 )
 from lean_explore.extract.search_indices import (
     INDEX_FILES,
@@ -83,15 +89,18 @@ from lean_explore.extract.update_sources import (
     refuse_without_dependencies,
 )
 from lean_explore.extract.versions import (
+    PROMPT_KEY,
     all_versioned,
     commits,
     current_versions,
     incomplete_checkouts,
 )
 from lean_explore.models import Declaration as DBDeclaration
-from lean_explore.models import DeclarationPackage
 
 logger = logging.getLogger(__name__)
+
+_BOOKKEEPING = (NEXT_ID_KEY, ABSENT_KEY, FILES_KEY)
+"""State keys that say nothing about what the declarations were read from."""
 
 __all__ = [
     "INDEX_FILES",
@@ -111,7 +120,9 @@ class UpdateSummary:
     """What an update changed.
 
     Attributes:
-        skipped: Nothing was parsed, as every package is at its recorded commit.
+        skipped: Nothing was done, as every package is at its recorded commit.
+        parsed: The packages were parsed. Otherwise ``refused`` and
+            ``limited`` are empty and say nothing about them.
         added: Declarations inserted.
         changed: Declarations whose extracted columns were replaced.
         reindexed: Those of them whose module, docstring, source or
@@ -124,9 +135,12 @@ class UpdateSummary:
         orphaned: Declarations of packages no longer in the registry that
             were kept.
         refused: The packages left out of the update, each with the reason.
+        limited: The packages of which not every declaration was taken, each
+            with how many were left out.
     """
 
     skipped: bool = False
+    parsed: bool = False
     added: int = 0
     changed: int = 0
     reindexed: int = 0
@@ -135,6 +149,7 @@ class UpdateSummary:
     pruned: int = 0
     orphaned: int = 0
     refused: tuple[tuple[str, str], ...] = ()
+    limited: tuple[tuple[str, str], ...] = ()
 
     @property
     def outdates_indices(self) -> bool:
@@ -178,8 +193,7 @@ async def _compare(
     session: AsyncSession,
     parsed: dict[str, Declaration],
     present: Collection[str],
-    owners: dict[str, str],
-    by_prefix: Callable[[str], str | None],
+    owners: Mapping[str, str | None],
 ) -> _Changes:
     """Compare the stored rows with the parsed declarations.
 
@@ -192,8 +206,7 @@ async def _compare(
         session: Async database session.
         parsed: The parsed declarations, by name.
         present: Registry names of the packages that were parsed.
-        owners: The recorded package of each stored declaration, by name.
-        by_prefix: Finds the package of a row that has none recorded.
+        owners: The package of each stored declaration, by name.
     """
     changes = _Changes()
     seen: set[str] = set()
@@ -201,7 +214,7 @@ async def _compare(
     async for identifier, name, *stored in pages(session, rows):
         seen.add(name)
         if name not in parsed:
-            if (owners.get(name) or by_prefix(stored[0])) in present:
+            if owners.get(name) in present:
                 changes.removed.append(name)
             continue
         values = declaration_values(parsed[name])
@@ -218,19 +231,6 @@ async def _compare(
         declaration for name, declaration in parsed.items() if name not in seen
     ]
     return changes
-
-
-async def _packages_stored(
-    session: AsyncSession,
-    owners: dict[str, str],
-    by_prefix: Callable[[str], str | None],
-) -> set[str | None]:
-    """Return the packages that have stored declarations."""
-    unrecorded = select(DBDeclaration.module).where(
-        DBDeclaration.name.notin_(select(DeclarationPackage.name))
-    )
-    modules = await session.execute(unrecorded.distinct())
-    return set(owners.values()) | {by_prefix(module) for (module,) in modules}
 
 
 def _present_packages(
@@ -252,33 +252,38 @@ def _present_packages(
 
 async def _apply(
     session: AsyncSession,
-    declarations: list[Declaration],
+    extraction: Extraction,
     versions: dict[str, str],
     state: dict[str, str],
-    refused: dict[str, str],
     prune: Prune,
 ) -> UpdateSummary:
     """Write an update inside the caller's transaction."""
-    by_prefix = package_by_prefix()
-    owners = await load_owners(session)
+    recorded = await load_owners(session)
+    owners = await packages_of_rows(session, recorded)
+    refused = dict(extraction.refused)
     readable = [name for name in commits(versions) if name not in refused]
-    present, read_from = _present_packages(readable, declarations, by_prefix)
+    present, read_from = _present_packages(
+        readable, extraction.declarations, package_by_prefix()
+    )
     check_dependencies(present)
-    stored_in = await _packages_stored(session, owners, by_prefix)
-    refused.update(refuse_empty(present, stored_in, read_from))
+    refused.update(refuse_empty(present, set(owners.values()), read_from))
     present.difference_update(refused)
-    parsed = choose_declarations(declarations, owners)
+    parsed = choose_declarations(extraction.declarations, owners, present)
     first_unused = await next_id(session, state)
-    changes = await _compare(session, parsed, present, owners, by_prefix)
-    pruned, orphaned = await to_prune(session, owners, parsed, prune)
+    changes = await _compare(session, parsed, present, owners)
+    absent = absent_packages(recorded, state)
+    pruned, orphaned = await to_prune(session, recorded, parsed, prune, absent, state)
     await write_rows(session, changes.changed, changes.removed + pruned)
     await insert_rows(session, changes.added, first_unused)
     await write_contexts(session, parsed)
-    await record_owners(session, owners, parsed, changes.removed + pruned)
+    await record_owners(session, recorded, parsed, changes.removed + pruned)
     stale = await clear_stale_descriptions(session, changes.rebound)
-    unused = first_unused + len(changes.added)
-    await record_state(session, versions | {NEXT_ID_KEY: str(unused)})
+    unused = {NEXT_ID_KEY: str(first_unused + len(changes.added))}
+    await record_state(
+        session, versions | prune_state(recorded, pruned, state) | unused
+    )
     return UpdateSummary(
+        parsed=True,
         added=len(changes.added),
         changed=len(changes.changed),
         reindexed=changes.reindexed,
@@ -287,6 +292,7 @@ async def _apply(
         pruned=len(pruned),
         orphaned=orphaned,
         refused=tuple(sorted(refused.items())),
+        limited=tuple(sorted(extraction.limited.items())),
     )
 
 
@@ -300,12 +306,13 @@ async def _apply_without_parsing(
     is new, or when a declaration it quotes is pruned.
     """
     owners = await load_owners(session)
-    pruned, orphaned = await to_prune(session, owners, {}, prune)
+    absent = absent_packages(owners, state)
+    pruned, orphaned = await to_prune(session, owners, (), prune, absent, state)
     await write_rows(session, [], pruned)
     await record_owners(session, owners, {}, pruned)
     stale = await clear_stale_descriptions(session)
     kept = {NEXT_ID_KEY: state[NEXT_ID_KEY]} if NEXT_ID_KEY in state else {}
-    await record_state(session, versions | kept)
+    await record_state(session, versions | prune_state(owners, pruned, state) | kept)
     return UpdateSummary(stale=stale, pruned=len(pruned), orphaned=orphaned)
 
 
@@ -326,12 +333,27 @@ def _refused_before_parsing(
     return refused
 
 
-def _parse(lean_root: Path, refused: dict[str, str]) -> list[Declaration]:
-    """Parse every registered package except those that must not be read."""
+def _parse(
+    lean_root: Path, versions: dict[str, str], state: dict[str, str]
+) -> tuple[Extraction, dict[str, str]]:
+    """Parse every registered package except those that must not be read.
+
+    Returns:
+        What was parsed, and the versions to record. A package that was not
+        read keeps the entry it had, if any, so that the next update tries it
+        again. One that was read in vain is recorded: only another commit
+        makes a difference to it, and any other package that moves has it
+        read again as well.
+    """
+    refused = _refused_before_parsing(lean_root, versions)
     if not refused:
-        return extract_all_packages(lean_root)
+        return extract_all_packages(lean_root), versions
     wanted = [name for name in PACKAGE_REGISTRY if name not in refused]
-    return extract_all_packages(lean_root, wanted)
+    extraction = extract_all_packages(lean_root, wanted)
+    recorded = {name: version for name, version in versions.items() if name in wanted}
+    recorded |= {name: state[name] for name in refused if name in state}
+    recorded[PROMPT_KEY] = versions[PROMPT_KEY]
+    return replace(extraction, refused=refused | extraction.refused), recorded
 
 
 def _remove_outdated_indices(index_directory: Path, summary: UpdateSummary) -> None:
@@ -343,14 +365,15 @@ def _remove_outdated_indices(index_directory: Path, summary: UpdateSummary) -> N
 
 
 def _remove_clones_and_report(
-    lean_root: Path, summary: UpdateSummary, prune: Prune
+    lean_root: Path, summary: UpdateSummary, prune: Prune, state: dict[str, str]
 ) -> None:
     """Deal with unregistered clones after a committed update, and log it.
 
     Clones are deleted only when pruning is on, no declaration of an
-    unregistered package was kept and every registry file could be read.
+    unregistered package was kept and the registry is not in doubt.
     """
-    permitted = prune.enabled and not summary.orphaned and not UNREAD_REGISTRY_FILES
+    in_doubt = registry_doubt(state) is not None
+    permitted = prune.enabled and not summary.orphaned and not in_doubt
     remove_unregistered_clones(lean_root, remove=permitted)
     logger.info(
         "Update: %d added, %d changed, %d removed, %d pruned, %d descriptions "
@@ -378,13 +401,14 @@ async def _compare_versions(
         The stored state, whether every package is at its recorded commit,
         and whether there is nothing at all for an update to do.
     """
-    async with AsyncSession(engine) as session:
+    async with AsyncSession(engine) as session, session.begin():
         state = await stored_state(session)
-    recorded = {key: value for key, value in state.items() if key != NEXT_ID_KEY}
+        absent = absent_packages(await load_owners(session), state)
+    recorded = {k: v for k, v in state.items() if k not in _BOOKKEEPING}
     unmoved = all_versioned(versions) and commits(recorded) == commits(versions)
-    prunable = prune.enabled and await unregistered_count(engine)
-    current = unmoved and recorded == versions and not prunable
-    return state, unmoved, current
+    settled = json.loads(state.get(ABSENT_KEY, "{}")) == absent
+    current = unmoved and recorded == versions and settled
+    return state, unmoved, current and not due_packages(absent, prune)
 
 
 async def update_declarations(
@@ -411,9 +435,10 @@ async def update_declarations(
             fails leaves no indices, never indices for another database.
         prune: Whether to remove the declarations and clones of packages
             that are no longer in the registry.
-        before_commit: Called with the session and the summary once everything
-            is written and before it is committed. If it raises, nothing of the update
-            is kept, no index is removed, and the error is passed on.
+        before_commit: Called with the session and the summary once
+            everything is written and before it is committed. If it raises,
+            nothing of the update is kept, no index is removed, and the
+            error is passed on.
 
     Returns:
         What the update changed.
@@ -429,19 +454,18 @@ async def update_declarations(
         logger.info("Every package is at its recorded commit; nothing to update")
         return UpdateSummary(skipped=True)
 
-    refused = {} if unmoved else _refused_before_parsing(lean_root, versions)
-    declarations = [] if unmoved else _parse(lean_root, refused)
+    extraction = Extraction([])
+    if not unmoved:
+        extraction, versions = _parse(lean_root, versions, state)
     async with AsyncSession(engine) as session, session.begin():
         if unmoved:
             logger.info("No package has moved; checking the descriptions")
             summary = await _apply_without_parsing(session, versions, state, prune)
         else:
-            summary = await _apply(
-                session, declarations, versions, state, refused, prune
-            )
+            summary = await _apply(session, extraction, versions, state, prune)
         if before_commit is not None:
             await before_commit(session, summary)
         if index_directory is not None:
             _remove_outdated_indices(index_directory, summary)
-    _remove_clones_and_report(lean_root, summary, prune)
+    _remove_clones_and_report(lean_root, summary, prune, state)
     return summary

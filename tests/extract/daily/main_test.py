@@ -101,11 +101,10 @@ def test_problem_that_does_not_stop_the_build_is_told_once(
     settings_file, build_settings, package, tmp_path
 ):
     """A package that is gone is news once, not success, and not every night."""
-    registry = build_settings.registries[0]
-    document = json.loads(registry.read_text())
-    gone = {**document["packages"][0], "name": "gone", "repo": "file:///nowhere/gone"}
-    document["packages"].append(gone)
-    registry.write_text(json.dumps(document))
+    curated, found = build_settings.registries
+    document = json.loads(curated.read_text())
+    document["packages"][0] |= {"name": "gone", "repo": "file:///nowhere/gone"}
+    found.write_text(json.dumps(document))
     runner = CliRunner()
 
     codes = [
