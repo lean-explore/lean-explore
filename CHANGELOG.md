@@ -50,7 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Limits on the declarations sent per run and per window of days are checked
   before the first request and before any description is cleared; a
   declaration the model fails on is asked for a bounded number of times, and
-  an outage of the provider counts for none; and a version in which too many
+  an outage of the provider counts for none: a declaration that fails
+  while most requests do is asked for again beside a test question; and a version in which too many
   declarations lack a description is held back.
   `publish` verifies a received version against its manifest and the live
   version, reuses the live version's embeddings when they were made with the

@@ -52,6 +52,7 @@ from lean_explore.extract.daily.settings import BuildSettings
 from lean_explore.extract.daily.versions import (
     DATABASE_NAME,
     Counts,
+    Details,
     Manifest,
     describe_database,
     new_version_name,
@@ -284,6 +285,17 @@ def _held(
     )
 
 
+def _details(run: _Run, prompt_version: str | None) -> Details:
+    """Return what the manifest says about the run beside its counts."""
+    return {
+        "prompt_version": prompt_version,
+        "description_failure": run.described.failure,
+        "not_fetched": run.not_fetched,
+        "left_out": run.left_out,
+        "limited": run.limited,
+    }
+
+
 def _make_version(
     settings: BuildSettings,
     options: BuildOptions,
@@ -324,13 +336,7 @@ def _make_version(
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         packages=manifest_packages(packages, sources, run.left_out),
         counts=counts,
-        details={
-            "prompt_version": sources.get(PROMPT_KEY),
-            "description_failure": run.described.failure,
-            "not_fetched": run.not_fetched,
-            "left_out": run.left_out,
-            "limited": run.limited,
-        },
+        details=_details(run, sources.get(PROMPT_KEY)),
     )
     directory = write_version(layout, version, manifest)
     save_state(

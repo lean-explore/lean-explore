@@ -4,11 +4,19 @@ import sqlite3
 from contextlib import closing
 
 from lean_explore.extract.daily.versions import (
-    compare_databases,
     database_counts,
+    describe_database,
     snapshot_database,
 )
 from tests.extract.builders import make_declaration, write_database
+
+
+def changes(database, previous) -> dict[str, int]:
+    """Return the counts that compare a database with the previous one."""
+    counts = describe_database(database, previous)
+    assert counts.items() >= database_counts(database).items()
+    keys = ("added", "changed", "removed", "newly_described")
+    return {key: counts[key] for key in keys}
 
 
 def test_snapshot_is_a_whole_copy_without_embeddings(tmp_path):
@@ -47,7 +55,7 @@ def test_first_version_is_all_new(tmp_path):
     rows = [make_declaration("A", informalization="About A."), make_declaration("B")]
     database = write_database(tmp_path / "new.db", rows)
 
-    assert compare_databases(database, None) == {
+    assert changes(database, None) == {
         "added": 2,
         "changed": 0,
         "removed": 0,
@@ -80,13 +88,13 @@ def test_versions_are_compared_by_name(tmp_path):
         ],
     )
 
-    assert compare_databases(database, previous) == {
+    assert changes(database, previous) == {
         "added": 1,
         "changed": 2,
         "removed": 1,
         "newly_described": 2,
     }
-    assert compare_databases(database, database) == {
+    assert changes(database, database) == {
         "added": 0,
         "changed": 0,
         "removed": 0,

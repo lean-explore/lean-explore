@@ -8,12 +8,12 @@ import pytest
 
 from lean_explore.extract.daily.builder import (
     DescriptionsDisabledError,
-    WorkLayout,
-    load_state,
+    InformalizationBudgetError,
 )
+from lean_explore.extract.daily.builder.assembly import WorkLayout
+from lean_explore.extract.daily.builder.state import load_state
 from lean_explore.extract.daily.settings import InformalizeOptions
 from lean_explore.extract.daily.versions import read_manifest
-from lean_explore.extract.informalize.pipeline import InformalizationBudgetError
 from lean_explore.util.text_generation import ProviderConfigurationError
 from tests.extract.builders import FakeTextGenerator
 from tests.extract.daily.builder.building import (
@@ -203,6 +203,47 @@ async def test_nights_without_a_provider_give_no_description_up(
     assert sorted(model.order) == ["d20", "d30", "d40", "d50"]
     assert restored.problems == {} and restored.counts["undescribed"] == 0
     assert sent_per_day(settings) == [DECLARATIONS, 0, 0, 0, 0, 4]
+
+
+class Refusing(FakeTextGenerator):
+    """A model that fails on some declarations, or on everything when down."""
+
+    def __init__(self, refused: set[str], down: bool = False):
+        """Fail on these declarations, or on every request."""
+        super().__init__()
+        self.refused, self.down, self.controls = refused, down, 0
+
+    async def generate(self, prompt: str) -> str | None:
+        """Describe, or fail the way a server error does."""
+        names = self.NAME_PATTERN.findall(prompt)
+        self.controls += not names
+        if self.down or self.refused.intersection(names):
+            self.requests.append(tuple(names))
+            raise TimeoutError("503")
+        return await super().generate(prompt)
+
+
+async def test_declaration_that_fails_alone_is_given_up(build_settings, package):
+    """With nothing else to describe, the model's other answers tell its fault."""
+    lenient = InformalizeOptions(max_generated=None, max_undescribed_fraction=0.9)
+    settings = replace(build_settings, informalize=lenient)
+    await build(settings, 1, Refusing({"d3"}))
+    attempts = "SELECT name, attempts FROM description_attempts WHERE name = 'd3'"
+    before = query(settings, attempts)
+
+    for day in (2, 3, 4, 5):
+        down = Refusing({"d3"}, down=True)
+        await build(settings, day, down, force=True)
+        assert down.controls == 1
+    assert query(settings, attempts) == before
+
+    given_up = []
+    for day in (6, 7, 8, 9):
+        model = Refusing({"d3"})
+        result = await build(settings, day, model, force=True)
+        given_up.append(result.counts["given_up"])
+    assert given_up[-1] == 1 and model.requests == []
+    assert given_up[0] == 0
 
 
 async def test_only_what_was_sent_before_an_outage_counts(build_settings, package):

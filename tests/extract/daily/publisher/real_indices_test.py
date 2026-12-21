@@ -59,7 +59,7 @@ import json, shutil, sqlite3, sys
 from pathlib import Path
 import faiss
 from lean_explore.extract.daily.publisher import (adopt)
-from lean_explore.extract.daily.publisher import (PublishError, check_indices)
+from lean_explore.extract.daily.publisher.checks import (PublishError, check_indices)
 from lean_explore.extract.daily.settings import PublishSettings
 
 faiss.get_num_gpus = lambda: 0

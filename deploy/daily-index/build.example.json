@@ -25,7 +25,7 @@
   },
   "transfer": {
     "enabled": true,
-    "destination": "index-user@serving-host.example:",
+    "destination": "backend-user@serving-host.example:",
     "ssh_command": "ssh -i /etc/lean-explore/index-transfer.key -o BatchMode=yes -o UserKnownHostsFile=/etc/lean-explore/known_hosts"
   },
   "notify_command": ["/etc/lean-explore/notify.sh"]

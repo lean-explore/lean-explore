@@ -3,7 +3,8 @@
 import sqlite3
 from contextlib import closing
 
-from lean_explore.extract.daily.builder import BuildOptions, WorkLayout, run_build
+from lean_explore.extract.daily.builder import BuildOptions, run_build
+from lean_explore.extract.daily.builder.assembly import WorkLayout
 from tests.extract.builders import FakeTextGenerator
 from tests.extract.daily.conftest import DECLARATIONS, at, lean_file
 from tests.extract.source.fixtures import commit_files

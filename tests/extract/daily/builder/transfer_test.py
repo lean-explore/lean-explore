@@ -2,13 +2,13 @@
 
 import pytest
 
-from lean_explore.extract.daily.builder import (
+from lean_explore.extract.daily.builder.transfer import (
     TransferError,
     rsync_commands,
     send_version,
     version_destination,
 )
-from lean_explore.extract.daily.publisher import received_versions
+from lean_explore.extract.daily.publisher.incoming import received_versions
 from lean_explore.extract.daily.versions import Manifest, write_manifest
 from tests.extract.daily.conftest import requires_rsync
 

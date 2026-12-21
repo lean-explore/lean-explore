@@ -10,7 +10,7 @@ what is there; the receiver deletes old received versions itself.
 
 On the receiving side the key is meant to be restricted with ``rrsync`` to
 the incoming directory, so the destination names that directory itself, as
-in ``index@serving-host:``.
+in ``backend-user@serving-host:``.
 """
 
 import logging

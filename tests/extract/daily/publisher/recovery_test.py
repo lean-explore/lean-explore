@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from lean_explore.extract.daily.publisher import (
+from lean_explore.extract.daily.publisher.journal import (
     Change,
     Publication,
     failure_marker,
@@ -209,6 +209,20 @@ def test_rollback_ended_at_any_step_is_finished_and_not_undone(servers, left, ho
     assert chosen > 3
 
 
+def test_plain_rollback_after_an_interruption_goes_back_one_version(servers):
+    """The version live before the publication is next, whichever links moved."""
+    half_moved = 0
+    for step, server in interruptions(servers, _third_received, "publish"):
+        live, previous = server.links()
+        half_moved += (live, previous) == (THIRD, FIRST)
+
+        assert server.run("rollback")[0] == 0
+
+        expected = SECOND if live == THIRD else FIRST
+        assert current_version(server.root) == expected, f"at step {step}"
+    assert half_moved
+
+
 def test_rollback_beside_an_interrupted_publication_is_not_undone(servers):
     """The next runs publish or withdraw the interrupted version, no more."""
     for left in ("staged", "linked"):
@@ -253,19 +267,49 @@ def _whole(directory: Path) -> bool:
 
 @pytest.mark.parametrize("how", ENDS)
 @pytest.mark.parametrize("copy", [(), ("--copy",)])
-def test_adoption_ended_at_any_step_loses_nothing(servers, tmp_path, copy, how):
+def test_adoption_ended_at_any_step_loses_nothing(servers, copy, how):
     """The index is whole in one place, and adopting can be finished."""
-    source = tmp_path / "0" / "only"
     for step, server in _adoptions(servers, copy, how):
         source, adopted = server.root.parent / "only", server.root / "versions" / FIRST
         assert _whole(source) or _whole(adopted), f"at step {step}"
         assert source.exists() or not copy
-        server.settle()
-
-        if current_version(server.root) is None:
-            status, _ = server.run("adopt", source, "--as", FIRST, *copy)
-            assert status == 0, f"at step {step}"
+        status, _ = server.run("adopt", source, "--as", FIRST, *copy)
+        if status:
+            # The interrupted run had finished; a disk error can be repeated.
+            assert read_journal(server.root) is None, f"at step {step}"
         assert server.links() == (FIRST, None) and _whole(adopted)
+        assert read_journal(server.root) is None
+
+
+@pytest.mark.parametrize("how", ENDS)
+@pytest.mark.parametrize("copy", [(), ("--copy",)])
+def test_version_received_during_an_adoption_does_not_become_the_first(
+    servers, copy, how
+):
+    """Publishing finishes the adoption or waits for it to be repeated."""
+    waited = 0
+    for step, server in _adoptions(servers, copy, how):
+        root, source = server.root, server.root.parent / "only"
+        if read_journal(root) is None:
+            continue
+        receive(root / "incoming", SECOND, ["A", "B"])
+        in_place = version_directory(root, FIRST).is_dir()
+
+        server.run("publish")
+
+        if not in_place:
+            waited += 1
+            assert server.links() == (None, None), f"at step {step}"
+            assert "Run adopt again" in server.told.read_text()
+            wrong = server.run("adopt", root / "nowhere", "--as", FIRST, *copy)
+            assert wrong[0] != 0 and read_journal(root) is not None
+            assert server.run("adopt", source, "--as", FIRST, *copy)[0] == 0
+        assert server.links() == (FIRST, None), f"at step {step}"
+        server.backend.load(FIRST)
+        server.settle()
+        assert server.links() == (SECOND, FIRST), f"at step {step}"
+        assert server.backend.served == SECOND
+    assert waited or how == "full"
 
 
 def _adoptions(servers, copy, how):

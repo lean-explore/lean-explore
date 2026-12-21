@@ -36,9 +36,6 @@ ATTEMPTS_NAME = "publish-attempts.json"
 FAILED_DIRECTORY = "failed"
 """Directory of the index root that marks versions whose publication failed."""
 
-STEPS = ("intent", "staged", "indexed", "moved", "linked")
-"""The steps of a publication, in order."""
-
 
 @dataclass(frozen=True)
 class Publication:

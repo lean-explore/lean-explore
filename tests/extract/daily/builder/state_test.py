@@ -2,7 +2,7 @@
 
 import json
 
-from lean_explore.extract.daily.builder import BuildState, load_state, save_state
+from lean_explore.extract.daily.builder.state import BuildState, load_state, save_state
 from lean_explore.extract.daily.versions import write_json_atomically
 
 

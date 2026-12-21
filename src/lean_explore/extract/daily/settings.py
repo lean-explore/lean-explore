@@ -86,7 +86,7 @@ class TransferOptions:
     Attributes:
         enabled: Whether to send at all.
         destination: rsync destination of the incoming directory, such as
-            ``index@serving-host:`` for a key restricted with ``rrsync``.
+            ``backend-user@serving-host:`` for a key restricted with ``rrsync``.
             Each version is sent into a directory of its own name below it.
         ssh_command: The ssh command rsync uses, with its options.
     """

@@ -281,9 +281,7 @@ def _fail_publish(
 
 @main.command(name="adopt")
 @_SETTINGS
-@click.argument(
-    "directory", type=click.Path(exists=True, file_okay=False, path_type=Path)
-)
+@click.argument("directory", type=click.Path(file_okay=False, path_type=Path))
 @click.option("--as", "version", default=None, help="Version name to give it.")
 @click.option("--copy", is_flag=True, help="Copy the directory; do not move it.")
 def adopt_command(

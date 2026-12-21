@@ -16,16 +16,16 @@ import pytest
 
 from lean_explore.extract.daily.builder import (
     BuildOptions,
-    WorkLayout,
-    load_state,
+    InformalizationBudgetError,
     run_build,
 )
+from lean_explore.extract.daily.builder.assembly import WorkLayout
+from lean_explore.extract.daily.builder.state import load_state
 from lean_explore.extract.daily.settings import (
     InformalizeOptions,
     TransferOptions,
 )
 from lean_explore.extract.daily.versions import read_manifest, verify_files
-from lean_explore.extract.informalize.pipeline import InformalizationBudgetError
 from lean_explore.extract.lock import ExtractionBusyError, run_lock
 from tests.extract.builders import FakeTextGenerator, describe
 from tests.extract.daily.builder.building import build, change_package, rows

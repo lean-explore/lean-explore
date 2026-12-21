@@ -12,7 +12,7 @@ import pytest
 from click.testing import CliRunner
 
 from lean_explore.extract.daily.__main__ import main
-from lean_explore.extract.daily.builder import WorkLayout
+from lean_explore.extract.daily.builder.assembly import WorkLayout
 from lean_explore.extract.daily.settings import InformalizeOptions
 from lean_explore.extract.daily.versions import read_manifest
 from tests.extract.builders import FakeTextGenerator

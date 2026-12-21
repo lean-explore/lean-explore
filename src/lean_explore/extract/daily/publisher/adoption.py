@@ -23,7 +23,7 @@ from lean_explore.extract.daily.publisher.journal import (
     read_journal,
     write_journal,
 )
-from lean_explore.extract.daily.publisher.recovery import clear_unlinked
+from lean_explore.extract.daily.publisher.recovery import clear_unlinked, is_adoption
 from lean_explore.extract.daily.publisher.staging import embedding_record
 from lean_explore.extract.daily.publisher.switching import carry_out
 from lean_explore.extract.daily.settings import PublishSettings
@@ -43,6 +43,27 @@ from lean_explore.extract.daily.versions import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _finish_adoption(settings: PublishSettings) -> str | None:
+    """Finish an adoption that ended once its directory was in place.
+
+    Returns:
+        The version adopted, or None if there is none to finish.
+
+    Raises:
+        ValueError: If the root has versions, or something else unfinished.
+    """
+    root = settings.index_root
+    entry = read_journal(root)
+    if isinstance(entry, Change) and is_adoption(root, entry):
+        if not version_directory(root, entry.target).is_dir():
+            return None
+        carry_out(settings, entry)
+        return entry.target
+    if current_version(root) or list_versions(root) or entry:
+        raise ValueError(f"{root} already has versions; there is nothing to adopt")
+    return None
 
 
 def _version_name(directory: Path, version: str | None) -> str:
@@ -113,6 +134,10 @@ def adopt(
     name the model the index was embedded with. The caller holds the index
     root's lock.
 
+    An adoption that was interrupted can be repeated with the same
+    arguments. If the directory had been moved or copied already, this
+    finishes that adoption and looks at no argument.
+
     Args:
         settings: Publish settings.
         directory: The index directory: database, FAISS, BM25 and text
@@ -126,8 +151,9 @@ def adopt(
         The version's name.
 
     Raises:
-        ValueError: If the root already has versions, the name is not a
-            version name, or the directory cannot be moved.
+        ValueError: If the root already has versions, there is no such
+            directory, the name is not a version name, or the directory
+            cannot be moved.
         PublishError: If the directory's indices fail their check, or its
             copy is damaged. The directory is where it was.
     """
@@ -135,8 +161,12 @@ def adopt(
     if directory.is_relative_to((root / STAGING_DIRECTORY).resolve()):
         raise ValueError(f"{directory} is in the staging directory; move it out first")
     clear_unlinked(settings)
-    if current_version(root) or list_versions(root) or read_journal(root):
-        raise ValueError(f"{root} already has versions; there is nothing to adopt")
+    finished = _finish_adoption(settings)
+    if finished is not None:
+        logger.info("Finished the adoption of version %s", finished)
+        return finished
+    if not directory.is_dir():
+        raise ValueError(f"{directory} is not a directory")
     name = _version_name(directory, version)
     manifest = _describe(settings, directory, name)
     write_manifest(directory, manifest)

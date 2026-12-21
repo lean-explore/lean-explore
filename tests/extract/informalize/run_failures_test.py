@@ -6,15 +6,11 @@ import pytest
 
 from lean_explore.extract.informalize import generation
 from lean_explore.extract.informalize.generation import ProviderUnavailableError
-from lean_explore.extract.informalize.pipeline import (
-    InformalizationBudgetError,
-    informalize_declarations,
-)
+from lean_explore.extract.informalize.pipeline import informalize_declarations
 from lean_explore.util.text_generation import ProviderConfigurationError
 from tests.extract.builders import (
     FakeTextGenerator,
     create_database,
-    load_by_name,
     make_declaration,
 )
 from tests.extract.informalize.generation_test import FailingGenerator, _run, _target
@@ -144,55 +140,8 @@ class TestFallbackOwnership:
         assert run._in_flight == 0
 
 
-class TestGenerationLimit:
-    """Tests for the limit on declarations sent to the model in one run."""
-
-    async def _run(self, tmp_path, rows, model, **options):
-        engine = await create_database(tmp_path / "run" / "lean_explore.db", rows)
-        try:
-            await informalize_declarations(engine, generator=model, **options)
-        finally:
-            stored = await load_by_name(engine)
-            await engine.dispose()
-        return stored
-
-    async def test_run_above_the_limit_sends_nothing(self, tmp_path, previous_runs):
-        """The limit is checked before the first request."""
-        model = FakeTextGenerator()
-        rows = [make_declaration(name) for name in "ABC"]
-
-        with pytest.raises(InformalizationBudgetError, match="3 declarations"):
-            await self._run(tmp_path, rows, model, max_generated=2)
-
-        assert model.requests == []
-
-    async def test_reused_descriptions_do_not_count(self, tmp_path, previous_runs):
-        """Only declarations that need a request count against the limit."""
-        data_directory, _ = previous_runs
-        earlier = await create_database(
-            data_directory / "lean_explore.db",
-            [make_declaration(name) for name in "AB"],
-        )
-        await informalize_declarations(earlier, generator=FakeTextGenerator())
-        await earlier.dispose()
-        model = FakeTextGenerator()
-        rows = [make_declaration(name) for name in "ABC"]
-
-        stored = await self._run(tmp_path, rows, model, max_generated=1)
-
-        assert model.order == ["C"]
-        assert all(row.informalization for row in stored.values())
-
-    async def test_limit_of_zero_allows_a_run_that_sends_nothing(
-        self, tmp_path, previous_runs
-    ):
-        """A run with nothing to describe is within any limit."""
-        model = FakeTextGenerator()
-        rows = [make_declaration("A", informalization="Done.")]
-
-        await self._run(tmp_path, rows, model, max_generated=0)
-
-        assert model.requests == []
+class TestRequestReports:
+    """Tests for telling the caller about each request."""
 
     async def test_each_request_is_reported_with_its_outcome(
         self, tmp_path, previous_runs

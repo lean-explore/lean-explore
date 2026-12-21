@@ -15,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from lean_explore.extract.daily.builder import WorkLayout, load_state
+from lean_explore.extract.daily.builder.assembly import WorkLayout
+from lean_explore.extract.daily.builder.state import load_state
 from tests.extract.daily.builder.building import change_package, rows
 
 COMMAND_LINE = """

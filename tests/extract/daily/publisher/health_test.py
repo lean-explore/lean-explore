@@ -4,9 +4,9 @@ from dataclasses import replace
 
 import pytest
 
-from lean_explore.extract.daily.publisher import (
+from lean_explore.extract.daily.publisher import PublishError
+from lean_explore.extract.daily.publisher.health import (
     NothingServedError,
-    PublishError,
     served_version,
     wait_for_version,
 )

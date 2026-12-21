@@ -26,7 +26,7 @@ undescribed is made is decided afterwards (see ``run``).
 import hashlib
 import logging
 from collections.abc import Awaitable, Callable, Collection, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 
 from sqlalchemy import text
@@ -34,11 +34,11 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from lean_explore.extract.daily.settings import InformalizeOptions
 from lean_explore.extract.informalize.pipeline import (
-    InformalizationBudgetError,
+    generator_for_run,
     informalize_declarations,
 )
 from lean_explore.extract.update import UpdateSummary
-from lean_explore.util.text_generation import TextGenerator
+from lean_explore.util.text_generation import ProviderConfigurationError, TextGenerator
 
 logger = logging.getLogger(__name__)
 
@@ -59,8 +59,36 @@ _UPSERT = (
     "SET source_hash = excluded.source_hash, attempts = excluded.attempts"
 )
 
+_CONTROL_PROMPT = (
+    "Say in one short English sentence what this Lean 4 theorem states: "
+    "theorem two : 1 + 1 = 2"
+)
+"""A question that any working model answers."""
+
+_CONFIRMED_AT_ONCE = 20
+"""Most declarations that one run asks for again to tell who is at fault."""
+
 Database = AsyncConnection | AsyncSession
 """What a query is run on: a connection, or an update's open transaction."""
+
+
+class InformalizationBudgetError(RuntimeError):
+    """More declarations need a description than a run may send to the model.
+
+    Attributes:
+        needed: Declarations that need a request.
+        allowed: Most declarations the run may send.
+    """
+
+    def __init__(self, needed: int, allowed: int) -> None:
+        """Record the two counts and say what to do about them."""
+        self.needed = needed
+        self.allowed = allowed
+        super().__init__(
+            f"{needed} declarations need a description, more than the "
+            f"{allowed} this run may send to the model; nothing was sent. "
+            "Raise the limit to describe them"
+        )
 
 
 class DescriptionsDisabledError(RuntimeError):
@@ -99,14 +127,16 @@ class _Requests:
             self.answered += 1
             self.in_answered.update(names)
 
-    def attempted(self) -> set[str]:
-        """Return the declarations that this run counts as an attempt for.
+    def doubtful(self) -> set[str]:
+        """Return the declarations that the provider may have failed on.
 
         A request without an answer says something about its declarations
-        only while the model answers others. When most requests fail it is
-        the provider that failed, and only those it answered count.
+        only while the model answers others. When most requests fail, it may
+        be the provider that failed.
         """
-        return self.asked if self.answered * 2 >= self.count else self.in_answered
+        if self.answered * 2 >= self.count:
+            return set()
+        return self.asked - self.in_answered
 
 
 async def prepare_records(engine: AsyncEngine) -> None:
@@ -277,6 +307,76 @@ async def _ask(
     return None
 
 
+@dataclass(frozen=True)
+class _CheckedGenerator:
+    """A model that must prove it works whenever it gives no answer."""
+
+    model: TextGenerator
+
+    async def generate(self, prompt: str) -> str | None:
+        """Answer a prompt.
+
+        Raises:
+            ProviderConfigurationError: If there is no answer to this prompt
+                nor to one that any working model answers. It ends the run.
+        """
+        answer = await self._ask(prompt)
+        if not answer and not await self._ask(_CONTROL_PROMPT):
+            raise ProviderConfigurationError("The provider does not answer")
+        return answer
+
+    async def _ask(self, prompt: str) -> str | None:
+        try:
+            return await self.model.generate(prompt)
+        except ProviderConfigurationError:
+            raise
+        except Exception as error:  # Whatever it is, it is no answer.
+            logger.warning("A request that was repeated alone failed: %s", error)
+            return None
+
+
+async def _confirm(
+    engine: AsyncEngine,
+    options: InformalizeOptions,
+    generator: TextGenerator | None,
+    doubtful: set[str],
+    others: set[str],
+) -> set[str]:
+    """Ask again for declarations, to tell their fault from the provider's.
+
+    They are asked for one at a time. After each that gets no answer the
+    model is asked something that it can answer, and unless it does, nothing
+    is held against that declaration and no other is asked for.
+
+    Args:
+        engine: Engine of the working database.
+        options: Informalization options.
+        generator: Model to use in place of the configured one.
+        doubtful: The declarations that got no answer.
+        others: Every other declaration without a description.
+
+    Returns:
+        Those that were asked for while the provider worked.
+    """
+    if not doubtful:
+        return set()
+    left_for_later = set(sorted(doubtful)[_CONFIRMED_AT_ONCE:])
+    alone = replace(options, group_size=1, max_concurrent=1)
+    requests = _Requests()
+    try:
+        async with generator_for_run(
+            generator,
+            options.provider,
+            options.resolved_model,
+            options.reasoning_effort,
+        ) as model:
+            checked = _CheckedGenerator(model)
+            await _ask(engine, alone, checked, others | left_for_later, requests)
+    except RuntimeError as error:
+        logger.error("The provider cannot be asked again: %s", error)
+    return requests.asked
+
+
 async def describe(
     engine: AsyncEngine,
     options: InformalizeOptions,
@@ -312,7 +412,11 @@ async def describe(
     number = await _start_requests(engine, today, len(wanted))
     requests = _Requests()
     failure = await _ask(engine, options, generator, skipped, requests)
-    attempted = {name: wanted[name] for name in requests.attempted()}
+    doubtful = requests.doubtful()
+    others = skipped | wanted.keys() - doubtful
+    confirmed = await _confirm(engine, options, generator, doubtful, others)
+    counted = requests.asked - doubtful | confirmed
+    attempted = {name: wanted[name] for name in counted}
     await _finish_requests(engine, number, len(requests.asked), attempted)
     async with engine.connect() as connection:
         given_up = await exhausted(connection, await _waiting(connection), limit)

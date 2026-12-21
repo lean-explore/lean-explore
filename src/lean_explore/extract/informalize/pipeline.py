@@ -56,9 +56,9 @@ from lean_explore.models import (
 from lean_explore.util.text_generation import TextGenerator, create_text_generator
 
 __all__ = [
-    "InformalizationBudgetError",
     "InformalizationResult",
     "Target",
+    "generator_for_run",
     "informalize_declarations",
 ]
 
@@ -70,25 +70,6 @@ DEFAULT_GROUP_SIZE = 8
 Eight to sixteen measured as accurate as one per request with a model that
 follows the output format, at a fraction of the cost.
 """
-
-
-class InformalizationBudgetError(RuntimeError):
-    """More declarations need a description than a run may send to the model.
-
-    Attributes:
-        needed: Declarations that need a request.
-        allowed: Most declarations the run may send.
-    """
-
-    def __init__(self, needed: int, allowed: int) -> None:
-        """Record the two counts and say what to do about them."""
-        self.needed = needed
-        self.allowed = allowed
-        super().__init__(
-            f"{needed} declarations need a description, more than the "
-            f"{allowed} this run may send to the model; nothing was sent. "
-            "Raise the limit to describe them"
-        )
 
 
 async def _ensure_fingerprint_table(session: AsyncSession) -> None:
@@ -272,7 +253,7 @@ async def _load_targets(
 
 
 @asynccontextmanager
-async def _generator_for_run(
+async def generator_for_run(
     generator: TextGenerator | None,
     provider: str,
     model: str | None,
@@ -320,7 +301,6 @@ async def informalize_declarations(
     limit: int | None = None,
     generator: TextGenerator | None = None,
     packages: Sequence[str] = (),
-    max_generated: int | None = None,
     exclude: Collection[str] = (),
     on_request: Callable[[Sequence[str], bool], None] | None = None,
 ) -> None:
@@ -345,10 +325,6 @@ async def informalize_declarations(
             that is repeated, for a failure or for names missing from an
             answer, can follow requests of a later package. Empty describes
             every declaration.
-        max_generated: Most declarations that may be sent to the model. It
-            is checked once the reused descriptions are stored and before
-            the first request, so a run that would exceed it sends nothing.
-            None sets no limit.
         exclude: Names of declarations to leave without a description, such
             as those the model has failed on too often.
         on_request: Called after each request with the names it asked for and
@@ -358,8 +334,6 @@ async def informalize_declarations(
     Raises:
         ValueError: If the provider or a package is unknown or ``group_size``
             is not positive.
-        InformalizationBudgetError: If more declarations need a request than
-            ``max_generated`` allows.
         RuntimeError: If the provider cannot be set up, rejects the requests
             for a reason no retry can fix, or describes none of the
             declarations.
@@ -386,10 +360,8 @@ async def informalize_declarations(
         remaining = await _apply_cache_phase(
             session, targets, cache, commit_batch_size, ranks
         )
-        if max_generated is not None and len(remaining) > max_generated:
-            raise InformalizationBudgetError(len(remaining), max_generated)
         if remaining:
-            async with _generator_for_run(
+            async with generator_for_run(
                 generator, provider, model, reasoning_effort
             ) as run_generator:
                 await _generate_phase(

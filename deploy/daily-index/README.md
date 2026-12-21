@@ -34,7 +34,7 @@ Three settings bound what the model is asked, and a fourth what is shipped witho
 
 - `max_generated`: the most declarations one run may send.
 - `max_generated_in_window`: the most that the runs of the last `window_days` days may send together, this run included. The working database keeps the count of each run. A run counts what it is about to send before the first request and corrects the count at its end, so a run that dies has been counted in full.
-- `max_attempts`: how many runs may ask for one declaration's description. Only a declaration that was sent is counted, and a run in which the provider answered fewer than half of the requests counts only the requests that it answered: an outage of any length gives nothing up. After that many runs without an answer the declaration is left out of later runs, until its source changes or `build --retry-descriptions` is given, and is counted under `given_up`.
+- `max_attempts`: how many runs may ask for one declaration's description. Only a declaration that was sent is counted, and a run in which the provider answered fewer than half of the requests counts the requests that it answered. The others may be the provider's fault or their own, so up to 20 of their declarations are asked for again, one at a time, and one counts only if the provider answers a test question right after failing on it: an outage gives nothing up. These repeated requests come on top of the limits above. After that many runs without an answer the declaration is left out of later runs, until its source changes or `build --retry-descriptions` is given, and is counted under `given_up`.
 - `max_undescribed_fraction`: the largest share of declarations that may lack a description in a version (step 8).
 
 The limits count declarations, not requests, tokens or money: what a declaration costs depends on the model. Both limits are checked before the first request, on what the update leaves to describe, and before the update is committed, so a night over the limit clears no description and can be repeated with a higher limit. `build --max-generated N` replaces both limits for one run.
@@ -286,7 +286,7 @@ Set `max_generated` a little above the largest day you expect, and `max_generate
 | `build SETTINGS` | `--force`, `--max-generated N`, `--allow-undescribed`, `--retry-descriptions` | Fetch, update, describe and send. Prints a JSON summary: `status` (`built`, `unchanged` or `held`), the version and the counts. |
 | `publish SETTINGS` | `--retry`, `--force`, `--switch-first` | Embed, index and switch to the newest received version. Prints `status` (`published`, `recovered` or `nothing`), the version, the counts and any notes. |
 | `adopt SETTINGS DIRECTORY` | `--as VERSION`, `--copy` | Make an existing index directory the first version: check its indices where it is, write its manifest into it, move it into `versions/` and point `current` at it. `--copy` copies it and leaves the original. The switch command is not run. |
-| `rollback SETTINGS` | `--to VERSION`, `--no-switch` | Make the previous version, or a named kept version, live again, run the switch command and wait until the backend reports that version. |
+| `rollback SETTINGS` | `--to VERSION`, `--no-switch` | Make the previous version, or after an interrupted publication the one live before it, or a named kept version, live again, run the switch command and wait until the backend reports that version. |
 | `status SETTINGS` | `--verify` | Show the live, previous and kept versions, and what is unfinished; with `--verify`, check the live version's files against its manifest. |
 
 The group option `--verbose`, before the command, logs debugging output.
@@ -297,7 +297,7 @@ The group option `--verbose`, before the command, logs debugging output.
 
 `rollback` takes the publish lock, so it waits for no run and exits with 75 if one is in progress. It accepts only a version that `status` lists and whose files match its manifest. If the backend does not follow, the links stay on the version asked for, the notification says so, the exit status is 5, and every publish run tries the switch again. With `--no-switch` the backend is left alone and the output says so; publishing waits until it serves that version.
 
-`adopt` checks the directory before it moves it, and moves it with one rename. A directory on another file system cannot be moved like that; `adopt` then changes nothing and asks for `--copy`. If it is interrupted the index is whole, either where it was or in `versions/`, and the next publish run or a second `adopt` finishes it.
+`adopt` checks the directory before it moves it, and moves it with one rename. A directory on another file system cannot be moved like that; `adopt` then changes nothing and asks for `--copy`. If it is interrupted the index is whole, either where it was or in `versions/`, and running the same `adopt` again finishes it. A publish run finishes it too if the index is in `versions/` already; if not, it publishes nothing and says that `adopt` must be run again. Nothing may change the files of an adopted version afterwards, the backend included: its manifest holds the checksum of each file, and `rollback` and `status --verify` refuse a version that differs from it.
 
 ### Running a command by hand
 

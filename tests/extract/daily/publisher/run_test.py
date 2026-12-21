@@ -15,13 +15,10 @@ from datetime import datetime, timezone
 
 import pytest
 
-from lean_explore.extract.daily.publisher import (
-    PublishError,
-    failure_marker,
-    read_journal,
-    stage_received,
-)
+from lean_explore.extract.daily.publisher import PublishError, read_journal
 from lean_explore.extract.daily.publisher import run as publish_module
+from lean_explore.extract.daily.publisher.journal import failure_marker
+from lean_explore.extract.daily.publisher.staging import stage_received
 from lean_explore.extract.daily.versions import (
     FileRecord,
     current_version,

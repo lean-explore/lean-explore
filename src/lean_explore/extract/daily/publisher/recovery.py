@@ -9,10 +9,12 @@ version it serves is published, and from any other it is made to go back.
 
 import logging
 import shutil
+from pathlib import Path
 
 from lean_explore.extract.daily.publisher.checks import PublishError
 from lean_explore.extract.daily.publisher.health import wait_for_version
 from lean_explore.extract.daily.publisher.journal import (
+    JOURNAL_NAME,
     Change,
     Publication,
     clear_journal,
@@ -27,6 +29,7 @@ from lean_explore.extract.daily.versions import (
     current_version,
     delete_version,
     finish_deletions,
+    list_versions,
     version_directory,
 )
 
@@ -65,16 +68,31 @@ def _serves(settings: PublishSettings, version: str) -> bool:
         return False
 
 
+def is_adoption(root: Path, change: Change) -> bool:
+    """Tell whether a change is an adoption that is not finished."""
+    if change.switch or change.previous or change.discard:
+        return False
+    return set(list_versions(root)) <= {change.target}
+
+
 def _settle_change(settings: PublishSettings, change: Change) -> str | None:
     """Carry out a change that was interrupted.
 
     Raises:
-        PublishError: If the backend did not follow; or, final, once it has
+        PublishError: If the backend did not follow, or an adoption was
+            interrupted that only a person can repeat; or, final, once it has
             and a version was given up, which a person is told.
     """
     root = settings.index_root
     if not version_directory(root, change.target).is_dir():
-        # An adoption that ended before the directory was moved.
+        if is_adoption(root, change):
+            # Without it a received version would become the first, with
+            # nothing to go back to.
+            raise PublishError(
+                f"An adoption ended before {change.target} was in place. Run adopt "
+                f"again, or delete {root / JOURNAL_NAME} to publish without it",
+                condition="adoption",
+            )
         clear_journal(root)
         return None
     followed = carry_out(settings, change)

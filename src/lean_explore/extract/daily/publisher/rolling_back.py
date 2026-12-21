@@ -86,6 +86,9 @@ def roll_back(
         discard = entry.discard
         set_links(root, entry.target, entry.previous)
     live, previous = current_version(root), previous_version(root)
+    if isinstance(entry, Publication) and live == entry.version:
+        # It may have ended before the second link was set.
+        previous = entry.before
     target = version or previous
     if target is None:
         raise ValueError("There is no previous version to roll back to")

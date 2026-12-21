@@ -82,7 +82,11 @@ def describe_database(database: Path, previous: Path | None) -> Counts:
         previous: The previous version's database, or None before the first.
 
     Returns:
-        What ``database_counts`` and ``compare_databases`` return, in one.
+        What ``database_counts`` returns; ``added`` and ``removed``
+        declarations, by name; ``changed`` ones, whose module, docstring,
+        source or dependencies differ; and ``newly_described`` ones, which
+        have a description that the previous version did not have. Before the
+        first version everything is new.
     """
     with closing(sqlite3.connect(read_only_uri(database), uri=True)) as connection:
         connection.isolation_level = None
@@ -116,28 +120,6 @@ def _changes(
         "removed": removed,
         "newly_described": newly_described,
     }
-
-
-def compare_databases(database: Path, previous: Path | None) -> Counts:
-    """Count how a database differs from that of the previous version.
-
-    Args:
-        database: The database to describe.
-        previous: The previous version's database, or None before the first
-            version, when every declaration is new.
-
-    Returns:
-        ``added`` and ``removed`` declarations, by name; ``changed`` ones,
-        whose module, docstring, source or dependencies differ; and
-        ``newly_described`` ones, which have a description the previous
-        version did not have.
-    """
-    with closing(sqlite3.connect(read_only_uri(database), uri=True)) as connection:
-        if previous is not None:
-            connection.execute(
-                "ATTACH DATABASE ? AS previous", (read_only_uri(previous),)
-            )
-        return _changes(connection, previous is not None, _counts(connection))
 
 
 def snapshot_database(database: Path, destination: Path) -> None:
