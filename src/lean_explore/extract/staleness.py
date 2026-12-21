@@ -15,7 +15,6 @@ from typing import Any, cast
 from sqlalchemy import Table, bindparam, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from lean_explore.extract._cache import chunked
 from lean_explore.extract.informalize.targets import (
     DECLARATION_COLUMNS,
     Contexts,
@@ -26,6 +25,7 @@ from lean_explore.extract.informalize.targets import (
     load_term_index,
 )
 from lean_explore.extract.informalize.terms import TermIndex
+from lean_explore.extract.update_rows import execute_many
 from lean_explore.models import Declaration, InformalizationInput
 
 _DECLARATIONS = cast(Table, Declaration.__table__)
@@ -99,24 +99,16 @@ def check(
     return current != fingerprint, None
 
 
-async def _execute_many(
-    session: AsyncSession, statement: Any, rows: list[dict[str, Any]]
-) -> None:
-    """Run a statement once per row, a batch at a time."""
-    for batch in chunked(rows, 1000):
-        await session.execute(statement, list(batch))
-
-
 async def _clear(session: AsyncSession, stale: list[tuple[int, str]]) -> None:
     """Clear the descriptions, embeddings and fingerprints of the given rows."""
-    await _execute_many(
+    await execute_many(
         session,
         update(_DECLARATIONS)
         .where(_DECLARATIONS.c.id == bindparam("row_id"))
         .values(informalization=None, informalization_embedding=None),
         [{"row_id": identifier} for identifier, _ in stale],
     )
-    await _execute_many(
+    await execute_many(
         session,
         delete(_FINGERPRINTS).where(_FINGERPRINTS.c.name == bindparam("gone")),
         [{"gone": name} for _, name in stale],
@@ -160,7 +152,7 @@ async def clear_stale_descriptions(
         elif names is not None:
             adopted.append({"described": name, "quoted": json.dumps(list(names))})
     await _clear(session, stale)
-    await _execute_many(
+    await execute_many(
         session,
         update(_FINGERPRINTS)
         .where(_FINGERPRINTS.c.name == bindparam("described"))

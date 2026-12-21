@@ -7,13 +7,15 @@ import json
 import pytest
 
 from lean_explore.extract import versions
+from lean_explore.extract.packages.config import PackageConfig
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
+from lean_explore.extract.source.fetch import fetch_package_sources
 from lean_explore.extract.versions import (
     PROMPT_KEY,
     current_versions,
     incomplete_checkouts,
 )
-from tests.extract.source.fixtures import git, make_repository
+from tests.extract.source.fixtures import commit_files, git, make_repository
 
 
 def test_current_versions_reads_fetched_source_packages(tmp_path, monkeypatch):
@@ -52,7 +54,7 @@ def test_whole_checkout_is_complete(tmp_path):
     repository = _checkout(tmp_path, "flt")
     (repository / "notes.txt").write_text("untracked")
 
-    assert incomplete_checkouts(tmp_path, ["flt"]) == []
+    assert incomplete_checkouts(tmp_path, ["flt"]) == {}
 
 
 def test_checkout_with_a_missing_or_modified_file_is_incomplete(tmp_path):
@@ -61,10 +63,8 @@ def test_checkout_with_a_missing_or_modified_file_is_incomplete(tmp_path):
     (_checkout(tmp_path, "cslib") / "Pkg" / "A.lean").write_text("def a := 9\n")
     _checkout(tmp_path, "batteries")
 
-    assert incomplete_checkouts(tmp_path, ["flt", "cslib", "batteries"]) == [
-        "flt",
-        "cslib",
-    ]
+    incomplete = incomplete_checkouts(tmp_path, ["flt", "cslib", "batteries"])
+    assert sorted(incomplete) == ["cslib", "flt"]
 
 
 def test_sparse_checkout_is_incomplete(tmp_path):
@@ -73,7 +73,7 @@ def test_sparse_checkout_is_incomplete(tmp_path):
     git(repository, "sparse-checkout", "set", "--no-cone", "Pkg/A.lean")
 
     assert not (repository / "Pkg" / "B.lean").exists()
-    assert incomplete_checkouts(tmp_path, ["flt"]) == ["flt"]
+    assert "flt" in incomplete_checkouts(tmp_path, ["flt"])
 
 
 def test_default_package_keeps_its_recorded_digest():
@@ -138,4 +138,20 @@ def test_clone_without_a_commit_is_not_fetched(tmp_path):
 def test_clone_that_git_cannot_read_is_incomplete(tmp_path):
     """A broken clone is not taken for a whole checkout."""
     (tmp_path / "flt" / "source").mkdir(parents=True)
-    assert incomplete_checkouts(tmp_path, ["flt"]) == ["flt"]
+    assert "flt" in incomplete_checkouts(tmp_path, ["flt"])
+
+
+def test_links_checked_out_as_files_are_not_modifications(tmp_path, registry):
+    """A checkout is compared under the policy it was made with."""
+    origin = make_repository(tmp_path / "origin", {"A.lean": "def a := 1\n"})
+    (origin / "Linked").symlink_to("/etc")
+    commit_files(origin, {}, "Add a link")
+    for name, curated in (("found", False), ("named", True)):
+        registry[name] = PackageConfig(
+            name, origin.as_uri(), [], git_ref="main", curated=curated
+        )
+        fetch_package_sources(registry[name], tmp_path / "lean")
+
+    assert incomplete_checkouts(tmp_path / "lean", ["found", "named"]) == {}
+    registry["found"].curated = True
+    assert set(incomplete_checkouts(tmp_path / "lean", ["found"])) == {"found"}

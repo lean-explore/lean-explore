@@ -11,8 +11,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from lean_explore.extract import update as update_module
+from lean_explore.extract.docgen.parser import Extraction
 from lean_explore.extract.ownership import package_by_prefix
-from lean_explore.extract.packages.registry import UNREAD_REGISTRY_FILES
+from lean_explore.extract.packages.registry import (
+    REGISTRY_FILES,
+    UNREAD_REGISTRY_FILES,
+)
 from lean_explore.extract.packages.registry_file import (
     install_registry,
     merge_packages,
@@ -38,6 +42,7 @@ def _install(curated: list[dict], found: list[dict] = ()) -> None:
     """Install a curated registry file and one that a tool wrote."""
     groups = [[parse_package(entry) for entry in group] for group in (curated, found)]
     install_registry(merge_packages(groups))
+    REGISTRY_FILES[:] = ["curated.json", "found.json"]
 
 
 def declared(name: str, package: str, text: str = "0"):
@@ -129,7 +134,11 @@ async def test_name_stays_with_its_package_whatever_the_order(
     assert (await load_by_name(engine))["main"].source_text == "def main := 1"
 
     sources["versions"] = _versions("curated", "one", "two", commit="c3")
-    sources["declarations"] = [declared("C.a", "curated"), both[1]]
+    sources["declarations"] = [
+        declared("C.a", "curated"),
+        declared("one.left", "one"),
+        both[1],
+    ]
     await update_declarations(engine)
 
     assert (await load_by_name(engine))["main"].source_text == "def main := 2"
@@ -182,9 +191,11 @@ async def test_found_package_with_a_bad_checkout_is_left_out_alone(
 
     def extract(lean_root, packages=None):
         asked.append(packages)
-        return [declared("C.b", "curated")]
+        return Extraction([declared("C.b", "curated")])
 
-    monkeypatch.setattr(update_module, "incomplete_checkouts", lambda *_: ["one"])
+    monkeypatch.setattr(
+        update_module, "incomplete_checkouts", lambda *_: {"one": "is sparse"}
+    )
     monkeypatch.setattr(update_module, "extract_all_packages", extract)
     found["versions"] = _versions("curated", "one", "two", commit="c2")
 
@@ -194,9 +205,11 @@ async def test_found_package_with_a_bad_checkout_is_left_out_alone(
     assert set(await load_by_name(engine)) == {"C.b", "One.a"}
     assert dict(summary.refused)["one"].startswith("its checkout is sparse")
 
-    monkeypatch.setattr(update_module, "incomplete_checkouts", lambda *_: ["curated"])
+    monkeypatch.setattr(
+        update_module, "incomplete_checkouts", lambda *_: {"curated": "is sparse"}
+    )
     found["versions"] = _versions("curated", "one", "two", commit="c3")
-    with pytest.raises(UpdateRefusedError, match="checkout of curated"):
+    with pytest.raises(UpdateRefusedError, match="that of curated is sparse"):
         await update_declarations(engine)
     await engine.dispose()
 
@@ -218,7 +231,7 @@ async def test_found_package_without_its_dependency_is_left_out(
 
     def extract(lean_root, packages=None):
         asked.append(packages)
-        return [declared("C.a", "curated")]
+        return Extraction([declared("C.a", "curated")])
 
     monkeypatch.setattr(update_module, "extract_all_packages", extract)
     sources["versions"] = _versions("curated", "two", "three")
@@ -315,7 +328,9 @@ async def test_pruning_removes_the_rows_and_the_clone(removed, tmp_path):
         (lean_root / name / "source" / ".git").mkdir(parents=True)
     (lean_root / "workspace").mkdir()
 
-    summary = await update_declarations(engine, lean_root, prune=Prune(enabled=True))
+    summary = await update_declarations(
+        engine, lean_root, prune=Prune(enabled=True, after_days=0)
+    )
 
     assert (summary.pruned, summary.orphaned) == (1, 0)
     assert summary.outdates_indices
@@ -331,11 +346,13 @@ async def test_pruning_happens_also_when_no_package_has_moved(removed, found):
     await update_declarations(engine)
     assert (await update_declarations(engine)).skipped
 
-    summary = await update_declarations(engine, prune=Prune(enabled=True))
+    summary = await update_declarations(engine, prune=Prune(enabled=True, after_days=0))
 
     assert summary.pruned == 1 and not summary.skipped
     assert "One.a" not in await load_by_name(engine)
-    assert (await update_declarations(engine, prune=Prune(enabled=True))).skipped
+    assert (
+        await update_declarations(engine, prune=Prune(enabled=True, after_days=0))
+    ).skipped
     await engine.dispose()
 
 
@@ -347,7 +364,9 @@ async def test_pruning_too_much_at_once_removes_nothing(removed, tmp_path, caplo
 
     with caplog.at_level("ERROR"):
         summary = await update_declarations(
-            engine, lean_root, prune=Prune(enabled=True, max_fraction=0.01)
+            engine,
+            lean_root,
+            prune=Prune(enabled=True, after_days=0, max_fraction=0.01),
         )
 
     assert (summary.pruned, summary.orphaned) == (0, 1)
@@ -362,7 +381,9 @@ async def test_nothing_is_pruned_while_a_registry_file_is_unread(removed):
     engine = await removed()
     UNREAD_REGISTRY_FILES.append("found.json")
     try:
-        summary = await update_declarations(engine, prune=Prune(enabled=True))
+        summary = await update_declarations(
+            engine, prune=Prune(enabled=True, after_days=0)
+        )
     finally:
         UNREAD_REGISTRY_FILES.clear()
 

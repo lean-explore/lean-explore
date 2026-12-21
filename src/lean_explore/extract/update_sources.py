@@ -13,7 +13,7 @@ read as if it were. What happens then depends on who chose the package:
   that nobody has read cannot hold up the rest.
 """
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping
 
 from lean_explore.extract.packages.config import ExtractionMethod
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
@@ -29,11 +29,12 @@ def _curated(names: Collection[str]) -> list[str]:
     return sorted(name for name in names if PACKAGE_REGISTRY[name].curated)
 
 
-def refuse_incomplete(incomplete: Sequence[str]) -> dict[str, str]:
+def refuse_incomplete(incomplete: Mapping[str, str]) -> dict[str, str]:
     """Refuse the packages whose checkout is not the whole of its commit.
 
     Args:
-        incomplete: Registry names of the packages with such a checkout.
+        incomplete: What is wrong with the checkout of each such package, by
+            registry name.
 
     Returns:
         Why each of them that nobody curated is left out, by name.
@@ -44,11 +45,10 @@ def refuse_incomplete(incomplete: Sequence[str]) -> dict[str, str]:
     curated = _curated(incomplete)
     if curated:
         raise UpdateRefusedError(
-            f"The checkout of {', '.join(curated)} is sparse or has missing "
-            "or modified files, so it is not what its commit holds; fetch it again"
+            "A checkout is not what its commit holds; fetch it again: "
+            + "; ".join(f"that of {name} {incomplete[name]}" for name in curated)
         )
-    reason = "its checkout is sparse or has missing or modified files"
-    return {name: reason for name in incomplete}
+    return {name: f"its checkout {incomplete[name]}" for name in incomplete}
 
 
 def refuse_without_dependencies(

@@ -5,6 +5,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from lean_explore.extract import update
+from lean_explore.extract.docgen.parser import Extraction
 from lean_explore.extract.update import update_declarations
 from lean_explore.extract.versions import PROMPT_KEY
 from lean_explore.models import InformalizationInput, StatementContext
@@ -272,9 +273,11 @@ async def test_new_prompt_version_checks_descriptions_without_parsing(
     engine = await described_database(tmp_path, [stored("A")], previous_runs)
     parses = []
     monkeypatch.setattr(
-        update, "extract_all_packages", lambda root: parses.append(1) or [parsed("A")]
+        update,
+        "extract_all_packages",
+        lambda root: parses.append(1) or Extraction([parsed("A")]),
     )
-    monkeypatch.setattr(update, "incomplete_checkouts", lambda *_: [])
+    monkeypatch.setattr(update, "incomplete_checkouts", lambda *_: {})
     monkeypatch.setattr(
         update,
         "current_versions",
@@ -328,7 +331,9 @@ async def test_incomplete_checkout_is_refused(tmp_path, previous_runs, sources):
     """A checkout that is not the whole commit is not read at all."""
     engine = await described_database(tmp_path, [stored("A")], previous_runs)
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(update, "incomplete_checkouts", lambda *_: ["mathlib"])
+        patch.setattr(
+            update, "incomplete_checkouts", lambda *_: {"mathlib": "is sparse"}
+        )
         with pytest.raises(update.UpdateRefusedError, match="mathlib"):
             await update_declarations(engine)
 

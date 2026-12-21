@@ -1,9 +1,13 @@
 """Tests for parsing command-line option values."""
 
+import inspect
+
 import click
 import pytest
 from click.testing import CliRunner
 
+from lean_explore.config import Config
+from lean_explore.extract import __main__ as pipeline
 from lean_explore.extract.options import (
     embedding_devices_for,
     embedding_options,
@@ -49,3 +53,19 @@ def test_batch_size_must_be_positive(value):
 
     assert result.exit_code == 2
     assert "--embedding-batch-size" in result.output
+
+
+def test_every_option_is_a_parameter_of_the_pipeline(tmp_path, monkeypatch):
+    """An option the pipeline does not know would fail only once a run starts."""
+    signature = inspect.signature(pipeline.run_pipeline)
+    bound = []
+    monkeypatch.setattr(Config, "DATA_DIRECTORY", tmp_path)
+
+    async def bind(**arguments):
+        bound.append(signature.bind(**arguments))
+
+    monkeypatch.setattr(pipeline, "run_pipeline", bind)
+
+    result = CliRunner().invoke(pipeline.main, [], catch_exceptions=False)
+
+    assert result.exit_code == 0 and len(bound) == 1
