@@ -22,15 +22,27 @@ The module also decides whether a run is too degraded to replace the previous
 registry.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
 
 from lean_explore.extract.discovery.candidates import Candidate, package_name
-from lean_explore.extract.discovery.classify import Prompt, Verdict, should_index
-from lean_explore.extract.discovery.report.registry import registry_entry
+from lean_explore.extract.discovery.classify import (
+    CLASSIFICATIONS,
+    Prompt,
+    should_index,
+)
+from lean_explore.extract.discovery.report.registry import (
+    PublishedEntry,
+    RegistryEntry,
+    registry_entry,
+)
 from lean_explore.extract.discovery.selection import Funnel, FunnelStep
 from lean_explore.extract.discovery.settings import DiscoverySettings
-from lean_explore.extract.discovery.storage import DiscoveryStore, failure_reason
+from lean_explore.extract.discovery.storage import (
+    DiscoveryStore,
+    current_record,
+    failure_reason,
+)
 
 
 @dataclass
@@ -46,51 +58,37 @@ class Selection:
         step: Funnel step of the classification stage.
     """
 
-    entries: list[dict[str, Any]] = field(default_factory=list)
-    registry: list[dict[str, Any]] = field(default_factory=list)
-    carried: list[dict[str, Any]] = field(default_factory=list)
-    held: list[dict[str, Any]] = field(default_factory=list)
+    entries: list[RegistryEntry] = field(default_factory=list)
+    registry: list[RegistryEntry] = field(default_factory=list)
+    carried: list[PublishedEntry] = field(default_factory=list)
+    held: list[RegistryEntry] = field(default_factory=list)
     step: FunnelStep = field(default_factory=lambda: FunnelStep("classify"))
 
     @property
-    def published(self) -> list[dict[str, Any]]:
+    def published(self) -> list[RegistryEntry | PublishedEntry]:
         """Every entry of the new registry."""
         return [*self.registry, *self.carried]
 
 
-def selected_verdict(
-    cached: tuple[str | None, dict[str, Any]] | None,
-    prompt: Prompt,
-    settings: DiscoverySettings,
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Return the verdict that applies to a prompt, and why it does not select.
-
-    Returns:
-        ``(verdict, reason)``. Both are None when no verdict was stored for
-        this fingerprint. The reason alone is None when the verdict selects
-        the repository.
-    """
-    if cached is None or cached[0] != prompt.fingerprint:
-        return None, None
-    record = cached[1]
-    fields = {key: record[key] for key in Verdict.__dataclass_fields__}
-    if should_index(Verdict(**fields), settings):
-        return record, None
-    return record, f"declined-{record['category']}"
-
-
 def _admit_new(
     selection: Selection,
-    new: list[tuple[str, dict[str, Any]]],
+    new: Mapping[str, RegistryEntry],
     settings: DiscoverySettings,
 ) -> None:
     """Hold, admit or defer the selected packages the last registry lacked.
 
     Packages with more stars come first, so the budget goes to them.
+
+    Args:
+        selection: Selection to add the entries and the counts to.
+        new: The entries, by lowercase ``owner/name`` of the repository.
+        settings: Cap, budget, review threshold and approved repositories.
     """
     budget = settings.new_declaration_budget
     approved = {name.lower() for name in settings.approved_repositories}
-    for key, entry in sorted(new, key=lambda item: (-item[1]["stars"], item[0])):
+    for key, entry in sorted(
+        new.items(), key=lambda item: (-item[1]["stars"], item[0])
+    ):
         cost = min(entry["declarations"], settings.declaration_cap)
         if entry["declarations"] > settings.review_declarations and key not in approved:
             selection.held.append(entry)
@@ -107,7 +105,7 @@ def select(
     candidates: list[Candidate],
     prompts: list[Prompt],
     settings: DiscoverySettings,
-    previous: dict[str, dict[str, Any]],
+    previous: Mapping[str, PublishedEntry],
 ) -> Selection:
     """Pair candidates with their verdicts and apply the cost limits.
 
@@ -122,20 +120,14 @@ def select(
         The entries, the registry, the held entries and the funnel step.
         ``carry_over`` fills in the carried entries.
     """
-    verdicts = store.stage("classifications")
+    verdicts = store.results(CLASSIFICATIONS)
     failures = store.failures("classifications")
     selection = Selection()
-    new = []
+    new: dict[str, RegistryEntry] = {}
     for candidate, prompt in zip(candidates, prompts, strict=True):
-        key = candidate.record["key"]
-        verdict, reason = selected_verdict(verdicts.get(key), prompt, settings)
-        entry = registry_entry(
-            candidate.record,
-            candidate.probe,
-            candidate.sources,
-            verdict,
-            settings.declaration_cap,
-        )
+        key = candidate.repository.key
+        verdict = current_record(verdicts.get(key), prompt.fingerprint)
+        entry = registry_entry(candidate, verdict, settings.declaration_cap)
         selection.entries.append(entry)
         if verdict is None:
             selection.step.leave_unfinished(
@@ -144,22 +136,22 @@ def select(
                     failures.get(key), prompt.attempt_key, "not-classified", settings
                 ),
             )
-        elif reason:
-            selection.step.rejected[reason] += 1
+        elif not should_index(verdict, settings):
+            selection.step.rejected[f"declined-{verdict.category}"] += 1
         elif not entry["repo"] or not entry["ref"]:
             selection.step.rejected["invalid-entry"] += 1
         elif entry["name"] in previous:
             selection.registry.append(entry)
         else:
-            new.append((key, entry))
+            new[key] = entry
     _admit_new(selection, new, settings)
     selection.step.remaining = len(selection.registry)
     return selection
 
 
 def carry_over(
-    funnel: Funnel, previous: dict[str, dict[str, Any]], declaration_cap: int
-) -> list[dict[str, Any]]:
+    funnel: Funnel, previous: Mapping[str, PublishedEntry], declaration_cap: int
+) -> list[PublishedEntry]:
     """Return the previous entries of repositories without a current result.
 
     An entry is unchanged but for ``max_declarations``, which a lower cap
@@ -183,10 +175,17 @@ def carry_over(
     ]
 
 
-def _stage_shares(
-    funnel: Funnel, settings: DiscoverySettings
-) -> list[tuple[str, float, float]]:
-    """Return, per threshold, a label, the measured share and its limit."""
+@dataclass(frozen=True)
+class _Share:
+    """The share of the repositories in some state, and the most allowed."""
+
+    label: str
+    share: float
+    limit: float
+
+
+def _stage_shares(funnel: Funnel, settings: DiscoverySettings) -> list[_Share]:
+    """Measure what the thresholds on unfinished work apply to."""
     steps = {step.stage: step for step in funnel.steps}
     probe, sources = steps["probe"], steps["sources"]
     listed = max(steps["metadata"].remaining, 1)
@@ -194,9 +193,11 @@ def _stage_shares(
     not_parsed = sources.rejected["not-parsed"]
     failed = len(sources.unfinished) - not_parsed
     return [
-        ("not probed", len(probe.unfinished) / listed, settings.max_not_probed_share),
-        ("not parsed", not_parsed / reachable, settings.max_not_parsed_share),
-        (
+        _Share(
+            "not probed", len(probe.unfinished) / listed, settings.max_not_probed_share
+        ),
+        _Share("not parsed", not_parsed / reachable, settings.max_not_parsed_share),
+        _Share(
             "failed to fetch or parse",
             failed / reachable,
             settings.max_fetch_failed_share,
@@ -207,7 +208,7 @@ def _stage_shares(
 def degradation(
     funnel: Funnel,
     selection: Selection,
-    previous: dict[str, dict[str, Any]],
+    previous: Mapping[str, PublishedEntry],
     settings: DiscoverySettings,
 ) -> list[str]:
     """List the reasons a run should not replace the previous registry.
@@ -223,9 +224,10 @@ def degradation(
         registry may be written.
     """
     problems = [
-        f"{share:.1%} of the repositories are {label} (limit {limit:.1%})"
-        for label, share, limit in _stage_shares(funnel, settings)
-        if share > limit
+        f"{item.share:.1%} of the repositories are {item.label} "
+        f"(limit {item.limit:.1%})"
+        for item in _stage_shares(funnel, settings)
+        if item.share > item.limit
     ]
     if previous:
         kept = {entry["name"] for entry in selection.published}

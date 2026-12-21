@@ -18,25 +18,46 @@ causes it is alone.
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Any
+from typing import TypeVar
 
-from lean_explore.extract.discovery.github.client import GithubClient, GithubError
+from pydantic import TypeAdapter
+
+from lean_explore.extract.discovery import json_values
+from lean_explore.extract.discovery.github.client import (
+    GithubClient,
+    GithubError,
+    GraphqlError,
+)
 from lean_explore.extract.discovery.github.project_files import (
     clean_readme,
     normalise_probe,
+)
+from lean_explore.extract.discovery.records import (
+    MISSING_PROBE,
+    ListedRepository,
+    Probe,
 )
 from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.discovery.storage import (
     SYSTEMIC_FAILURE_STREAK,
     DiscoveryStore,
     FailureLog,
+    Stage,
     StageOutcome,
+    current_record,
 )
 from lean_explore.extract.discovery.workers import finished_work
 
 logger = logging.getLogger(__name__)
+
+Item = TypeVar("Item")
+Result = TypeVar("Result")
+
+PROBES = Stage("probes", TypeAdapter(Probe))
+"""Cached probes, computed from the push date of the repository."""
 
 BATCH_SIZE = 25
 _SPLIT_STATUSES = (200, 500, 502, 504)
@@ -76,7 +97,7 @@ def _readme_query(names: list[str]) -> str:
     return f"query({parameters}) {{ {' '.join(fields)} }}"
 
 
-def _node_failures(errors: list[dict[str, Any]]) -> tuple[set[Any], set[Any]]:
+def _node_failures(errors: Sequence[GraphqlError]) -> tuple[set[object], set[object]]:
     """Sort the errors of a probe query by what they say about a node.
 
     Returns:
@@ -84,21 +105,19 @@ def _node_failures(errors: list[dict[str, Any]]) -> tuple[set[Any], set[Any]]:
         of which it could not read something. A field that could not be read
         is null, exactly like a file that does not exist.
     """
-    missing: set[Any] = set()
-    unread: set[Any] = set()
+    missing: set[object] = set()
+    unread: set[object] = set()
     for error in errors:
-        path = error.get("path") or []
-        if len(path) < 2 or path[0] != "nodes":
+        if len(error.path) < 2 or error.path[0] != "nodes":
             continue
-        not_found = error.get("type") == _NOT_FOUND and len(path) == 2
-        (missing if not_found else unread).add(path[1])
+        not_found = error.kind == _NOT_FOUND and len(error.path) == 2
+        (missing if not_found else unread).add(error.path[1])
     return missing, unread
 
 
 def _in_halves(
-    ask: Callable[[list[dict[str, Any]]], list[dict[str, Any] | GithubError]],
-    items: list[dict[str, Any]],
-) -> list[dict[str, Any] | GithubError]:
+    ask: Callable[[list[Item]], list[Result | Exception]], items: list[Item]
+) -> list[Result | Exception]:
     """Ask about a batch, halving it while one of its repositories may be at fault.
 
     Args:
@@ -119,123 +138,118 @@ def _in_halves(
     return _in_halves(ask, items[:middle]) + _in_halves(ask, items[middle:])
 
 
-def _query_nodes(
-    client: GithubClient, records: list[dict[str, Any]]
-) -> list[dict[str, Any] | GithubError]:
-    """Read the repository nodes of a batch with one query.
+def _read_node(node: dict[str, object], key: str) -> Probe | Exception:
+    """Turn the node of one repository into its probe or an error."""
+    try:
+        return normalise_probe(node)
+    except Exception as error:  # noqa: BLE001 - it must cost this repository alone
+        logger.warning("Reading the probe of %s raised %r", key, error)
+        return error
+
+
+def _query_probes(
+    client: GithubClient, repositories: list[ListedRepository]
+) -> list[Probe | Exception]:
+    """Probe a batch of repositories with one query.
 
     Returns:
-        For each record, in order: the repository node, ``{"missing": True}``
-        when GitHub reports the node as not found, or an error when it could
-        not read all of it.
+        For each repository, in order: its probe, which says so when GitHub
+        reports the node as not found, or an error when not all of it could be
+        read.
 
     Raises:
         GithubError: If the query as a whole fails.
     """
-    data, errors = client.graphql(
-        PROBE_QUERY, {"ids": [record["node_id"] for record in records]}
+    answer = client.graphql(
+        PROBE_QUERY, {"ids": [repository.node_id for repository in repositories]}
     )
-    nodes = data.get("nodes")
-    if not isinstance(nodes, list) or len(nodes) != len(records):
+    nodes = answer.data.get("nodes")
+    if not isinstance(nodes, list) or len(nodes) != len(repositories):
         raise GithubError(200, "the answer does not match the query")
-    missing, unread = _node_failures(errors)
-    results: list[dict[str, Any] | GithubError] = []
-    for position, node in enumerate(nodes):
+    missing, unread = _node_failures(answer.errors)
+    results: list[Probe | Exception] = []
+    for position, (node, repository) in enumerate(zip(nodes, repositories)):
         if position in unread:
             results.append(GithubError(200, "part of the node could not be read"))
         elif isinstance(node, dict) and node:
-            results.append(node)
+            results.append(_read_node(node, repository.key))
         elif position in missing:
-            results.append({"missing": True})
+            results.append(MISSING_PROBE)
         else:
             results.append(GithubError(200, "empty node without a not-found error"))
     return results
 
 
+@dataclass(frozen=True)
+class _OtherReadme:
+    """A README not named ``README.md``, to be read for the probe of a batch."""
+
+    position: int
+    probe: Probe
+    node_id: str
+    name: str
+
+
 def _query_readmes(
-    client: GithubClient, wanted: list[dict[str, Any]]
-) -> list[dict[str, Any] | GithubError]:
+    client: GithubClient, wanted: list[_OtherReadme]
+) -> list[str | Exception]:
     """Read one named README per repository with one query.
 
-    Args:
-        client: GitHub client.
-        wanted: The ``node_id`` and the README ``name`` of each repository.
-
     Returns:
-        For each repository, in order: ``{"readme": <text>}``, or an error when
-        the README could not be read.
+        For each README, in order: its cleaned text, or an error when it could
+        not be read.
 
     Raises:
         GithubError: If the query as a whole fails.
     """
-    data, errors = client.graphql(
-        _readme_query([item["name"] for item in wanted]),
-        {f"id{index}": item["node_id"] for index, item in enumerate(wanted)},
+    answer = client.graphql(
+        _readme_query([item.name for item in wanted]),
+        {f"id{index}": item.node_id for index, item in enumerate(wanted)},
     )
-    unread = {error["path"][0] for error in errors if error.get("path")}
-    results: list[dict[str, Any] | GithubError] = []
+    unread = {error.path[0] for error in answer.errors if error.path}
+    results: list[str | Exception] = []
     for index in range(len(wanted)):
-        node = data.get(f"r{index}")
+        node = answer.data.get(f"r{index}")
         if f"r{index}" in unread or not isinstance(node, dict):
             results.append(GithubError(200, "the README could not be read"))
         else:
-            text = (node.get("object") or {}).get("text")
-            results.append({"readme": clean_readme(text)})
+            blob = json_values.fields(node.get("object"))
+            results.append(clean_readme(json_values.optional_text(blob.get("text"))))
     return results
 
 
 def _fetch_other_readmes(
     client: GithubClient,
-    results: list[dict[str, Any] | Exception],
-    records: list[dict[str, Any]],
+    results: list[Probe | Exception],
+    repositories: list[ListedRepository],
 ) -> None:
     """Fill in READMEs not named ``README.md``, in place.
 
     The result of a repository whose README could not be read is replaced by
     the error, so that a probe without its README is never stored.
     """
-    pending = []
-    for position, (probe, record) in enumerate(zip(results, records)):
-        name = probe.get("readme_name") if isinstance(probe, dict) else None
-        if name not in (None, "README.md"):
-            wanted = {"node_id": record["node_id"], "name": name}
-            pending.append((position, probe, wanted))
+    pending = [
+        _OtherReadme(position, probe, repository.node_id, probe.readme_name)
+        for position, (probe, repository) in enumerate(zip(results, repositories))
+        if isinstance(probe, Probe) and probe.readme_name not in (None, "README.md")
+    ]
     if not pending:
         return
-    readmes = _in_halves(
-        lambda wanted: _query_readmes(client, wanted), [item[2] for item in pending]
-    )
-    for (position, probe, _), readme in zip(pending, readmes):
-        if isinstance(readme, GithubError):
-            results[position] = readme
-        elif isinstance(probe, dict):
-            probe.update(readme)
-
-
-def _read_node(
-    node: dict[str, Any] | GithubError, record: dict[str, Any]
-) -> dict[str, Any] | Exception:
-    """Turn the answer about one repository into a probe record or an error."""
-    if isinstance(node, GithubError):
-        return node
-    if node.get("missing"):
-        return {"pushed_at": record["pushed_at"], "missing": True}
-    try:
-        return normalise_probe(node, record["pushed_at"])
-    except Exception as error:  # noqa: BLE001 - it must cost this repository alone
-        logger.warning("Reading the probe of %s raised %r", record["key"], error)
-        return error
+    readmes = _in_halves(lambda wanted: _query_readmes(client, wanted), pending)
+    for item, readme in zip(pending, readmes):
+        results[item.position] = (
+            replace(item.probe, readme=readme) if isinstance(readme, str) else readme
+        )
 
 
 def _probe_batch(
-    client: GithubClient, batch: list[dict[str, Any]], log: FailureLog
-) -> list[dict[str, Any] | Exception]:
-    """Probe one batch; each result is a probe record or an error."""
+    client: GithubClient, batch: list[ListedRepository], log: FailureLog
+) -> list[Probe | Exception]:
+    """Probe one batch; each result is a probe or an error."""
     if log.aborted:
         return []
     try:
-        nodes = _in_halves(lambda records: _query_nodes(client, records), batch)
-        results = [_read_node(node, record) for node, record in zip(nodes, batch)]
+        results = _in_halves(lambda items: _query_probes(client, items), batch)
         _fetch_other_readmes(client, results, batch)
         return results
     except Exception as error:  # noqa: BLE001 - one batch must not end the stage
@@ -246,27 +260,29 @@ def _probe_batch(
 def _save_batch(
     store: DiscoveryStore,
     log: FailureLog,
-    batch: list[dict[str, Any]],
-    results: list[dict[str, Any] | Exception],
+    batch: list[ListedRepository],
+    results: list[Probe | Exception],
 ) -> None:
     """Store the probes of a batch, then count the repositories that failed."""
     failed = []
-    for result, record in zip(results, batch):
+    for result, repository in zip(results, batch):
         if isinstance(result, Exception):
-            failed.append((record, result))
+            failed.append((repository, result))
         else:
-            store.save_stage("probes", record["key"], record["pushed_at"], result)
+            store.save_result(PROBES, repository.key, repository.pushed_at, result)
             log.succeeded()
-    for record, error in failed:
+    for repository, error in failed:
         external = isinstance(error, GithubError) and error.external
         detail = str(error) if isinstance(error, GithubError) else repr(error)
-        log.failed(record["key"], record["pushed_at"], "probe-failed", detail, external)
+        log.failed(
+            repository.key, repository.pushed_at, "probe-failed", detail, external
+        )
 
 
 def probe_repositories(
     client: GithubClient,
     store: DiscoveryStore,
-    records: list[dict[str, Any]],
+    repositories: list[ListedRepository],
     settings: DiscoverySettings,
     jobs: int = 4,
     abort_after: int = SYSTEMIC_FAILURE_STREAK,
@@ -277,7 +293,7 @@ def probe_repositories(
     Args:
         client: GitHub client.
         store: Discovery cache; probes are saved as each batch completes.
-        records: Listed repositories to probe if needed.
+        repositories: Listed repositories to probe if needed.
         settings: Discovery settings (attempts and backoff).
         jobs: Number of queries in flight at once.
         abort_after: Repositories that fail in a row and so stop the stage.
@@ -286,19 +302,16 @@ def probe_repositories(
     Returns:
         How many repositories were probed and how many of them failed.
     """
-    cached = store.stage("probes")
+    cached = store.results(PROBES)
     now = now or datetime.now(timezone.utc)
     log = FailureLog(store, "probes", settings, now, abort_after)
     stale = [
-        record
-        for record in records
-        if (
-            record["key"] not in cached
-            or cached[record["key"]][0] != record["pushed_at"]
-        )
-        and log.may_attempt(record["key"], record["pushed_at"])
+        repository
+        for repository in repositories
+        if current_record(cached.get(repository.key), repository.pushed_at) is None
+        and log.may_attempt(repository.key, repository.pushed_at)
     ]
-    logger.info("Probing %d of %d repositories", len(stale), len(records))
+    logger.info("Probing %d of %d repositories", len(stale), len(repositories))
     batches = [
         stale[start : start + BATCH_SIZE] for start in range(0, len(stale), BATCH_SIZE)
     ]

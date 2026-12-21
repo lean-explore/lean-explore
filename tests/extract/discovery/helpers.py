@@ -10,11 +10,22 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
-from lean_explore.extract.discovery.candidates import Candidate
-from lean_explore.extract.discovery.sources import SUMMARY_VERSION, GitRunner
+from lean_explore.extract.discovery.candidates import ProbedRepository
+from lean_explore.extract.discovery.classify import Classification
+from lean_explore.extract.discovery.github import PROBES
+from lean_explore.extract.discovery.records import (
+    DeclarationSummary,
+    ListedRepository,
+    MathlibDependency,
+    Probe,
+    SourceSummary,
+    TreeSummary,
+)
+from lean_explore.extract.discovery.sources import SOURCES, GitRunner
 from lean_explore.extract.discovery.storage import DiscoveryStore
 
 LOCAL_RUNNER = GitRunner(timeout_seconds=60, allow_file_protocol=True)
@@ -152,24 +163,24 @@ def serve_tree(
     return repository.as_uri(), commit
 
 
-def repository_record(name: str, **overrides) -> dict:
-    """Build a listed repository record."""
-    record = {
-        "key": name.lower(),
-        "full_name": name,
+def repository_record(name: str, **overrides) -> ListedRepository:
+    """Build a listed repository."""
+    fields = {
         "node_id": f"node-{name.lower()}",
         "clone_url": f"https://github.com/{name}.git",
         "description": "",
-        "topics": [],
+        "topics": (),
+        "forks": 0,
+        "archived": False,
+        "fork": False,
+        "mirror_url": None,
         "licence": "MIT",
         "size_kilobytes": 100,
         "stars": 2,
-        "forks": 0,
         "created_at": "2025-01-01T00:00:00Z",
         "pushed_at": "2026-12-01T00:00:00Z",
-        "archived": False,
     }
-    return {**record, **overrides}
+    return ListedRepository(name, **{**fields, **overrides})
 
 
 def commit_id(label: str) -> str:
@@ -177,37 +188,56 @@ def commit_id(label: str) -> str:
     return label.encode("utf-8").hex().ljust(40, "0")[:40]
 
 
-def probe_record(commit: str, **overrides) -> dict:
-    """Build a probe record at a commit."""
-    probe = {
-        "pushed_at": "2026-12-01T00:00:00Z",
-        "commit": commit,
+def probe_record(commit: str | None, **overrides) -> Probe:
+    """Build a probe at a commit."""
+    fields = {
         "branch": "main",
         "toolchain": "leanprover/lean4:v4.20.0",
+        "has_toolchain_file": True,
         "has_lakefile": True,
-        "mathlib": {"rev": "abc", "input_rev": "v4.20.0"},
+        "has_leanpkg": False,
+        "mathlib": MathlibDependency("abc", "v4.20.0"),
+        "readme_name": "README.md",
         "readme": "A library.",
     }
-    return {**probe, **overrides}
+    return Probe(commit, **{**fields, **overrides})
 
 
-def sources_record(commit: str, declarations: int, **overrides) -> dict:
+def sources_record(commit: str, declarations: int, **overrides) -> SourceSummary:
     """Build a source summary at a commit."""
-    summary = {
-        "revision": commit,
-        "lean_files": 5,
-        "top_level_sources": {"Lib": 4, "Lib.lean": 1},
-        "directory_files": {"Lib": 4},
-        "shallow_files": ["Lib.lean"],
-        "vendored_directories": [".lake"],
-        "numbered_file_share": 0.0,
-        "numbered_name_share": 0.0,
-        "declarations": declarations + 5,
-        "indexed_declarations": declarations,
-        "summary_version": SUMMARY_VERSION,
-        "samples": ["theorem a : True"],
+    fields = {
+        "tree": TreeSummary(
+            lean_files=5,
+            top_level_sources={"Lib": 4, "Lib.lean": 1},
+            vendored_directories=(".lake",),
+            directory_files={"Lib": 4},
+            shallow_files=("Lib.lean",),
+        ),
+        "declarations": DeclarationSummary(
+            authored=declarations + 5,
+            indexed=declarations,
+            samples=("theorem a : True",),
+        ),
     }
-    return {**summary, **overrides}
+    return SourceSummary(commit, **{**fields, **overrides})
+
+
+def classification_record(**overrides) -> Classification:
+    """Build a stored verdict that selects its repository."""
+    fields = {
+        "category": "library",
+        "area": "algebra",
+        "quality": 4,
+        "index": True,
+        "reason": "Reusable algebra lemmas.",
+        "prompt_tokens": 100,
+        "completion_tokens": 20,
+        "attempts": 1,
+        "revision": commit_id("c"),
+        "model": "model-under-test",
+        "classified_at": datetime(2026, 12, 18, tzinfo=timezone.utc),
+    }
+    return Classification(**{**fields, **overrides})
 
 
 def add_repository(
@@ -217,8 +247,8 @@ def add_repository(
     listed = repository_record(name, **record)
     store.save_repositories([listed], "run")
     key = name.lower()
-    store.save_stage("probes", key, listed["pushed_at"], probe_record(commit))
-    store.save_stage("sources", key, commit, sources_record(commit, declarations))
+    store.save_result(PROBES, key, listed.pushed_at, probe_record(commit))
+    store.save_result(SOURCES, key, commit, sources_record(commit, declarations))
 
 
 def verdict_answer(**overrides) -> str:
@@ -239,7 +269,9 @@ def completion(content: str | None) -> SimpleNamespace:
     if content is None:
         return SimpleNamespace(usage=usage, choices=[])
     message = SimpleNamespace(content=content)
-    return SimpleNamespace(usage=usage, choices=[SimpleNamespace(message=message)])
+    return SimpleNamespace(
+        usage=usage, choices=[SimpleNamespace(message=message, finish_reason="stop")]
+    )
 
 
 class FakeChat:
@@ -267,9 +299,11 @@ class FakeChat:
         return completion(verdict_answer())
 
 
-def probed_candidates(count: int) -> list[Candidate]:
+def probed_candidates(count: int) -> list[ProbedRepository]:
     """Return probed candidates that have not been parsed."""
     return [
-        Candidate(repository_record(f"o/r{index:03d}"), probe_record(commit_id("c")))
+        ProbedRepository(
+            repository_record(f"o/r{index:03d}"), probe_record(commit_id("c"))
+        )
         for index in range(count)
     ]

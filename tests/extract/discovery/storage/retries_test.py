@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from lean_explore.extract.discovery.settings import DiscoverySettings
+from lean_explore.extract.discovery.sources import SOURCES
 from lean_explore.extract.discovery.storage import (
     MAX_BACKOFF,
     UNUSABLE_ANSWER_STREAK,
@@ -16,6 +17,7 @@ from lean_explore.extract.discovery.storage import (
     next_failure,
     should_attempt,
 )
+from tests.extract.discovery.helpers import sources_record
 
 SETTINGS = DiscoverySettings(max_attempts=3, retry_backoff_hours=12)
 NOW = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
@@ -200,7 +202,7 @@ def test_a_result_clears_the_failures(store):
     log.failed("a/one", "c1", "fetch-failed", "boom")
     log.close()
     assert "a/one" in store.failures("sources")
-    store.save_stage("sources", "a/one", "c1", {"revision": "c1"})
+    store.save_result(SOURCES, "a/one", "c1", sources_record("c1", 40))
     assert store.failures("sources") == {}
 
 

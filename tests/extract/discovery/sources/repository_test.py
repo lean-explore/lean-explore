@@ -2,6 +2,7 @@
 
 import errno
 import os
+from dataclasses import asdict
 from functools import partial
 
 import pytest
@@ -41,14 +42,14 @@ def test_summarise_tree():
         "README.md",
     ]
     summary = summarise_tree(paths)
-    assert summary["lean_files"] == 6
-    assert summary["top_level_sources"] == {
+    assert summary.lean_files == 6
+    assert summary.top_level_sources == {
         "Project": 2,
         "Mathlib": 2,
         "Project.lean": 1,
         "a": 1,
     }
-    assert summary["directory_files"] == {
+    assert summary.directory_files == {
         "Project": 2,
         "Mathlib": 2,
         "Mathlib/Data": 1,
@@ -57,23 +58,23 @@ def test_summarise_tree():
         "a/b": 1,
         "a/b/c": 1,
     }
-    assert summary["shallow_files"] == [
+    assert summary.shallow_files == (
         "Project.lean",
         "Project/Basic.lean",
         "Project/Problem_0012.lean",
         "Mathlib/Data/Nat.lean",
         "Mathlib/Mathlib/Extra.lean",
-    ]
-    assert summary["numbered_file_share"] == round(1 / 6, 3)
-    assert summary["vendored_directories"] == [".lake"]
+    )
+    assert summary.numbered_share == round(1 / 6, 3)
+    assert summary.vendored_directories == (".lake",)
 
 
 def test_summarise_tree_without_lean_files():
     """An empty listing has no shares."""
     summary = summarise_tree(["README.md"])
-    assert summary["lean_files"] == 0
-    assert summary["numbered_file_share"] == 0.0
-    assert summary["directory_files"] == {}
+    assert summary.lean_files == 0
+    assert summary.numbered_share == 0.0
+    assert summary.directory_files == {}
 
 
 @pytest.fixture
@@ -117,16 +118,16 @@ def _inspect(project, tmp_path, settings=None, keep=False, worker=None):
 def test_inspect_repository(project, tmp_path):
     """A repository is fetched, parsed in a child and deleted; links are not read."""
     summary = _inspect(project, tmp_path)
-    assert summary["revision"] == project[1]
-    assert summary["lean_files"] == 2
-    assert summary["top_level_sources"] == {"Project.lean": 1, "Project": 1}
-    assert summary["vendored_directories"] == [".lake"]
-    assert summary["declarations"] == 3
-    assert summary["sorries"] == 1
-    assert summary["unreadable_files"] == 0
-    assert not any("leaked_token" in sample for sample in summary["samples"])
-    assert not any("vendored" in sample for sample in summary["samples"])
-    assert "refused" not in summary
+    assert summary.revision == project[1]
+    assert summary.tree.lean_files == 2
+    assert summary.tree.top_level_sources == {"Project.lean": 1, "Project": 1}
+    assert summary.tree.vendored_directories == (".lake",)
+    assert summary.declarations.authored == 3
+    assert summary.declarations.sorries == 1
+    assert summary.unreadable_files == 0
+    assert not any("leaked_token" in sample for sample in summary.declarations.samples)
+    assert not any("vendored" in sample for sample in summary.declarations.samples)
+    assert summary.refusal is None
     assert not (tmp_path / "work" / "clone").exists()
 
 
@@ -152,8 +153,8 @@ def test_real_parser_reads_a_fetched_repository(project, tmp_path):
     summary = inspect_repository(
         address, commit, tmp_path / "clone", DiscoverySettings(), runner=LOCAL_RUNNER
     )
-    assert summary["declarations"] == 3
-    assert summary["indexed_declarations"] == 3
+    assert summary.declarations.authored == 3
+    assert summary.declarations.indexed == 3
 
 
 @pytest.mark.parametrize(
@@ -172,10 +173,9 @@ def test_limits_refuse_the_commit_without_parsing(project, tmp_path, limits, rea
     summary = _inspect(
         project, tmp_path, DiscoverySettings(**limits), keep=True, worker=worker
     )
-    assert summary["refused"] == reason
-    assert summary["declarations"] == 0
-    assert summary["summary_version"]
-    assert summary["limits"].items() >= limits.items()
+    assert summary.refusal.reason == reason
+    assert summary.declarations.authored == 0
+    assert asdict(summary.refusal.limits).items() >= limits.items()
     assert not (tmp_path / "work" / "clone" / "sources").exists()
 
 
@@ -189,8 +189,8 @@ def test_one_blob_at_many_paths_is_refused(tmp_path):
     project = serve_tree(origin, entries)
     settings = DiscoverySettings(max_source_bytes=5_000_000)
     summary = _inspect(project, tmp_path, settings, keep=True)
-    assert summary["refused"] == "sources-too-large"
-    assert summary["lean_files"] == 200
+    assert summary.refusal.reason == "sources-too-large"
+    assert summary.tree.lean_files == 200
     assert not (tmp_path / "work" / "clone" / "sources").exists()
 
 
@@ -258,7 +258,7 @@ def test_paths_that_collide_are_counted_as_unreadable(project, tmp_path, monkeyp
         return real_open(path, flags, *arguments, **options)
 
     monkeypatch.setattr(fetch.os, "open", failing_open)
-    assert _inspect(project, tmp_path)["unreadable_files"] == 1
+    assert _inspect(project, tmp_path).unreadable_files == 1
 
 
 def test_shipped_runner_refuses_local_repositories(project, tmp_path):

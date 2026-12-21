@@ -10,7 +10,7 @@ import functools
 import json
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,11 +24,12 @@ from lean_explore.extract.discovery.__main__ import (
     resolve_pushed_since,
 )
 from lean_explore.extract.discovery.github import (
+    PROBES,
     GithubClient,
     listing,
     search_planner,
 )
-from lean_explore.extract.discovery.sources import GitRunner, run_sources
+from lean_explore.extract.discovery.sources import SOURCES, GitRunner, run_sources
 from lean_explore.extract.discovery.storage import DiscoveryStore
 from lean_explore.extract.lock import discovery_lock
 from tests.extract.discovery.helpers import FakeChat, fake_worker, serve
@@ -228,10 +229,10 @@ def test_crawl_from_listing_to_registry(world):
         assert result.exit_code == 0, result.output
     store = DiscoveryStore(state / "discovery.sqlite")
     assert store.repository_count() == 3
-    assert set(store.stage("probes")) == {"owner/good", "owner/tiny"}
-    summary = store.stage("sources")["owner/good"][1]
-    assert summary["revision"] == world.repositories["Owner/Good"]["commit"]
-    assert (summary["lean_files"], summary["declarations"]) == (2, 52)
+    assert set(store.results(PROBES)) == {"owner/good", "owner/tiny"}
+    summary = store.results(SOURCES)["owner/good"].record
+    assert summary.revision == world.repositories["Owner/Good"]["commit"]
+    assert (summary.tree.lean_files, summary.declarations.authored) == (2, 52)
     store.close()
     assert not list((state / "clones").iterdir())
 
@@ -280,14 +281,15 @@ def test_outage_fails_the_stages_and_keeps_the_registry(world):
     store = DiscoveryStore(state / "discovery.sqlite")
     assert store.repository_count() == 3
     # Every repository was pushed; the probe of each fails while GitHub is away.
-    for record in list(store.repositories()):
-        store.save_repositories([{**record, "pushed_at": "2026-12-17T00:00:00Z"}], "x")
+    for record in store.repositories().values():
+        pushed = replace(record, pushed_at="2026-12-17T00:00:00Z")
+        store.save_repositories([pushed], "x")
     store.close()
     probe = _invoke(state, "probe")
     store = DiscoveryStore(state / "discovery.sqlite")
-    probes = store.stage("probes")
-    assert all(pushed == PUSHED_AT for pushed, _ in probes.values())
-    assert not any(record.get("missing") for _, record in probes.values())
+    probes = store.results(PROBES)
+    assert all(result.input_key == PUSHED_AT for result in probes.values())
+    assert not any(result.record.missing for result in probes.values())
     store.close()
     assert probe.exit_code == 1 and "probe failed for 2 of 2" in probe.output
 
@@ -409,7 +411,7 @@ def test_limit_advances_through_the_repositories(world):
     for expected in (1, 2, 2):
         assert _invoke(world.state, "sources", "--limit", "1").exit_code == 0
         store = DiscoveryStore(world.state / "discovery.sqlite")
-        assert len(store.stage("sources")) == expected
+        assert len(store.results(SOURCES)) == expected
         store.close()
     assert _invoke(world.state, "classify", "--limit", "0").exit_code == 0
     assert world.chat.requests == []

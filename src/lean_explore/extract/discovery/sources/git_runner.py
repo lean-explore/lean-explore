@@ -24,7 +24,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO
 
 from lean_explore.extract.discovery.sources.processes import kill_process_group
 
@@ -97,6 +97,18 @@ class SizeLimitExceeded(FetchError):
     """A git command that was killed because it wrote too much."""
 
 
+@dataclass(frozen=True)
+class SizeLimit:
+    """The most bytes a directory may hold while a command runs."""
+
+    directory: Path
+    max_bytes: int
+
+    def exceeded(self) -> bool:
+        """Tell whether the directory holds more than that."""
+        return directory_bytes(self.directory) > self.max_bytes
+
+
 def git_environment() -> dict[str, str]:
     """Build the environment of a git command.
 
@@ -158,15 +170,21 @@ class GitRunner:
         return ["git", *flags, *arguments]
 
     def _start(
-        self, arguments: list[str], directory: Path, **pipes: Any
-    ) -> subprocess.Popen:
+        self,
+        arguments: list[str],
+        directory: Path,
+        stdin: int | IO[bytes],
+        stderr: int,
+    ) -> subprocess.Popen[bytes]:
         """Start a git command in a process group of its own."""
         return subprocess.Popen(
             self.command(arguments),
             cwd=directory,
             env=git_environment(),
             start_new_session=True,
-            **pipes,
+            stdin=stdin,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
         )
 
     def run(
@@ -174,7 +192,7 @@ class GitRunner:
         arguments: list[str],
         directory: Path,
         stdin: bytes | None = None,
-        size_limit: tuple[Path, int] | None = None,
+        size_limit: SizeLimit | None = None,
     ) -> bytes:
         """Run a git command and return its standard output.
 
@@ -182,8 +200,7 @@ class GitRunner:
             arguments: Arguments after ``git``.
             directory: Directory to run in.
             stdin: Bytes for the command's standard input.
-            size_limit: A directory and the most bytes it may hold while the
-                command runs.
+            size_limit: Limit on a directory, checked while the command runs.
 
         Returns:
             The command's standard output.
@@ -196,7 +213,6 @@ class GitRunner:
             arguments,
             directory,
             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
         deadline = time.monotonic() + self.timeout_seconds
@@ -215,26 +231,26 @@ class GitRunner:
                 external=bool(_EXTERNAL_MESSAGE.search(message)),
             )
         # A fast command can finish between two checks of the directory.
-        if size_limit and directory_bytes(size_limit[0]) > size_limit[1]:
+        if size_limit and size_limit.exceeded():
             raise SizeLimitExceeded(
-                f"git {arguments[0]} wrote more than {size_limit[1]} bytes"
+                f"git {arguments[0]} wrote more than {size_limit.max_bytes} bytes"
             )
         return output
 
     def _enforce(
         self,
-        process: subprocess.Popen,
+        process: subprocess.Popen[bytes],
         arguments: list[str],
         deadline: float,
-        size_limit: tuple[Path, int] | None,
+        size_limit: SizeLimit | None,
     ) -> None:
         """Kill a running command that is over its time or size limit."""
         error: FetchError | None = None
         if time.monotonic() > deadline:
             error = FetchError(f"git {arguments[0]} timed out")
-        elif size_limit and directory_bytes(size_limit[0]) > size_limit[1]:
+        elif size_limit and size_limit.exceeded():
             error = SizeLimitExceeded(
-                f"git {arguments[0]} was writing more than {size_limit[1]} bytes"
+                f"git {arguments[0]} was writing more than {size_limit.max_bytes} bytes"
             )
         if error is None:
             return
@@ -246,7 +262,7 @@ class GitRunner:
     @contextlib.contextmanager
     def stream(
         self, arguments: list[str], directory: Path, stdin: Path | None = None
-    ) -> Iterator[subprocess.Popen]:
+    ) -> Iterator[subprocess.Popen[bytes]]:
         """Start a git command whose output the caller reads as it comes.
 
         The command is killed when the block ends, so the caller may stop
@@ -266,7 +282,6 @@ class GitRunner:
                 arguments,
                 directory,
                 stdin=source if source else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
             timer = threading.Timer(self.timeout_seconds, kill_process_group, [process])

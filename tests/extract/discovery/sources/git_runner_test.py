@@ -9,6 +9,7 @@ from lean_explore.extract.discovery.sources import (
     SAFETY_CONFIGURATION,
     FetchError,
     GitRunner,
+    SizeLimit,
     SizeLimitExceeded,
     directory_bytes,
     git_environment,
@@ -151,7 +152,7 @@ def test_size_limit_kills_a_command_that_writes_too_much(tmp_path):
         runner.run(
             ["-c", f"alias.fill={script}", "fill"],
             tmp_path,
-            size_limit=(tmp_path, 1_000_000),
+            size_limit=SizeLimit(tmp_path, 1_000_000),
         )
     assert time.monotonic() - started < 20
 

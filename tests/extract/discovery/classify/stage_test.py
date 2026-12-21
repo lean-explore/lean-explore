@@ -8,21 +8,26 @@ import openai
 import pytest
 
 from lean_explore.extract.discovery.classify import (
+    CLASSIFICATIONS,
     Prompt,
     build_prompts,
     classify_prompts,
     is_current,
     refresh_delay_days,
 )
+from lean_explore.extract.discovery.github import PROBES
 from lean_explore.extract.discovery.selection import evaluate
 from lean_explore.extract.discovery.settings import DiscoverySettings
+from lean_explore.extract.discovery.sources import SOURCES
 from lean_explore.extract.discovery.storage import (
     UNUSABLE_ANSWER_STREAK,
     DiscoveryStore,
     StageError,
+    StageResult,
 )
 from tests.extract.discovery.helpers import (
     FakeChat,
+    classification_record,
     commit_id,
     probe_record,
     repository_record,
@@ -39,11 +44,11 @@ def _classified_store(tmp_path, count: int) -> tuple[DiscoveryStore, list[Prompt
     names = [f"o/r{index:03d}" for index in range(count)]
     store.save_repositories([repository_record(name) for name in names], "run")
     for name in names:
-        store.save_stage(
-            "probes", name, "2026-12-01T00:00:00Z", probe_record(commit_id("c"))
+        store.save_result(
+            PROBES, name, "2026-12-01T00:00:00Z", probe_record(commit_id("c"))
         )
-        store.save_stage(
-            "sources", name, commit_id("c"), sources_record(commit_id("c"), 100)
+        store.save_result(
+            SOURCES, name, commit_id("c"), sources_record(commit_id("c"), 100)
         )
     _, candidates = evaluate(store, SETTINGS)
     return store, build_prompts(candidates, SETTINGS, TODAY)
@@ -64,11 +69,9 @@ class TestClassify:
         chat = FakeChat()
         outcome = await classify_prompts(store, prompts, SETTINGS, chat, now=NOW)
         assert (outcome.attempted, outcome.failed) == (3, 0)
-        fingerprint, record = store.stage("classifications")["o/r000"]
-        assert fingerprint == prompts[0].fingerprint
-        assert record["revision"] == commit_id("c")
-        assert record["model"] == "model-under-test"
-        assert record["category"] == "library"
+        result = store.results(CLASSIFICATIONS)["o/r000"]
+        assert result.input_key == prompts[0].fingerprint
+        assert result.record == classification_record(classified_at=NOW)
         again = await classify_prompts(store, prompts, SETTINGS, chat, now=NOW)
         assert again.attempted == 0 and len(chat.requests) == 3
 
@@ -101,7 +104,7 @@ class TestClassify:
         )
         outcome = await classify_prompts(store, prompts, SETTINGS, chat, now=NOW)
         assert (outcome.attempted, outcome.failed, outcome.aborted) == (40, 3, False)
-        assert len(store.stage("classifications")) == 37
+        assert len(store.results(CLASSIFICATIONS)) == 37
         failures = store.failures("classifications")
         assert failures["o/r005"].reason == "request-failed"
         assert "moderation" in failures["o/r005"].detail
@@ -204,7 +207,7 @@ class TestClassify:
         changed = build_prompts(evaluate(store, other)[1], other, TODAY)
         outcome = await classify_prompts(store, changed, other, chat, now=NOW)
         assert outcome.attempted == 2
-        assert store.stage("classifications")["o/r000"][1]["model"] == "another-model"
+        assert store.results(CLASSIFICATIONS)["o/r000"].record.model == "another-model"
 
 
 def test_refresh_is_spread_over_days():
@@ -221,9 +224,10 @@ def test_is_current():
     """Verdicts expire with a new fingerprint or with age."""
     settings = DiscoverySettings(reclassify_after_days=30, reclassify_spread_days=0)
     prompt = Prompt("a/b", "stable", "volatile", "f1", "c1", 300)
-    fresh = ("f1", {"classified_at": "2026-12-10T00:00:00+00:00"})
-    stale = ("f1", {"classified_at": "2026-10-01T00:00:00+00:00"})
+    recent = classification_record(classified_at=NOW - timedelta(days=8))
+    old = classification_record(classified_at=NOW - timedelta(days=78))
+    fresh, stale = StageResult("f1", recent), StageResult("f1", old)
     assert is_current(fresh, prompt, settings, NOW)
     assert not is_current(stale, prompt, settings, NOW)
-    assert not is_current(("f2", fresh[1]), prompt, settings, NOW)
+    assert not is_current(StageResult("f2", recent), prompt, settings, NOW)
     assert not is_current(None, prompt, settings, NOW)

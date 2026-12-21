@@ -1,9 +1,16 @@
 """Tests for the cheap filters of every stage."""
 
+from dataclasses import replace
 from datetime import date
 
 import pytest
 
+from lean_explore.extract.discovery.records import (
+    DeclarationSummary,
+    Refusal,
+    SourceSummary,
+    TreeSummary,
+)
 from lean_explore.extract.discovery.report import source_globs
 from lean_explore.extract.discovery.selection import (
     days_since,
@@ -16,46 +23,39 @@ from lean_explore.extract.discovery.selection import (
     toolchain_version,
 )
 from lean_explore.extract.discovery.settings import DiscoverySettings
-from lean_explore.extract.discovery.sources import summarise_tree
+from lean_explore.extract.discovery.sources import source_limits, summarise_tree
 from lean_explore.extract.packages.config import PackageConfig
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
+from tests.extract.discovery.helpers import (
+    commit_id,
+    probe_record,
+    repository_record,
+)
 
 SETTINGS = DiscoverySettings(min_stars=1, min_size_kilobytes=8, min_toolchain_minor=9)
 
 
-def _record(**overrides) -> dict:
-    record = {
-        "key": "someone/project",
-        "fork": False,
-        "mirror_url": None,
-        "licence": "MIT",
-        "size_kilobytes": 200,
-        "stars": 3,
-    }
-    return {**record, **overrides}
-
-
-def _probe(**overrides) -> dict:
-    probe = {
-        "toolchain": "leanprover/lean4:v4.20.0",
-        "has_lakefile": True,
-        "has_leanpkg": False,
-        "commit": "0" * 40,
-    }
-    return {**probe, **overrides}
-
-
-def _sources(**overrides) -> dict:
-    sources = {
-        "lean_files": 40,
-        "declarations": 500,
-        "indexed_declarations": 450,
-        "directory_files": {"Project": 39},
-        "shallow_files": ["Project.lean"],
-        "numbered_file_share": 0.0,
-        "numbered_name_share": 0.1,
-    }
-    return {**sources, **overrides}
+def _sources(tree: dict | None = None, declarations: dict | None = None):
+    """Build an ordinary summary with some fields changed."""
+    return SourceSummary(
+        commit_id("c"),
+        TreeSummary(
+            **{
+                "lean_files": 40,
+                "directory_files": {"Project": 39},
+                "shallow_files": ("Project.lean",),
+                **(tree or {}),
+            }
+        ),
+        DeclarationSummary(
+            **{
+                "authored": 500,
+                "indexed": 450,
+                "numbered_share": 0.1,
+                **(declarations or {}),
+            }
+        ),
+    )
 
 
 class TestLicences:
@@ -104,12 +104,12 @@ class TestMetadata:
 
     def test_passes(self):
         """An ordinary licensed repository passes."""
-        assert metadata_rejection(_record(), SETTINGS) is None
+        assert metadata_rejection(repository_record("a/b"), SETTINGS) is None
 
     @pytest.mark.parametrize(
         ("overrides", "reason"),
         [
-            ({"key": "leanprover-community/mathlib4"}, "registered"),
+            ({"full_name": "leanprover-community/mathlib4"}, "registered"),
             ({"fork": True}, "fork"),
             ({"mirror_url": "https://example.org/x.git"}, "mirror"),
             ({"licence": None}, "licence-missing"),
@@ -120,7 +120,10 @@ class TestMetadata:
     )
     def test_rejections(self, overrides, reason):
         """Each metadata rule has its own reason."""
-        assert metadata_rejection(_record(**overrides), SETTINGS) == reason
+        assert (
+            metadata_rejection(replace(repository_record("a/b"), **overrides), SETTINGS)
+            == reason
+        )
 
 
 class TestToolchains:
@@ -160,7 +163,7 @@ class TestProbe:
 
     def test_passes(self):
         """A recent Lean 4 project passes."""
-        assert probe_rejection(_probe(), SETTINGS) is None
+        assert probe_rejection(probe_record(commit_id("c")), SETTINGS) is None
 
     @pytest.mark.parametrize(
         ("overrides", "reason"),
@@ -168,7 +171,10 @@ class TestProbe:
             ({"missing": True}, "unreachable"),
             ({"toolchain": "leanprover-community/lean:3.4.2"}, "lean3"),
             ({"toolchain": None, "has_leanpkg": True, "has_lakefile": False}, "lean3"),
-            ({"toolchain": None}, "no-root-toolchain"),
+            (
+                {"toolchain": None, "has_toolchain_file": False},
+                "no-root-toolchain",
+            ),
             ({"toolchain": "leanprover/lean4:weird"}, "toolchain-unrecognised"),
             ({"toolchain": "leanprover/lean4:v4.3.0"}, "toolchain-old"),
             (
@@ -184,7 +190,12 @@ class TestProbe:
     )
     def test_rejections(self, overrides, reason):
         """Each probe rule has its own reason."""
-        assert probe_rejection(_probe(**overrides), SETTINGS) == reason
+        assert (
+            probe_rejection(
+                replace(probe_record(commit_id("c")), **overrides), SETTINGS
+            )
+            == reason
+        )
 
 
 class TestSources:
@@ -197,24 +208,39 @@ class TestSources:
     @pytest.mark.parametrize(
         ("overrides", "reason"),
         [
-            ({"refused": "tree-too-large"}, "tree-too-large"),
-            ({"lean_files": 50000}, "too-many-files"),
+            ({"tree": {"lean_files": 50000}}, "too-many-files"),
             (
-                {"directory_files": {"Mathlib": 36}, "shallow_files": ["Mathlib.lean"]},
+                {
+                    "tree": {
+                        "directory_files": {"Mathlib": 36},
+                        "shallow_files": ("Mathlib.lean",),
+                    }
+                },
                 "copy-of-mathlib",
             ),
-            ({"lean_files": 300, "numbered_file_share": 0.95}, "generated"),
-            ({"declarations": 5000, "numbered_name_share": 0.9}, "generated"),
-            ({"indexed_declarations": 10}, "few-declarations"),
+            ({"tree": {"lean_files": 300, "numbered_share": 0.95}}, "generated"),
+            (
+                {"declarations": {"authored": 5000, "numbered_share": 0.9}},
+                "generated",
+            ),
+            ({"declarations": {"indexed": 10}}, "few-declarations"),
         ],
     )
     def test_rejections(self, overrides, reason):
         """Each source rule has its own reason."""
         assert sources_rejection(_sources(**overrides), SETTINGS) == reason
 
+    def test_refused_commit_is_counted_by_its_reason(self):
+        """A commit over a limit is rejected whatever else is known of it."""
+        refusal = Refusal("tree-too-large", "", source_limits(SETTINGS))
+        refused = SourceSummary(
+            commit_id("c"), TreeSummary(), DeclarationSummary(), refusal
+        )
+        assert sources_rejection(refused, SETTINGS) == "tree-too-large"
+
     def test_small_numbered_projects_are_not_generated(self):
         """Numbered names only mark large repositories as generated."""
-        small = _sources(lean_files=30, numbered_file_share=1.0, declarations=200)
+        small = _sources({"lean_files": 30, "numbered_share": 1.0}, {"authored": 200})
         assert sources_rejection(small, SETTINGS) is None
 
 
@@ -224,11 +250,12 @@ def test_days_since():
     assert days_since(None, date(2026, 12, 15)) is None
 
 
-def _tree(paths: list[str]) -> dict:
-    """Summarise a listing as the sources stage does, with enough declarations."""
-    summary = summarise_tree(paths)
-    summary.update(declarations=500, indexed_declarations=500, numbered_name_share=0.0)
-    return summary
+def _rejection(tree: TreeSummary) -> str | None:
+    """Apply the source filters to a listing with enough declarations."""
+    declarations = DeclarationSummary(authored=500, indexed=500)
+    return sources_rejection(
+        SourceSummary(commit_id("c"), tree, declarations), SETTINGS
+    )
 
 
 def _files(directory: str, count: int) -> list[str]:
@@ -269,8 +296,8 @@ class TestCopies:
     )
     def test_copies_are_caught(self, paths, package):
         """A verbatim copy of a registered package is rejected as such."""
-        assert registered_copy(_tree(paths), 0.5) == package
-        assert sources_rejection(_tree(paths), SETTINGS) == f"copy-of-{package}"
+        assert registered_copy(summarise_tree(paths), 0.5) == package
+        assert _rejection(summarise_tree(paths)) == f"copy-of-{package}"
 
     @pytest.mark.parametrize(
         "paths",
@@ -295,9 +322,9 @@ class TestCopies:
     )
     def test_unrelated_repositories_are_not_caught(self, paths):
         """A registered name elsewhere, or alone, is the project's own."""
-        summary = _tree(paths)
+        summary = summarise_tree(paths)
         assert registered_copy(summary, 0.5) is None
-        assert sources_rejection(summary, SETTINGS) is None
+        assert _rejection(summary) is None
         include, exclude = source_globs(summary)
         assert exclude == []
         for top_level in {path.split("/")[0] for path in paths}:
@@ -308,13 +335,13 @@ class TestCopies:
 
     def test_change_of_threshold_needs_no_new_parse(self):
         """Shares are computed from raw counts, so a new threshold applies at once."""
-        summary = _tree([*_files("Mathlib", 4), *_files("Project", 6)])
+        summary = summarise_tree([*_files("Mathlib", 4), *_files("Project", 6)])
         assert registered_copy(summary, 0.5) is None
         assert registered_copy(summary, 0.4) == "mathlib"
 
     def test_change_of_registry_applies_to_cached_summaries(self, monkeypatch):
         """A package registered later is found in a summary stored before."""
-        summary = _tree([*_files("src/Fresh", 9), "src/Fresh.lean"])
+        summary = summarise_tree([*_files("src/Fresh", 9), "src/Fresh.lean"])
         assert registered_copy(summary, 0.5) is None
         fresh = PackageConfig(
             name="fresh",
@@ -327,5 +354,5 @@ class TestCopies:
 
     def test_summary_without_a_layout_is_not_a_copy(self):
         """An empty or refused summary matches nothing."""
-        assert registered_copy({"lean_files": 0}, 0.5) is None
-        assert registered_copy({"lean_files": 10}, 0.5) is None
+        assert registered_copy(TreeSummary(), 0.5) is None
+        assert registered_copy(TreeSummary(lean_files=10), 0.5) is None

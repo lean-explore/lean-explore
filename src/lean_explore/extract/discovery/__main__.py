@@ -10,10 +10,10 @@ state directory exclude each other.
 
 import asyncio
 import contextlib
-import json
 import logging
 import os
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -30,7 +30,11 @@ from lean_explore.extract.discovery.github import (
     probe_repositories,
 )
 from lean_explore.extract.discovery.report import write_report
-from lean_explore.extract.discovery.selection import evaluate
+from lean_explore.extract.discovery.selection import (
+    evaluate,
+    filter_metadata,
+    filter_probes,
+)
 from lean_explore.extract.discovery.settings import DiscoverySettings, load_settings
 from lean_explore.extract.discovery.sources import run_sources
 from lean_explore.extract.discovery.storage import (
@@ -49,6 +53,14 @@ _LAST_LISTING_KEY = "last_listing_date"
 
 _LIMIT = click.IntRange(min=0)
 _WORKERS = click.IntRange(min=1)
+
+
+@dataclass(frozen=True)
+class CommandOptions:
+    """The options shared by every command."""
+
+    state_directory: Path
+    settings: DiscoverySettings
 
 
 @contextlib.contextmanager
@@ -163,7 +175,7 @@ def main(
         settings = load_settings(settings_path)
     except ValueError as error:
         raise click.ClickException(str(error)) from error
-    context.obj = {"state_directory": state_directory, "settings": settings}
+    context.obj = CommandOptions(state_directory, settings)
 
 
 @main.command("list")
@@ -174,12 +186,12 @@ def main(
     callback=_parse_date,
     help="List repositories pushed since this date (YYYY-MM-DD).",
 )
-@click.pass_context
-def list_command(context: click.Context, full: bool, pushed_since: str | None) -> None:
+@click.pass_obj
+def list_command(options: CommandOptions, full: bool, pushed_since: str | None) -> None:
     """List Lean repositories through partitioned GitHub searches."""
     if full and pushed_since:
         raise click.UsageError("--full and --pushed-since exclude each other")
-    with _open_store(context.obj["state_directory"]) as store:
+    with _open_store(options.state_directory) as store:
         last_listing = store.get_state(_LAST_LISTING_KEY)
         since = resolve_pushed_since(full, pushed_since, last_listing)
         listing = open_listing(store, since, _now().timestamp())
@@ -188,7 +200,7 @@ def list_command(context: click.Context, full: bool, pushed_since: str | None) -
             list_repositories(
                 GithubClient(),
                 store,
-                context.obj["settings"],
+                options.settings,
                 listing.run,
                 since,
                 listing.end,
@@ -205,14 +217,15 @@ def list_command(context: click.Context, full: bool, pushed_since: str | None) -
 @click.option(
     "--jobs", type=_WORKERS, default=4, show_default=True, help="Queries in flight."
 )
-@click.pass_context
-def probe_command(context: click.Context, jobs: int) -> None:
+@click.pass_obj
+def probe_command(options: CommandOptions, jobs: int) -> None:
     """Read the Lake files and README of repositories that pass the metadata."""
-    settings = context.obj["settings"]
-    with _open_store(context.obj["state_directory"]) as store:
-        _, candidates = evaluate(store, settings, through="metadata")
-        records = [item.record for item in candidates]
-        outcome = probe_repositories(GithubClient(), store, records, settings, jobs)
+    settings = options.settings
+    with _open_store(options.state_directory) as store:
+        _, repositories = filter_metadata(store, settings)
+        outcome = probe_repositories(
+            GithubClient(), store, repositories, settings, jobs
+        )
     _check("probe", outcome, settings)
 
 
@@ -230,24 +243,23 @@ def probe_command(context: click.Context, jobs: int) -> None:
     help="Directory for temporary clones [default: <state>/clones].",
 )
 @click.option("--keep", is_flag=True, help="Keep the clones.")
-@click.pass_context
+@click.pass_obj
 def sources_command(
-    context: click.Context,
+    options: CommandOptions,
     jobs: int,
     limit: int | None,
     work_directory: Path | None,
     keep: bool,
 ) -> None:
     """Fetch and parse the Lean files of repositories that pass the probe."""
-    state_directory: Path = context.obj["state_directory"]
-    settings = context.obj["settings"]
-    with _open_store(state_directory) as store:
-        _, candidates = evaluate(store, settings, through="probe")
+    settings = options.settings
+    with _open_store(options.state_directory) as store:
+        _, candidates = filter_probes(store, settings)
         outcome = run_sources(
             store,
             candidates,
             settings,
-            work_directory or state_directory / "clones",
+            work_directory or options.state_directory / "clones",
             jobs,
             keep,
             limit,
@@ -269,17 +281,17 @@ def sources_command(
     default=None,
     help="Classify at most this many that are due.",
 )
-@click.pass_context
+@click.pass_obj
 def classify_command(
-    context: click.Context, concurrency: int, limit: int | None
+    options: CommandOptions, concurrency: int, limit: int | None
 ) -> None:
     """Classify candidates with the configured model (paid requests)."""
-    settings = context.obj["settings"]
+    settings = options.settings
     if not os.getenv("OPENROUTER_API_KEY"):
         raise click.ClickException("OPENROUTER_API_KEY is not set")
     if not settings.model:
         raise click.ClickException("Set the classification model in the settings file")
-    with _open_store(context.obj["state_directory"]) as store:
+    with _open_store(options.state_directory) as store:
         _, candidates = evaluate(store, settings)
         prompts = build_prompts(candidates, settings, _now().date())
         client = OpenRouterClient()
@@ -302,30 +314,29 @@ def classify_command(
     is_flag=True,
     help="Replace the registry even when the run is degraded.",
 )
-@click.pass_context
+@click.pass_obj
 def report_command(
-    context: click.Context,
+    options: CommandOptions,
     output_directory: Path | None,
     prompt_sample: int,
     allow_degraded: bool,
 ) -> None:
     """Write the funnel, the estimates, the registry and the prompt sample."""
-    state_directory: Path = context.obj["state_directory"]
-    with _open_store(state_directory) as store:
+    with _open_store(options.state_directory) as store:
         try:
             report = write_report(
                 store,
-                context.obj["settings"],
-                output_directory or state_directory / "report",
+                options.settings,
+                output_directory or options.state_directory / "report",
                 _now().date(),
                 prompt_sample,
                 allow_degraded,
             )
         except ValueError as error:
             raise click.ClickException(str(error)) from error
-    click.echo(json.dumps(report, indent=2))
-    if not report["registry"]["written"]:
-        problems = "; ".join(report["registry"]["problems"])
+    click.echo(report.to_json())
+    if not report.registry.written:
+        problems = "; ".join(report.registry.problems)
         raise click.ClickException(f"The previous registry was kept: {problems}")
 
 

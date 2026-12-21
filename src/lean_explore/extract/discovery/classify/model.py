@@ -16,18 +16,21 @@ import functools
 import hashlib
 import json
 import secrets
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import date
 from importlib import resources
-from typing import Any, Protocol
+from typing import Protocol
 
+from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
+from openai.types.shared_params import ResponseFormatJSONObject
+
+from lean_explore.extract.discovery.candidates import Candidate
+from lean_explore.extract.discovery.records import MathlibDependency
 from lean_explore.extract.discovery.sanitise import (
     MAX_DESCRIPTION_CHARACTERS,
     clean_block,
-    clean_count,
     clean_licence,
     clean_line,
-    clean_revision,
     clean_toolchain,
     clean_topics,
 )
@@ -89,7 +92,16 @@ class Verdict:
     reason: str
 
 
-def _normalise_label(value: Any, allowed: tuple[str, ...], key: str) -> str:
+@dataclass(frozen=True)
+class TokenUsage:
+    """What the answers for one verdict took, summed over the attempts."""
+
+    prompt_tokens: int
+    completion_tokens: int
+    attempts: int
+
+
+def _normalise_label(value: object, allowed: tuple[str, ...], key: str) -> str:
     """Lowercase a label, join its words with hyphens and check it is allowed."""
     if not isinstance(value, str):
         raise AnswerError(f"{key} must be a string")
@@ -155,32 +167,19 @@ def should_index(verdict: Verdict, settings: DiscoverySettings) -> bool:
     )
 
 
-def _mathlib_line(probe: dict[str, Any]) -> str:
+def _mathlib_line(mathlib: MathlibDependency | None) -> str:
     """Describe the Mathlib dependency of a probe."""
-    mathlib = probe.get("mathlib")
-    if not isinstance(mathlib, dict):
+    if mathlib is None:
         return "not a dependency"
-    revision = clean_revision(mathlib.get("input_rev")) or clean_revision(
-        mathlib.get("rev")
-    )
-    return revision[:40] if revision else "unpinned"
-
-
-def _count(sources: dict[str, Any], name: str) -> int:
-    """Read a count of the source summary as a non-negative integer."""
-    return clean_count(sources.get(name))
+    return (mathlib.revision or "unpinned")[:40]
 
 
 def describe_repository(
-    record: dict[str, Any],
-    probe: dict[str, Any],
-    sources: dict[str, Any],
-    settings: DiscoverySettings,
-    today: date,
+    candidate: Candidate, settings: DiscoverySettings, today: date
 ) -> tuple[str, str]:
     """Write the repository data of a classification prompt.
 
-    Every value is validated or cleaned here, whatever an earlier stage
+    Every text is validated or cleaned here, whatever an earlier stage
     stored, because the cache may hold records written before a check existed.
 
     Returns:
@@ -188,35 +187,36 @@ def describe_repository(
         volatile part (stars, forks, push date). Only the stable part enters
         the fingerprint, so a new star does not trigger a new classification.
     """
-    readme = clean_block(probe.get("readme"), settings.readme_characters) or "(none)"
+    repository, probe = candidate.repository, candidate.probe
+    declarations = candidate.sources.declarations
+    readme = clean_block(probe.readme, settings.readme_characters) or "(none)"
     # Every README line is quoted, so none of them can pass for a field line.
     quoted_readme = "\n".join(f"> {line}" for line in readme.split("\n"))
-    description = clean_line(record.get("description"), MAX_DESCRIPTION_CHARACTERS)
+    description = clean_line(repository.description, MAX_DESCRIPTION_CHARACTERS)
     samples = [
         clean_line(statement, settings.statement_characters)
-        for statement in (sources.get("samples") or [])[: settings.statement_samples]
+        for statement in declarations.samples[: settings.statement_samples]
     ]
     stable = [
-        f"Repository: {clean_line(record.get('full_name'), 150)}",
+        f"Repository: {clean_line(repository.full_name, 150)}",
         f"Description: {description or '(none)'}",
-        f"Topics: {', '.join(clean_topics(record.get('topics'))) or '(none)'}",
-        f"Licence: {clean_licence(record.get('licence')) or '(none)'}",
-        f"Toolchain: {clean_toolchain(probe.get('toolchain')) or '(unknown)'}; "
-        f"Mathlib: {_mathlib_line(probe)}",
-        f"Lean files: {_count(sources, 'lean_files')}; authored declarations: "
-        f"{_count(sources, 'declarations')} (theorems {_count(sources, 'theorems')}, "
-        f"{_count(sources, 'sorries')} of them ending in sorry; "
-        f"{_count(sources, 'documented')} with doc comments)",
+        f"Topics: {', '.join(clean_topics(repository.topics)) or '(none)'}",
+        f"Licence: {clean_licence(repository.licence) or '(none)'}",
+        f"Toolchain: {clean_toolchain(probe.toolchain) or '(unknown)'}; "
+        f"Mathlib: {_mathlib_line(probe.mathlib)}",
+        f"Lean files: {candidate.sources.tree.lean_files}; authored declarations: "
+        f"{declarations.authored} (theorems {declarations.theorems}, "
+        f"{declarations.sorries} of them ending in sorry; "
+        f"{declarations.documented} with doc comments)",
         f"README excerpt:\n{quoted_readme}",
         "Declaration sample:",
         *(f"- {statement}" for statement in samples),
     ]
-    pushed_days = days_since(record.get("pushed_at"), today)
     volatile = (
-        f"Stars: {clean_count(record.get('stars'))}; "
-        f"forks: {clean_count(record.get('forks'))}; "
-        f"created: {clean_line(record.get('created_at'), 10)}; last push "
-        f"{pushed_days} days ago; archived: {'yes' if record.get('archived') else 'no'}"
+        f"Stars: {repository.stars}; forks: {repository.forks}; "
+        f"created: {clean_line(repository.created_at, 10)}; last push "
+        f"{days_since(repository.pushed_at, today)} days ago; "
+        f"archived: {'yes' if repository.archived else 'no'}"
     )
     return "\n".join(stable), volatile
 
@@ -254,7 +254,7 @@ def fence(data: str, token: str | None = None) -> str:
 
 def build_messages(
     stable: str, volatile: str, token: str | None = None
-) -> list[dict[str, str]]:
+) -> list[ChatCompletionMessageParam]:
     """Assemble the chat messages of one classification request.
 
     Args:
@@ -288,7 +288,15 @@ def fingerprint(stable: str, model: str | None, revision: str | None) -> str:
 class ChatClient(Protocol):
     """The part of ``OpenRouterClient`` that classification uses."""
 
-    async def generate(self, model: str, messages: list, **kwargs: Any) -> Any:
+    async def generate(
+        self,
+        model: str,
+        messages: list[ChatCompletionMessageParam],
+        *,
+        temperature: float,
+        max_tokens: int,
+        response_format: ResponseFormatJSONObject,
+    ) -> ChatCompletion:
         """Return a chat completion."""
         ...
 
@@ -296,10 +304,10 @@ class ChatClient(Protocol):
 async def classify_messages(
     client: ChatClient,
     model: str,
-    messages: list[dict[str, str]],
+    messages: list[ChatCompletionMessageParam],
     max_answer_tokens: int,
     max_attempts: int = 3,
-) -> tuple[Verdict, dict[str, int]]:
+) -> tuple[Verdict, TokenUsage]:
     """Ask for a verdict, sending malformed answers back with the error.
 
     Args:
@@ -316,9 +324,9 @@ async def classify_messages(
         AnswerError: If every answer is malformed.
     """
     conversation = list(messages)
-    usage = {"prompt_tokens": 0, "completion_tokens": 0, "attempts": 0}
+    prompt_tokens = completion_tokens = 0
     error = AnswerError("no answer requested")
-    for _ in range(max_attempts):
+    for attempt in range(1, max_attempts + 1):
         completion = await client.generate(
             model,
             conversation,
@@ -326,17 +334,18 @@ async def classify_messages(
             max_tokens=max_answer_tokens,
             response_format={"type": "json_object"},
         )
-        usage["attempts"] += 1
         if completion.usage:
-            usage["prompt_tokens"] += completion.usage.prompt_tokens
-            usage["completion_tokens"] += completion.usage.completion_tokens
-        choices = getattr(completion, "choices", None) or []
+            prompt_tokens += completion.usage.prompt_tokens
+            completion_tokens += completion.usage.completion_tokens
+        # The service may leave out what the type promises.
+        choices = completion.choices or []
         answer = (choices[0].message.content or "") if choices else ""
         try:
-            return parse_answer(answer), usage
+            verdict = parse_answer(answer)
+            return verdict, TokenUsage(prompt_tokens, completion_tokens, attempt)
         except AnswerError as caught:
             error = caught
-            if choices and getattr(choices[0], "finish_reason", None) == "length":
+            if choices and choices[0].finish_reason == "length":
                 error = AnswerError(
                     f"{caught}; it was cut off at {max_answer_tokens} tokens"
                 )
@@ -360,10 +369,6 @@ class CostEstimate:
     user_tokens: int
     output_tokens: int
     dollars: float
-
-    def as_dict(self) -> dict[str, Any]:
-        """Return the estimate as a plain dictionary."""
-        return asdict(self)
 
 
 def estimate_cost(

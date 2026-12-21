@@ -25,7 +25,11 @@ from datetime import datetime, timedelta
 
 from lean_explore.extract.discovery.sanitise import clean_line
 from lean_explore.extract.discovery.settings import DiscoverySettings
-from lean_explore.extract.discovery.storage.store import DiscoveryStore, Failure
+from lean_explore.extract.discovery.storage.store import (
+    DiscoveryStore,
+    Failure,
+    StageName,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -194,7 +198,7 @@ class FailureLog:
     def __init__(
         self,
         store: DiscoveryStore,
-        stage: str,
+        stage: StageName,
         settings: DiscoverySettings,
         now: datetime,
         abort_after: int = SYSTEMIC_FAILURE_STREAK,

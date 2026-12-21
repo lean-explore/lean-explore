@@ -10,6 +10,8 @@ from lean_explore.extract.discovery.github import (
     NO_RESPONSE,
     GithubClient,
     GithubError,
+    GraphqlAnswer,
+    GraphqlError,
     parse_included_output,
 )
 
@@ -186,11 +188,11 @@ class TestGraphql:
 
     def test_data_and_node_errors(self):
         """Errors about single nodes leave the data usable."""
-        body = {"data": {"nodes": [None]}, "errors": [{"message": "not found"}]}
+        error = {"type": "NOT_FOUND", "path": ["nodes", 0], "message": "not found"}
+        body = {"data": {"nodes": [None]}, "errors": [error]}
         fake = FakeGh([_output(200, body)])
-        assert fake.client().graphql("query", {"ids": ["x"]}) == (
-            {"nodes": [None]},
-            [{"message": "not found"}],
+        assert fake.client().graphql("query", {"ids": ["x"]}) == GraphqlAnswer(
+            {"nodes": [None]}, (GraphqlError("NOT_FOUND", ("nodes", 0)),)
         )
         assert fake.commands[0][-3:] == ["graphql", "--input", "-"]
 
@@ -206,7 +208,7 @@ class TestGraphql:
             200, {"errors": [{"type": "RATE_LIMITED"}]}, X_RateLimit_Reset=1100
         )
         fake = FakeGh([limited, _output(200, {"data": {"ok": True}})])
-        assert fake.client().graphql("query", {}) == ({"ok": True}, [])
+        assert fake.client().graphql("query", {}) == GraphqlAnswer({"ok": True})
         assert fake.sleeps == [130.0]
 
     def test_rate_limited_gives_up(self):

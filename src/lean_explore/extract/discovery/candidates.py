@@ -1,21 +1,40 @@
-"""The repository that the stages pass on, and the name of its package."""
+"""The repositories that passed some filters, and the name of a package."""
 
 import hashlib
 import re
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass
+
+from lean_explore.extract.discovery.records import (
+    ListedRepository,
+    Probe,
+    SourceSummary,
+)
 
 MAX_NAME_CHARACTERS = 100
 _UNSAFE_NAME_CHARACTER = re.compile(r"[^a-z0-9._-]|^\.")
 
 
-@dataclass
-class Candidate:
-    """A repository with the results of every stage it has passed."""
+@dataclass(frozen=True)
+class ProbedRepository:
+    """A repository whose probe passed the filters, so that it has a commit."""
 
-    record: dict[str, Any]
-    probe: dict[str, Any] = field(default_factory=dict)
-    sources: dict[str, Any] = field(default_factory=dict)
+    repository: ListedRepository
+    probe: Probe
+
+    @property
+    def commit(self) -> str:
+        """The head commit; the filters let no probe without one pass."""
+        assert self.probe.commit is not None
+        return self.probe.commit
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """A repository that passed every free filter, with all its records."""
+
+    repository: ListedRepository
+    probe: Probe
+    sources: SourceSummary
 
 
 def package_name(full_name: str) -> str:

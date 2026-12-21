@@ -3,15 +3,19 @@
 from lean_explore.extract.discovery.github.client import (
     EXECUTABLE_ENVIRONMENT_VARIABLE,
     NO_RESPONSE,
+    CommandRunner,
     GithubClient,
     GithubError,
     GithubResponse,
+    GraphqlAnswer,
+    GraphqlError,
     parse_included_output,
 )
 from lean_explore.extract.discovery.github.listing import (
     PAGE_SIZE,
     ListingError,
     ListingRun,
+    SearchPage,
     SearchPager,
     list_repositories,
     normalise_repository,
@@ -20,6 +24,7 @@ from lean_explore.extract.discovery.github.listing import (
 from lean_explore.extract.discovery.github.probe import (
     BATCH_SIZE,
     PROBE_QUERY,
+    PROBES,
     probe_repositories,
 )
 from lean_explore.extract.discovery.github.project_files import (
@@ -43,10 +48,13 @@ from lean_explore.extract.discovery.github.search_planner import (
 
 __all__ = [
     "BATCH_SIZE",
+    "CommandRunner",
     "EXECUTABLE_ENVIRONMENT_VARIABLE",
     "GithubClient",
     "GithubError",
     "GithubResponse",
+    "GraphqlAnswer",
+    "GraphqlError",
     "ListingError",
     "ListingRun",
     "MAX_LAKEFILE_CHARACTERS",
@@ -55,9 +63,11 @@ __all__ = [
     "MAX_SIZE_KILOBYTES",
     "NO_RESPONSE",
     "PAGE_SIZE",
+    "PROBES",
     "PROBE_QUERY",
     "README_STORED_CHARACTERS",
     "SEARCH_RESULT_CAP",
+    "SearchPage",
     "SearchPager",
     "SearchPartition",
     "build_query",

@@ -12,19 +12,29 @@ from lean_explore.extract.discovery.selection.filters import (
     toolchain_version,
 )
 from lean_explore.extract.discovery.selection.funnel import (
+    DeclarationVolume,
     Funnel,
+    FunnelRow,
+    FunnelStage,
     FunnelStep,
     declaration_volume,
     evaluate,
+    filter_metadata,
+    filter_probes,
 )
 
 __all__ = [
+    "DeclarationVolume",
     "Funnel",
+    "FunnelRow",
+    "FunnelStage",
     "FunnelStep",
     "REGISTERED_REPOSITORIES",
     "days_since",
     "declaration_volume",
     "evaluate",
+    "filter_metadata",
+    "filter_probes",
     "licence_family",
     "licence_rejection",
     "metadata_rejection",

@@ -6,9 +6,17 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from lean_explore.extract.discovery.classify import build_prompts, classify_prompts
-from lean_explore.extract.discovery.report import read_registry, write_report
+from lean_explore.extract.discovery.github import PROBES
+from lean_explore.extract.discovery.records import MISSING_PROBE
+from lean_explore.extract.discovery.report import (
+    RegistryOutcome,
+    Report,
+    read_registry,
+    write_report,
+)
 from lean_explore.extract.discovery.selection import evaluate
 from lean_explore.extract.discovery.settings import DiscoverySettings
+from lean_explore.extract.discovery.sources import SOURCES
 from lean_explore.extract.discovery.storage import DiscoveryStore, FailureLog
 from tests.extract.discovery.helpers import (
     FakeChat,
@@ -50,12 +58,12 @@ class World:
         for index in range(20):
             add_repository(self.store, f"b/Lib{index}", commit_id("c"), 50)
         await _classify(self.store)
-        assert len(self.report()["funnel"]) == 5 and len(self.registry()) == 21
+        assert len(self.report().funnel) == 5 and len(self.registry()) == 21
 
-    def report(self, today: date = NOW.date(), settings=SETTINGS) -> dict:
+    def report(self, today: date = NOW.date(), settings=SETTINGS) -> Report:
         """Write a report, which must replace the registry."""
         report = write_report(self.store, settings, self.output, today)
-        assert report["registry"]["written"], report["registry"]["problems"]
+        assert report.registry.written, report.registry.problems
         return report
 
     def registry(self) -> dict:
@@ -73,9 +81,9 @@ class World:
         listed = repository_record("a/Big", pushed_at=NEWER, **record)
         self.store.save_repositories([listed], "run-2")
         if through != "list":
-            self.store.save_stage("probes", "a/big", NEWER, probe_record(NEW))
+            self.store.save_result(PROBES, "a/big", NEWER, probe_record(NEW))
         if through == "sources":
-            self.store.save_stage("sources", "a/big", NEW, sources_record(NEW, 600))
+            self.store.save_result(SOURCES, "a/big", NEW, sources_record(NEW, 600))
 
 
 @pytest.fixture
@@ -108,11 +116,11 @@ async def test_unfinished_stage_carries_the_entry_over(
         log.close()
     report = world.report()
     assert world.registry() == before and before["a--big"]["ref"] == OLD
-    assert report["registry"]["carried_over"] == {"a--big": 0}
-    assert report["registry"]["selected"] == 20
+    assert report.registry.carried_over == {"a--big": 0}
+    assert report.registry.selected == 20
     reasons: dict = {}
-    for step in report["funnel"]:
-        reasons.update(step["rejected"])
+    for step in report.funnel:
+        reasons.update(step.rejected)
     assert reasons == {failure if failed else waiting: 1}
     world.push("sources")
     await _classify(world.store)
@@ -137,17 +145,11 @@ async def test_failed_classification_carries_the_entry_over(world, answer):
     await _classify(world.store, FakeChat({"a/Big": answer}))
     report = world.report()
     assert world.registry() == before
-    assert report["registry"]["carried_over"] == {"a--big": 0}
+    assert report.registry.carried_over == {"a--big": 0}
     later = NOW + timedelta(days=3)
     await _classify(world.store, now=later)
     report = world.report(later.date())
-    assert report["registry"] == {
-        "written": True,
-        "problems": [],
-        "selected": 21,
-        "carried_over": {},
-        "held": 0,
-    }
+    assert report.registry == RegistryOutcome(True, [], 21, {}, 0)
     entry = world.registry()["a--big"]
     assert (entry["ref"], entry["declarations"]) == (NEW, 600)
 
@@ -157,15 +159,15 @@ async def test_the_report_says_for_how_long(world):
     world.push("list")
     world.report()
     report = world.report(NOW.date() + timedelta(days=40))
-    assert report["registry"]["carried_over"] == {"a--big": 40}
+    assert report.registry.carried_over == {"a--big": 40}
     assert "- a--big: 40 days" in (world.output / "summary.md").read_text()
     world.push("sources")
     await _classify(world.store)
-    assert world.report()["registry"]["carried_over"] == {}
+    assert world.report().registry.carried_over == {}
     listed = repository_record("a/Big", pushed_at="2026-12-20T00:00:00Z")
     world.store.save_repositories([listed], "run-3")
     later = NOW.date() + timedelta(days=60)
-    assert world.report(later)["registry"]["carried_over"] == {"a--big": 0}
+    assert world.report(later).registry.carried_over == {"a--big": 0}
 
 
 async def test_another_model_empties_nothing(world):
@@ -174,7 +176,7 @@ async def test_another_model_empties_nothing(world):
     other = replace(SETTINGS, model="another-model")
     report = world.report(settings=other)
     assert world.registry() == before
-    assert len(report["registry"]["carried_over"]) == 21
+    assert len(report.registry.carried_over) == 21
 
 
 async def test_a_licence_change_removes_a_package(world):
@@ -187,8 +189,7 @@ async def test_a_licence_change_removes_a_package(world):
 async def test_a_deleted_repository_is_removed(world):
     """GitHub reporting it as missing, or listings without it, is a judgement."""
     world.push("list")
-    gone = {"pushed_at": NEWER, "missing": True}
-    world.store.save_stage("probes", "a/big", NEWER, gone)
+    world.store.save_result(PROBES, "a/big", NEWER, MISSING_PROBE)
     world.report()
     assert "a--big" not in world.registry()
     names = [repository_record(f"b/Lib{index}") for index in range(1, 20)]
@@ -206,3 +207,18 @@ async def test_a_declining_verdict_removes_a_package(world):
     await _classify(world.store, chat)
     world.report()
     assert "a--big" not in world.registry()
+
+
+@pytest.mark.parametrize("table", ["repositories", "probes", "sources"])
+@pytest.mark.parametrize("text", ["{ truncated", "[]", '{"revision": 3, "stars": "x"}'])
+async def test_a_damaged_record_harms_nobody(world, table, text):
+    """A stored record that cannot be read costs its own repository a result."""
+    before = world.registry()
+    with world.store.connection as connection:
+        connection.execute(
+            f"UPDATE {table} SET record = ? WHERE name = 'a/big'", (text,)
+        )
+    report = world.report()
+    assert world.registry() == before
+    assert report.registry.selected == 20
+    assert report.registry.carried_over == {"a--big": 0}

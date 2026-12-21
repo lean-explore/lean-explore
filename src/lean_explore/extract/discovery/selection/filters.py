@@ -7,8 +7,13 @@ funnel report.
 
 import re
 from datetime import date
-from typing import Any
 
+from lean_explore.extract.discovery.records import (
+    ListedRepository,
+    Probe,
+    SourceSummary,
+    TreeSummary,
+)
 from lean_explore.extract.discovery.sanitise import clean_toolchain
 from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.packages.config import PackageConfig
@@ -56,23 +61,23 @@ def licence_rejection(spdx: str | None, settings: DiscoverySettings) -> str | No
 
 
 def metadata_rejection(
-    record: dict[str, Any], settings: DiscoverySettings
+    repository: ListedRepository, settings: DiscoverySettings
 ) -> str | None:
     """Filter on search metadata alone, before any further request."""
-    if record["key"] in REGISTERED_REPOSITORIES:
+    if repository.key in REGISTERED_REPOSITORIES:
         return "registered"
-    if record.get("fork"):
+    if repository.fork:
         return "fork"
-    if record.get("mirror_url"):
+    if repository.mirror_url:
         return "mirror"
-    reason = licence_rejection(record.get("licence"), settings)
+    reason = licence_rejection(repository.licence, settings)
     if reason:
         return reason
-    if record.get("size_kilobytes", 0) < settings.min_size_kilobytes:
+    if repository.size_kilobytes < settings.min_size_kilobytes:
         return "too-small"
-    if record.get("size_kilobytes", 0) > settings.max_size_kilobytes:
+    if repository.size_kilobytes > settings.max_size_kilobytes:
         return "too-large"
-    if record.get("stars", 0) < settings.min_stars:
+    if repository.stars < settings.min_stars:
         return "few-stars"
     return None
 
@@ -114,7 +119,7 @@ def toolchain_version(toolchain: str | None) -> tuple[int | None, int | None]:
     return 4, None
 
 
-def _package_files(package: PackageConfig, summary: dict[str, Any]) -> int:
+def _package_files(package: PackageConfig, tree: TreeSummary) -> int:
     """Count the Lean files that sit where a registered package keeps its modules.
 
     The modules of a package with prefix ``P`` are the files below ``P/`` and
@@ -125,26 +130,25 @@ def _package_files(package: PackageConfig, summary: dict[str, Any]) -> int:
         The number of files at those positions, or 0 unless every prefix of
         the package is there.
     """
-    directories = summary.get("directory_files") or {}
-    shallow = set(summary.get("shallow_files") or [])
+    shallow = set(tree.shallow_files)
     total = 0
     for prefix in package.module_prefixes:
         position = "/".join(filter(None, [package.source_subdirectory, prefix]))
-        found = directories.get(position, 0) + (f"{position}.lean" in shallow)
+        found = tree.directory_files.get(position, 0) + (f"{position}.lean" in shallow)
         if not found:
             return 0
         total += found
     return total
 
 
-def registered_copy(summary: dict[str, Any], copy_share: float) -> str | None:
+def registered_copy(tree: TreeSummary, copy_share: float) -> str | None:
     """Name the registered package that most of a repository's files repeat.
 
     The share is computed here, from the raw counts of the summary, so a
     change to the registered packages applies to summaries already cached.
 
     Args:
-        summary: Source summary with ``directory_files`` and ``shallow_files``.
+        tree: The Lean files of the repository.
         copy_share: Share of the Lean files above which the repository counts
             as a copy.
 
@@ -152,55 +156,54 @@ def registered_copy(summary: dict[str, Any], copy_share: float) -> str | None:
         The package whose module positions hold at least that share of the
         Lean files, or None.
     """
-    lean_files = summary.get("lean_files", 0)
-    if not lean_files:
+    if not tree.lean_files:
         return None
     for name, package in PACKAGE_REGISTRY.items():
-        if _package_files(package, summary) / lean_files >= copy_share:
+        if _package_files(package, tree) / tree.lean_files >= copy_share:
             return name
     return None
 
 
-def probe_rejection(probe: dict[str, Any], settings: DiscoverySettings) -> str | None:
+def probe_rejection(probe: Probe, settings: DiscoverySettings) -> str | None:
     """Filter on the root listing and the Lake files."""
-    if probe.get("missing"):
+    if probe.missing:
         return "unreachable"
-    major, minor = toolchain_version(probe.get("toolchain"))
-    if major == 3 or (probe.get("has_leanpkg") and not probe.get("has_lakefile")):
+    major, minor = toolchain_version(probe.toolchain)
+    if major == 3 or (probe.has_leanpkg and not probe.has_lakefile):
         return "lean3"
-    if not probe.get("toolchain"):
-        if probe.get("has_toolchain_file"):
+    if not probe.toolchain:
+        if probe.has_toolchain_file:
             return "toolchain-unrecognised"
         return "no-root-toolchain"
     if major != 4 or minor is None:
         return "toolchain-unrecognised"
     if minor < settings.min_toolchain_minor:
         return "toolchain-old"
-    if not probe.get("commit"):
+    if not probe.commit:
         return "no-commit"
     return None
 
 
 def sources_rejection(
-    summary: dict[str, Any], settings: DiscoverySettings
+    sources: SourceSummary, settings: DiscoverySettings
 ) -> str | None:
     """Filter on the file listing and the parsed declarations."""
-    if summary.get("refused"):
-        return str(summary["refused"])
-    if summary["lean_files"] > settings.max_lean_files:
+    tree, declarations = sources.tree, sources.declarations
+    if sources.refusal:
+        return sources.refusal.reason
+    if tree.lean_files > settings.max_lean_files:
         return "too-many-files"
-    copied = registered_copy(summary, settings.copy_share)
+    copied = registered_copy(tree, settings.copy_share)
     if copied:
         return f"copy-of-{copied}"
-    if summary["lean_files"] >= 200 and (
-        summary["numbered_file_share"] >= settings.generated_share
+    if tree.lean_files >= 200 and tree.numbered_share >= settings.generated_share:
+        return "generated"
+    if (
+        declarations.authored >= 1000
+        and declarations.numbered_share >= settings.generated_share
     ):
         return "generated"
-    if summary["declarations"] >= 1000 and (
-        summary["numbered_name_share"] >= settings.generated_share
-    ):
-        return "generated"
-    if summary.get("indexed_declarations", 0) < settings.min_declarations:
+    if declarations.indexed < settings.min_declarations:
         return "few-declarations"
     return None
 

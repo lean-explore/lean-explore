@@ -8,17 +8,26 @@ last attempt failed is counted under the reason of the failure.
 
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Literal
 
-from lean_explore.extract.discovery.candidates import Candidate
+from lean_explore.extract.discovery.candidates import Candidate, ProbedRepository
+from lean_explore.extract.discovery.github import PROBES
+from lean_explore.extract.discovery.records import ListedRepository
 from lean_explore.extract.discovery.selection.filters import (
     metadata_rejection,
     probe_rejection,
     sources_rejection,
 )
 from lean_explore.extract.discovery.settings import DiscoverySettings
-from lean_explore.extract.discovery.sources import is_current_summary
-from lean_explore.extract.discovery.storage import DiscoveryStore, failure_reason
+from lean_explore.extract.discovery.sources import SOURCES, current_summary
+from lean_explore.extract.discovery.storage import (
+    DiscoveryStore,
+    current_record,
+    failure_reason,
+)
+
+FunnelStage = Literal["listed", "metadata", "probe", "sources", "classify"]
+"""Stages of the funnel, in order."""
 
 
 @dataclass
@@ -34,15 +43,24 @@ class FunnelStep:
             current input. These are counted in ``rejected`` as well.
     """
 
-    stage: str
+    stage: FunnelStage
     remaining: int = 0
-    rejected: Counter = field(default_factory=Counter)
+    rejected: Counter[str] = field(default_factory=Counter)
     unfinished: dict[str, str] = field(default_factory=dict)
 
     def leave_unfinished(self, name: str, reason: str) -> None:
         """Remove a repository that the stage has no current result for."""
         self.rejected[reason] += 1
         self.unfinished[name] = reason
+
+
+@dataclass(frozen=True)
+class FunnelRow:
+    """One step of the funnel as the report shows it."""
+
+    stage: FunnelStage
+    remaining: int
+    rejected: dict[str, int]
 
 
 @dataclass
@@ -61,138 +79,120 @@ class Funnel:
             lines.append(f"{step.stage:<10} {step.remaining:>7}   {reasons}".rstrip())
         return "\n".join(lines)
 
-    def as_dict(self) -> list[dict[str, Any]]:
-        """Return the funnel as JSON-ready dictionaries."""
+    def rows(self) -> list[FunnelRow]:
+        """Return the counts of every stage."""
         return [
-            {
-                "stage": step.stage,
-                "remaining": step.remaining,
-                "rejected": dict(step.rejected),
-            }
+            FunnelRow(step.stage, step.remaining, dict(step.rejected))
             for step in self.steps
         ]
 
 
-def _after_metadata(
-    store: DiscoveryStore, settings: DiscoverySettings, funnel: Funnel
-) -> list[Candidate]:
-    """Keep the listed repositories that pass the metadata filters."""
-    records = list(store.repositories())
-    funnel.steps.append(FunnelStep("listed", len(records)))
+def filter_metadata(
+    store: DiscoveryStore, settings: DiscoverySettings
+) -> tuple[Funnel, list[ListedRepository]]:
+    """Return the listed repositories that pass the metadata filters."""
+    repositories = store.repositories()
     step = FunnelStep("metadata")
     kept = []
-    for record in records:
-        reason = metadata_rejection(record, settings)
-        if reason:
+    for name, repository in repositories.items():
+        if repository is None:
+            step.leave_unfinished(name, "unreadable-record")
+        elif reason := metadata_rejection(repository, settings):
             step.rejected[reason] += 1
         else:
-            kept.append(Candidate(record))
+            kept.append(repository)
     step.remaining = len(kept)
-    funnel.steps.append(step)
-    return kept
+    return Funnel([FunnelStep("listed", len(repositories)), step]), kept
 
 
-def _after_probe(
-    candidates: list[Candidate],
-    store: DiscoveryStore,
-    settings: DiscoverySettings,
-    funnel: Funnel,
-) -> list[Candidate]:
-    """Keep the candidates whose current probe passes the probe filters."""
-    probes = store.stage("probes")
+def filter_probes(
+    store: DiscoveryStore, settings: DiscoverySettings
+) -> tuple[Funnel, list[ProbedRepository]]:
+    """Return the repositories whose current probe passes the probe filters too."""
+    funnel, repositories = filter_metadata(store, settings)
+    probes = store.results(PROBES)
     failures = store.failures("probes")
     step = FunnelStep("probe")
     kept = []
-    for candidate in candidates:
-        key = candidate.record["key"]
-        cached = probes.get(key)
-        pushed_at = candidate.record["pushed_at"]
-        if cached is None or cached[0] != pushed_at:
+    for repository in repositories:
+        key, pushed_at = repository.key, repository.pushed_at
+        probe = current_record(probes.get(key), pushed_at)
+        if probe is None:
             step.leave_unfinished(
                 key,
                 failure_reason(failures.get(key), pushed_at, "not-probed", settings),
             )
-            continue
-        candidate.probe = cached[1]
-        reason = probe_rejection(candidate.probe, settings)
-        if reason:
+        elif reason := probe_rejection(probe, settings):
             step.rejected[reason] += 1
         else:
-            kept.append(candidate)
+            kept.append(ProbedRepository(repository, probe))
     step.remaining = len(kept)
     funnel.steps.append(step)
-    return kept
-
-
-def _after_sources(
-    candidates: list[Candidate],
-    store: DiscoveryStore,
-    settings: DiscoverySettings,
-    funnel: Funnel,
-) -> list[Candidate]:
-    """Keep the candidates whose parsed sources pass the source filters."""
-    sources = store.stage("sources")
-    failures = store.failures("sources")
-    step = FunnelStep("sources")
-    kept = []
-    for candidate in candidates:
-        key = candidate.record["key"]
-        cached = sources.get(key)
-        commit = candidate.probe["commit"]
-        if cached is None or not is_current_summary(cached, commit, settings):
-            step.leave_unfinished(
-                key, failure_reason(failures.get(key), commit, "not-parsed", settings)
-            )
-            continue
-        candidate.sources = cached[1]
-        reason = sources_rejection(candidate.sources, settings)
-        if reason:
-            step.rejected[reason] += 1
-        else:
-            kept.append(candidate)
-    step.remaining = len(kept)
-    funnel.steps.append(step)
-    return kept
+    return funnel, kept
 
 
 def evaluate(
-    store: DiscoveryStore, settings: DiscoverySettings, through: str = "sources"
+    store: DiscoveryStore, settings: DiscoverySettings
 ) -> tuple[Funnel, list[Candidate]]:
-    """Run the cached repositories through the filters.
+    """Run the cached repositories through every free filter.
 
     Args:
         store: Discovery cache.
         settings: Thresholds to apply.
-        through: Last stage to apply: ``metadata``, ``probe`` or ``sources``.
 
     Returns:
-        The funnel and the candidates that pass every applied stage.
+        The funnel and the candidates that pass every filter.
     """
-    funnel = Funnel()
-    candidates = _after_metadata(store, settings, funnel)
-    if through == "metadata":
-        return funnel, candidates
-    candidates = _after_probe(candidates, store, settings, funnel)
-    if through == "probe":
-        return funnel, candidates
-    return funnel, _after_sources(candidates, store, settings, funnel)
+    funnel, repositories = filter_probes(store, settings)
+    summaries = store.results(SOURCES)
+    failures = store.failures("sources")
+    step = FunnelStep("sources")
+    kept = []
+    for item in repositories:
+        key, commit = item.repository.key, item.commit
+        sources = current_summary(summaries.get(key), commit, settings)
+        if sources is None:
+            step.leave_unfinished(
+                key, failure_reason(failures.get(key), commit, "not-parsed", settings)
+            )
+        elif reason := sources_rejection(sources, settings):
+            step.rejected[reason] += 1
+        else:
+            kept.append(Candidate(item.repository, item.probe, sources))
+    step.remaining = len(kept)
+    funnel.steps.append(step)
+    return funnel, kept
 
 
-def declaration_volume(candidates: list[Candidate], cap: int) -> dict[str, int]:
-    """Sum the declarations source extraction would store, with and without a cap.
+@dataclass(frozen=True)
+class DeclarationVolume:
+    """The declarations of a set of repositories.
 
-    ``authored`` counts every declaration written in source, for comparison.
+    Attributes:
+        repositories: Number of repositories.
+        authored: Declarations written in source.
+        declarations: Declarations that source extraction would store.
+        declarations_capped: The same with at most ``cap`` per repository.
+        cap: Most declarations taken from one repository.
+        over_cap: Repositories with more.
     """
-    counts = [
-        candidate.sources.get("indexed_declarations", 0) for candidate in candidates
-    ]
-    return {
-        "repositories": len(counts),
-        "authored": sum(
-            candidate.sources.get("declarations", 0) for candidate in candidates
-        ),
-        "declarations": sum(counts),
-        "declarations_capped": sum(min(count, cap) for count in counts),
-        "cap": cap,
-        "over_cap": sum(1 for count in counts if count > cap),
-    }
+
+    repositories: int
+    authored: int
+    declarations: int
+    declarations_capped: int
+    cap: int
+    over_cap: int
+
+
+def declaration_volume(candidates: list[Candidate], cap: int) -> DeclarationVolume:
+    """Sum the declarations of the candidates, with and without a cap."""
+    summaries = [candidate.sources.declarations for candidate in candidates]
+    return DeclarationVolume(
+        repositories=len(summaries),
+        authored=sum(summary.authored for summary in summaries),
+        declarations=sum(summary.indexed for summary in summaries),
+        declarations_capped=sum(min(summary.indexed, cap) for summary in summaries),
+        cap=cap,
+        over_cap=sum(summary.indexed > cap for summary in summaries),
+    )

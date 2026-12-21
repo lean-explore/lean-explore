@@ -6,7 +6,7 @@ import signal
 import subprocess
 
 
-def kill_process_group(process: subprocess.Popen) -> None:
+def kill_process_group(process: subprocess.Popen[bytes]) -> None:
     """Kill a running process and everything it started.
 
     The process must have been started in a session of its own.

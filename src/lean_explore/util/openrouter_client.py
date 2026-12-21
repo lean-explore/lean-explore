@@ -191,7 +191,7 @@ DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 class OpenRouterClient:
     """Client for interacting with OpenRouter API using OpenAI SDK types."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         """Initialize OpenRouter client.
 
         Reads the API key from the ``OPENROUTER_API_KEY`` environment

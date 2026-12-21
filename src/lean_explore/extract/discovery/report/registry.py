@@ -9,19 +9,24 @@ packages are never ``trusted``, and every entry carries ``max_declarations``,
 the most declarations the index build may take from it. Fields the index build
 does not read, such as ``exclude`` and the verdict, are kept for review.
 
-Every value that comes from the repository is validated again here, whatever
-an earlier stage stored.
+Every text that comes from the repository is validated here, whatever an
+earlier stage stored.
 """
 
 import json
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TypedDict, cast
 
-from lean_explore.extract.discovery.candidates import package_name
+from typing_extensions import NotRequired
+
+from lean_explore.extract.discovery import json_values
+from lean_explore.extract.discovery.candidates import Candidate, package_name
+from lean_explore.extract.discovery.classify import Classification
+from lean_explore.extract.discovery.records import TreeSummary
 from lean_explore.extract.discovery.sanitise import (
     clean_clone_url,
     clean_commit,
-    clean_count,
     clean_licence,
     clean_line,
     clean_revision,
@@ -39,7 +44,44 @@ MAX_INCLUDE_GLOBS = 64
 EVERY_LEAN_FILE = "**/*.lean"
 
 
-def source_globs(sources: dict[str, Any]) -> tuple[list[str], list[str]]:
+class RegistryEntry(TypedDict):
+    """One package of the registry, with the fields in the order written."""
+
+    name: str
+    repo: str | None
+    ref: str | None
+    branch: str | None
+    licence: str | None
+    licence_family: str
+    toolchain: str | None
+    mathlib: str | None
+    stars: int
+    archived: bool
+    trusted: bool
+    include: list[str]
+    exclude: list[str]
+    declarations: int
+    authored_declarations: int
+    max_declarations: int
+    classified: bool
+    category: str | None
+    area: str | None
+    score: int | None
+    reason: str | None
+
+
+class PublishedEntry(TypedDict):
+    """One package of a registry that was read back.
+
+    Only the fields that discovery uses are declared and checked. An entry
+    that is carried over keeps all it holds, whichever version wrote it.
+    """
+
+    name: str
+    max_declarations: NotRequired[int]
+
+
+def source_globs(tree: TreeSummary) -> tuple[list[str], list[str]]:
     """Derive include and exclude globs from the top-level source entries.
 
     Every top-level file and directory that holds Lean sources is included
@@ -55,8 +97,8 @@ def source_globs(sources: dict[str, Any]) -> tuple[list[str], list[str]]:
     Returns:
         The include globs and the exclude globs.
     """
-    include, exclude = [], []
-    for name in sources.get("top_level_sources") or {}:
+    include = []
+    for name in tree.top_level_sources:
         entry = clean_source_entry(name)
         if entry is None:
             continue
@@ -64,9 +106,9 @@ def source_globs(sources: dict[str, Any]) -> tuple[list[str], list[str]]:
             include.append(entry)
         else:
             include.append(f"{entry}/**/*.lean")
-    exclude += [
+    exclude = [
         f"{directory}/**"
-        for directory in sources.get("vendored_directories") or []
+        for directory in tree.vendored_directories
         if directory in VENDORED_DIRECTORIES
     ]
     if not 0 < len(include) <= MAX_INCLUDE_GLOBS:
@@ -75,18 +117,12 @@ def source_globs(sources: dict[str, Any]) -> tuple[list[str], list[str]]:
 
 
 def registry_entry(
-    record: dict[str, Any],
-    probe: dict[str, Any],
-    sources: dict[str, Any],
-    verdict: dict[str, Any] | None,
-    declaration_cap: int,
-) -> dict[str, Any]:
+    candidate: Candidate, verdict: Classification | None, declaration_cap: int
+) -> RegistryEntry:
     """Build the registry entry of one repository.
 
     Args:
-        record: Listed repository.
-        probe: Probe of its Lake files.
-        sources: Summary of its parsed sources.
+        candidate: The repository with the records of every stage.
         verdict: Stored classification of this commit, or None when there is
             no current one.
         declaration_cap: Most declarations the index build may take.
@@ -94,37 +130,36 @@ def registry_entry(
     Returns:
         The entry; classification fields are None when there is no verdict.
     """
-    include, exclude = source_globs(sources)
-    pinned = probe.get("mathlib")
-    mathlib: dict[str, Any] = pinned if isinstance(pinned, dict) else {}
-    verdict = verdict or {}
+    repository, probe = candidate.repository, candidate.probe
+    declarations = candidate.sources.declarations
+    include, exclude = source_globs(candidate.sources.tree)
+    licence = clean_licence(repository.licence)
     return {
-        "name": package_name(record["full_name"]),
-        "repo": clean_clone_url(record.get("clone_url")),
-        "ref": clean_commit(sources.get("revision")),
-        "branch": clean_revision(probe.get("branch")),
-        "licence": clean_licence(record.get("licence")),
-        "licence_family": licence_family(clean_licence(record.get("licence"))),
-        "toolchain": clean_toolchain(probe.get("toolchain")),
-        "mathlib": clean_revision(mathlib.get("input_rev"))
-        or clean_revision(mathlib.get("rev")),
-        "stars": clean_count(record.get("stars")),
-        "archived": bool(record.get("archived", False)),
+        "name": package_name(repository.full_name),
+        "repo": clean_clone_url(repository.clone_url),
+        "ref": clean_commit(candidate.sources.revision),
+        "branch": clean_revision(probe.branch),
+        "licence": licence,
+        "licence_family": licence_family(licence),
+        "toolchain": clean_toolchain(probe.toolchain),
+        "mathlib": probe.mathlib.revision if probe.mathlib else None,
+        "stars": repository.stars,
+        "archived": repository.archived,
         "trusted": False,
         "include": include,
         "exclude": exclude,
-        "declarations": clean_count(sources.get("indexed_declarations")),
-        "authored_declarations": clean_count(sources.get("declarations")),
+        "declarations": declarations.indexed,
+        "authored_declarations": declarations.authored,
         "max_declarations": declaration_cap,
-        "classified": bool(verdict),
-        "category": verdict.get("category"),
-        "area": verdict.get("area"),
-        "score": verdict.get("quality"),
-        "reason": clean_line(verdict.get("reason"), 300) or None,
+        "classified": verdict is not None,
+        "category": verdict.category if verdict else None,
+        "area": verdict.area if verdict else None,
+        "score": verdict.quality if verdict else None,
+        "reason": (clean_line(verdict.reason, 300) or None) if verdict else None,
     }
 
 
-def registry_document(entries: list[dict[str, Any]]) -> str:
+def registry_document(entries: Iterable[RegistryEntry | PublishedEntry]) -> str:
     """Render registry entries as a registry document, sorted by name."""
     document = {
         "version": REGISTRY_FORMAT_VERSION,
@@ -133,12 +168,23 @@ def registry_document(entries: list[dict[str, Any]]) -> str:
     return json.dumps(document, indent=2, ensure_ascii=False) + "\n"
 
 
-def write_registry(entries: list[dict[str, Any]], path: Path) -> None:
+def write_registry(
+    entries: Iterable[RegistryEntry | PublishedEntry], path: Path
+) -> None:
     """Write registry entries as a registry document, replacing it in one step."""
     write_text_atomic(path, registry_document(entries))
 
 
-def read_registry(path: Path) -> dict[str, dict[str, Any]] | None:
+def _published_entry(value: object) -> PublishedEntry:
+    """Check the fields that discovery reads of an entry, and keep the others."""
+    fields = json_values.fields(value)
+    json_values.text(fields.get("name"))
+    if not isinstance(fields.get("max_declarations", 0), int):
+        raise ValueError("max_declarations is not an integer")
+    return cast(PublishedEntry, fields)
+
+
+def read_registry(path: Path) -> dict[str, PublishedEntry] | None:
     """Return the entries of a registry document by name, or None without one.
 
     Raises:
@@ -147,20 +193,23 @@ def read_registry(path: Path) -> dict[str, dict[str, Any]] | None:
     if not path.exists():
         return None
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-        return {entry["name"]: dict(entry) for entry in document["packages"]}
-    except (ValueError, KeyError, TypeError) as error:
+        document = json_values.fields(json.loads(path.read_text(encoding="utf-8")))
+        packages = document.get("packages")
+        if not isinstance(packages, list):
+            raise ValueError("it has no list of packages")
+        return {entry["name"]: entry for entry in map(_published_entry, packages)}
+    except ValueError as error:
         raise ValueError(f"{path} is not a registry document: {error}") from error
 
 
-def _cell(value: Any) -> str:
+def _cell(value: object) -> str:
     """Format a table cell, escaping pipes."""
     if value is None:
         return ""
     return str(value).replace("|", "\\|").replace("\n", " ")
 
 
-def summary_table(entries: list[dict[str, Any]], limit: int | None = None) -> str:
+def summary_table(entries: Sequence[RegistryEntry], limit: int | None = None) -> str:
     """Render entries as a Markdown table, largest declaration count first."""
     columns = (
         "name",
@@ -179,6 +228,7 @@ def summary_table(entries: list[dict[str, Any]], limit: int | None = None) -> st
         "|" + "|".join("---" for _ in columns) + "|",
     ]
     for entry in ordered:
-        row = dict(entry, toolchain=(entry.get("toolchain") or "").rpartition(":")[2])
+        toolchain = (entry["toolchain"] or "").rpartition(":")[2]
+        row: dict[str, object] = {**entry, "toolchain": toolchain}
         lines.append("| " + " | ".join(_cell(row[column]) for column in columns) + " |")
     return "\n".join(lines) + "\n"

@@ -136,25 +136,26 @@ class DiscoverySettings:
     expected_output_tokens: int = 90
 
 
-def _number(name: str, value: Any, integer: bool) -> int | float:
+def _number(name: str, value: object, integer: bool) -> int | float:
     """Check that a JSON value is a non-negative number of the wanted kind."""
     wanted = "an integer" if integer else "a number"
-    is_number = isinstance(value, int if integer else (int, float))
-    if isinstance(value, bool) or not is_number:
+    if isinstance(value, bool) or not isinstance(
+        value, int if integer else (int, float)
+    ):
         raise ValueError(f"Setting {name} must be {wanted}, not {value!r}")
     if value < 0:
         raise ValueError(f"Setting {name} must not be negative")
     return value if integer else float(value)
 
 
-def _strings(name: str, value: Any) -> tuple[str, ...]:
+def _strings(name: str, value: object) -> tuple[str, ...]:
     """Check that a JSON value is a list of strings."""
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ValueError(f"Setting {name} must be a list of strings, not {value!r}")
     return tuple(value)
 
 
-def _prices(value: Any) -> Prices:
+def _prices(value: object) -> Prices:
     """Check that a JSON value is an object of known prices."""
     if not isinstance(value, dict):
         raise ValueError(f"Setting prices must be an object, not {value!r}")
@@ -170,7 +171,7 @@ def _prices(value: Any) -> Prices:
     )
 
 
-def _coerce(name: str, value: Any, default: Any) -> Any:
+def _coerce(name: str, value: object, default: object) -> object:
     """Check a JSON value against the type of the setting's default."""
     if name == "prices":
         return _prices(value)

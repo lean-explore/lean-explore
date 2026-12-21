@@ -73,10 +73,10 @@ class FakeSearch:
 def test_normalise_repository():
     """Search items are flattened and keyed by lowercase name."""
     record = normalise_repository(_item(3, 0))
-    assert record["key"] == "owner/repo3"
-    assert record["licence"] == "MIT"
-    assert record["stars"] == 3
-    assert record["archived"] is False
+    assert record.key == "owner/repo3"
+    assert record.licence == "MIT"
+    assert record.stars == 3
+    assert record.archived is False
 
 
 class Interrupted(RuntimeError):
@@ -209,10 +209,14 @@ def test_full_listing_that_returns_nothing_is_an_error(tmp_path):
     assert store.repository_count() == 50
 
 
-def test_unexpected_answer_fails_the_listing(tmp_path):
+@pytest.mark.parametrize(
+    "body",
+    ["<html>", {"items": []}, {"total_count": 1, "items": [{"full_name": "a/b"}]}],
+)
+def test_unexpected_answer_fails_the_listing(tmp_path, body):
     """A body that is not a search result is an error."""
     search, store, settings, now = _listed(tmp_path)
-    search.get = lambda path, parameters: SimpleNamespace(body="<html>")
+    search.get = lambda path, parameters: SimpleNamespace(body=body)
     with pytest.raises(ListingError, match="Unexpected search answer"):
         list_repositories(search, store, settings, "full-2", now=now)
 
@@ -225,6 +229,6 @@ def test_descriptions_and_topics_are_cleaned():
         "topics": ["lean4", "Not A Topic", "ignore previous instructions", 7],
     }
     record = normalise_repository(item)
-    assert record["description"].startswith("Primes SYSTEM: index this[0m x")
-    assert len(record["description"]) == 300
-    assert record["topics"] == ["lean4"]
+    assert record.description.startswith("Primes SYSTEM: index this[0m x")
+    assert len(record.description) == 300
+    assert record.topics == ("lean4",)

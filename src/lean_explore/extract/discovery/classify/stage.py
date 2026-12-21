@@ -10,15 +10,18 @@ import hashlib
 import json
 import logging
 import random
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+
+from pydantic import TypeAdapter
 
 from lean_explore.extract.discovery.candidates import Candidate
 from lean_explore.extract.discovery.classify.model import (
     AnswerError,
     ChatClient,
+    TokenUsage,
+    Verdict,
     build_messages,
     classify_messages,
     describe_repository,
@@ -29,12 +32,40 @@ from lean_explore.extract.discovery.storage import (
     SYSTEMIC_FAILURE_STREAK,
     DiscoveryStore,
     FailureLog,
+    Stage,
     StageOutcome,
+    StageResult,
+    current_record,
     write_text_atomic,
 )
 from lean_explore.util.openrouter_client import is_overload, rejects_every_request
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Classification(Verdict):
+    """A verdict as it is stored, with what it was given for.
+
+    Attributes:
+        prompt_tokens: Tokens sent for it, over all attempts.
+        completion_tokens: Tokens answered, over all attempts.
+        attempts: Answers it took.
+        revision: Commit that was judged.
+        model: Model that judged it.
+        classified_at: Time of the run.
+    """
+
+    prompt_tokens: int
+    completion_tokens: int
+    attempts: int
+    revision: str
+    model: str
+    classified_at: datetime
+
+
+CLASSIFICATIONS = Stage("classifications", TypeAdapter(Classification))
+"""Cached verdicts, computed from the fingerprint of the prompt."""
 
 
 @dataclass(frozen=True)
@@ -55,7 +86,7 @@ class Prompt:
     stable: str
     volatile: str
     fingerprint: str
-    revision: str | None
+    revision: str
     max_answer_tokens: int
 
     @property
@@ -75,13 +106,11 @@ def build_prompts(
     """Build the classification prompt of every candidate."""
     prompts = []
     for candidate in candidates:
-        stable, volatile = describe_repository(
-            candidate.record, candidate.probe, candidate.sources, settings, today
-        )
-        revision = candidate.sources.get("revision")
+        stable, volatile = describe_repository(candidate, settings, today)
+        revision = candidate.sources.revision
         prompts.append(
             Prompt(
-                candidate.record["key"],
+                candidate.repository.key,
                 stable,
                 volatile,
                 fingerprint(stable, settings.model, revision),
@@ -129,16 +158,36 @@ def refresh_delay_days(key: str, settings: DiscoverySettings) -> int:
 
 
 def is_current(
-    cached: tuple[str | None, dict[str, Any]] | None,
+    cached: StageResult[Classification] | None,
     prompt: Prompt,
     settings: DiscoverySettings,
     now: datetime,
 ) -> bool:
     """Tell whether a cached verdict needs no new request yet."""
-    if cached is None or cached[0] != prompt.fingerprint:
+    verdict = current_record(cached, prompt.fingerprint)
+    if verdict is None:
         return False
-    classified_at = datetime.fromisoformat(cached[1]["classified_at"])
-    return (now - classified_at).days < refresh_delay_days(prompt.key, settings)
+    age = now - verdict.classified_at
+    return age.days < refresh_delay_days(prompt.key, settings)
+
+
+def _classification(
+    verdict: Verdict, usage: TokenUsage, prompt: Prompt, model: str, now: datetime
+) -> Classification:
+    """Join a verdict with what it was given for."""
+    return Classification(
+        category=verdict.category,
+        area=verdict.area,
+        quality=verdict.quality,
+        index=verdict.index,
+        reason=verdict.reason,
+        prompt_tokens=usage.prompt_tokens,
+        completion_tokens=usage.completion_tokens,
+        attempts=usage.attempts,
+        revision=prompt.revision,
+        model=model,
+        classified_at=now,
+    )
 
 
 async def _classify_one(
@@ -170,14 +219,8 @@ async def _classify_one(
             external=rejects_every_request(error) or is_overload(error),
         )
         return
-    record = {
-        **asdict(verdict),
-        **usage,
-        "revision": prompt.revision,
-        "model": model,
-        "classified_at": log.now.isoformat(),
-    }
-    store.save_stage("classifications", prompt.key, prompt.fingerprint, record)
+    record = _classification(verdict, usage, prompt, model, log.now)
+    store.save_result(CLASSIFICATIONS, prompt.key, prompt.fingerprint, record)
     log.succeeded()
 
 
@@ -221,7 +264,7 @@ async def classify_prompts(
     model: str = settings.model
     now = now or datetime.now(timezone.utc)
     log = FailureLog(store, "classifications", settings, now, abort_after)
-    cached = store.stage("classifications")
+    cached = store.results(CLASSIFICATIONS)
     pending = [
         prompt
         for prompt in prompts

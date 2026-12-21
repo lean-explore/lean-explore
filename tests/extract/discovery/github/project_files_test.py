@@ -15,6 +15,7 @@ from lean_explore.extract.discovery.github import (
     normalise_probe,
     project_files,
 )
+from lean_explore.extract.discovery.records import MathlibDependency
 from lean_explore.extract.discovery.selection import probe_rejection
 from lean_explore.extract.discovery.settings import DiscoverySettings
 from tests.extract.discovery.helpers import PROBE_NODE
@@ -33,18 +34,14 @@ class TestMathlibDependency:
                 {"name": "mathlib", "rev": "abc", "inputRev": "v4.20.0"},
             ]
         }
-        assert mathlib_from_manifest(json.dumps(manifest)) == {
-            "rev": "abc",
-            "input_rev": "v4.20.0",
-        }
+        assert mathlib_from_manifest(json.dumps(manifest)) == MathlibDependency(
+            "abc", "v4.20.0"
+        )
 
     def test_old_manifest(self):
         """Old manifests nest the fields under ``git``."""
         manifest = {"packages": [{"git": {"name": "mathlib", "rev": "def"}}]}
-        assert mathlib_from_manifest(json.dumps(manifest)) == {
-            "rev": "def",
-            "input_rev": "",
-        }
+        assert mathlib_from_manifest(json.dumps(manifest)) == MathlibDependency("def")
 
     def test_no_mathlib_or_bad_manifest(self):
         """Manifests without Mathlib or not JSON give None."""
@@ -86,16 +83,17 @@ def test_clean_readme():
     assert clean_readme(text) == "Title\n\nBody  text."
     assert clean_readme("abcdef", limit=3) == "abc"
     assert clean_readme(None) == ""
+    assert clean_readme("half \ud83d a pair") == "half  a pair"
 
 
 def test_normalise_probe():
     """A node becomes a flat probe record."""
-    probe = normalise_probe(PROBE_NODE, "2026-12-01T00:00:00Z")
-    assert probe["commit"] == "0123abcd0123abcd0123abcd0123abcd0123abcd"
-    assert probe["toolchain"] == "leanprover/lean4:v4.20.0"
-    assert probe["has_lakefile"]
-    assert probe["mathlib"] == {"rev": "", "input_rev": "v4.20.0"}
-    assert probe["readme_name"] == "readme.rst"
+    probe = normalise_probe(PROBE_NODE)
+    assert probe.commit == "0123abcd0123abcd0123abcd0123abcd0123abcd"
+    assert probe.toolchain == "leanprover/lean4:v4.20.0"
+    assert probe.has_lakefile
+    assert probe.mathlib == MathlibDependency(input_rev="v4.20.0")
+    assert probe.readme_name == "readme.rst"
 
 
 def test_normalise_probe_drops_values_of_unexpected_form():
@@ -108,11 +106,11 @@ def test_normalise_probe_drops_values_of_unexpected_form():
         "toolchain": {"text": hostile},
         "manifest": {"text": json.dumps(manifest)},
     }
-    probe = normalise_probe(node, "2026-12-01T00:00:00Z")
-    assert probe["toolchain"] is None and probe["has_toolchain_file"]
-    assert probe["mathlib"] == {"rev": "", "input_rev": ""}
-    assert probe["branch"] is None and probe["commit"] is None
-    assert "SYSTEM" not in json.dumps(probe)
+    probe = normalise_probe(node)
+    assert probe.toolchain is None and probe.has_toolchain_file
+    assert probe.mathlib == MathlibDependency()
+    assert probe.branch is None and probe.commit is None
+    assert "SYSTEM" not in repr(probe)
     assert probe_rejection(probe, SETTINGS) == "toolchain-unrecognised"
 
 

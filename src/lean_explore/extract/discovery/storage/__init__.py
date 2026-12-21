@@ -17,6 +17,10 @@ from lean_explore.extract.discovery.storage.store import (
     MISSED_LISTINGS_BEFORE_FORGETTING,
     DiscoveryStore,
     Failure,
+    Stage,
+    StageName,
+    StageResult,
+    current_record,
 )
 from lean_explore.extract.discovery.storage.text_files import write_text_atomic
 
@@ -28,9 +32,13 @@ __all__ = [
     "MIN_FAILURES_FOR_ERROR",
     "MISSED_LISTINGS_BEFORE_FORGETTING",
     "SYSTEMIC_FAILURE_STREAK",
+    "Stage",
     "StageError",
+    "StageName",
     "StageOutcome",
+    "StageResult",
     "UNUSABLE_ANSWER_STREAK",
+    "current_record",
     "failure_reason",
     "is_parked",
     "next_failure",

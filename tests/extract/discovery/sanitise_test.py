@@ -99,8 +99,8 @@ def test_text_is_stripped_of_control_characters():
 def test_topics_and_counts():
     """Topics follow GitHub's form; counts are non-negative integers."""
     topics = ["lean4", "number-theory", "Has Space", "UPPER", "x" * 60, None]
-    assert clean_topics(topics) == ["lean4", "number-theory"]
-    assert clean_topics("lean4") == []
+    assert clean_topics(topics) == ("lean4", "number-theory")
+    assert clean_topics("lean4") == ()
     assert len(clean_topics([f"t{index}" for index in range(50)])) == 20
     assert clean_count(7) == 7
     for value in (-3, "7", None, True, 2.5):

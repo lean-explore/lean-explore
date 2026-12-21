@@ -29,6 +29,7 @@ from lean_explore.extract.discovery.sanitise import clean_clone_url, clean_commi
 from lean_explore.extract.discovery.sources.git_runner import (
     FetchError,
     GitRunner,
+    SizeLimit,
     SizeLimitExceeded,
     directory_bytes,
 )
@@ -103,9 +104,9 @@ def is_safe_path(path: str) -> bool:
     )
 
 
-def _growth_limit(directory: Path, max_bytes: int) -> tuple[Path, int]:
+def _growth_limit(directory: Path, max_bytes: int) -> SizeLimit:
     """Return the size a directory may reach when a command adds ``max_bytes``."""
-    return directory, directory_bytes(directory) + max_bytes
+    return SizeLimit(directory, directory_bytes(directory) + max_bytes)
 
 
 def fetch_commit(

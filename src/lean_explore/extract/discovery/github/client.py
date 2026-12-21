@@ -13,9 +13,11 @@ import os
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Literal, Protocol
+
+from lean_explore.extract.discovery import json_values
 
 logger = logging.getLogger(__name__)
 
@@ -53,12 +55,63 @@ class GithubResponse:
 
     status: int
     headers: dict[str, str] = field(default_factory=dict)
-    body: Any = None
+    body: object = None
 
     def header_int(self, name: str) -> int | None:
         """Return a header as an integer, or None when it is absent."""
         value = self.headers.get(name.lower())
         return int(value) if value and value.strip().isdigit() else None
+
+
+@dataclass(frozen=True)
+class GraphqlError:
+    """One entry of the ``errors`` of a GraphQL answer.
+
+    Attributes:
+        kind: GitHub's ``type`` of the error, such as ``NOT_FOUND``.
+        path: Fields and list positions that lead to what is null for it.
+    """
+
+    kind: str | None
+    path: tuple[object, ...]
+
+
+@dataclass(frozen=True)
+class GraphqlAnswer:
+    """The ``data`` and the ``errors`` of a GraphQL answer."""
+
+    data: Mapping[str, object]
+    errors: tuple[GraphqlError, ...] = ()
+
+
+class CommandRunner(Protocol):
+    """The part of ``subprocess.run`` that the client uses."""
+
+    def __call__(
+        self,
+        command: list[str],
+        /,
+        *,
+        input: str | None,
+        capture_output: bool,
+        text: Literal[True],
+        encoding: str,
+        errors: str,
+        check: bool,
+        timeout: float,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run a command to its end and return what it printed."""
+        ...
+
+
+def _graphql_error(value: object) -> GraphqlError:
+    """Read one GraphQL error."""
+    fields = json_values.fields(value)
+    logger.debug("GraphQL error: %s", fields.get("message"))
+    return GraphqlError(
+        json_values.optional_text(fields.get("type")),
+        tuple(json_values.items(fields.get("path"))),
+    )
 
 
 def parse_included_output(output: str) -> GithubResponse:
@@ -95,7 +148,7 @@ class GithubClient:
     def __init__(
         self,
         executable: str | None = None,
-        runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+        runner: CommandRunner = subprocess.run,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.time,
         max_attempts: int = 6,
@@ -106,7 +159,7 @@ class GithubClient:
         Args:
             executable: The ``gh`` command; defaults to ``LEAN_EXPLORE_GH`` or
                 ``gh``.
-            runner: Function with the signature of ``subprocess.run``.
+            runner: Runs a command, as ``subprocess.run`` does.
             sleep: Function that waits a number of seconds.
             clock: Function that returns the current Unix time.
             max_attempts: Attempts per request before giving up.
@@ -229,32 +282,32 @@ class GithubClient:
             arguments += ["-f", f"{name}={value}"]
         return self.request(arguments)
 
-    def graphql(
-        self, query: str, variables: dict[str, Any]
-    ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """Run a GraphQL query and return its ``data`` and its ``errors``.
+    def graphql(self, query: str, variables: Mapping[str, object]) -> GraphqlAnswer:
+        """Run a GraphQL query.
 
         An error about a single node, such as a deleted repository, leaves
-        that node or a field of it null; the caller reads the error's ``type``
-        and ``path`` to tell why.
+        that node or a field of it null; the caller reads the errors of the
+        answer to tell why.
 
         Raises:
             GithubError: If the response carries errors and no data, or stays
                 rate limited.
+            ValueError: If the response is not a GraphQL answer.
         """
         body = json.dumps({"query": query, "variables": variables})
         for _ in range(self.max_attempts):
             response = self.request(["graphql", "--input", "-"], stdin=body)
             payload = response.body if isinstance(response.body, dict) else {}
-            errors = payload.get("errors") or []
-            if not any(error.get("type") == "RATE_LIMITED" for error in errors):
+            data = json_values.fields(payload.get("data"))
+            errors = tuple(
+                map(_graphql_error, json_values.items(payload.get("errors")))
+            )
+            if not any(error.kind == "RATE_LIMITED" for error in errors):
                 break
             reset = response.header_int("x-ratelimit-reset") or 0
             self.sleep(max(reset - self.clock(), 0.0) + _DEFAULT_BACKOFF_SECONDS)
         else:
             raise GithubError(403, "GraphQL rate limit exceeded")
-        if errors and not payload.get("data"):
-            raise GithubError(response.status, json.dumps(errors)[:300])
-        for error in errors:
-            logger.debug("GraphQL error: %s", error.get("message"))
-        return payload.get("data") or {}, errors
+        if errors and not data:
+            raise GithubError(response.status, json.dumps(payload["errors"])[:300])
+        return GraphqlAnswer(data, errors)

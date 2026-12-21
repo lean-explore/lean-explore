@@ -23,10 +23,12 @@ import logging
 import math
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import date
-from typing import Any
 
+from pydantic import TypeAdapter
+
+from lean_explore.extract.discovery import json_values
 from lean_explore.extract.discovery.github.client import GithubClient
 from lean_explore.extract.discovery.github.search_planner import (
     SEARCH_RESULT_CAP,
@@ -34,8 +36,10 @@ from lean_explore.extract.discovery.github.search_planner import (
     format_timestamp,
     plan_partitions,
 )
+from lean_explore.extract.discovery.records import ListedRepository
 from lean_explore.extract.discovery.sanitise import (
     MAX_DESCRIPTION_CHARACTERS,
+    clean_count,
     clean_line,
     clean_topics,
 )
@@ -71,10 +75,26 @@ class ListingRun:
     end: int
 
 
+_LISTING_RUN = TypeAdapter(ListingRun)
+
+
+@dataclass(frozen=True)
+class SearchPage:
+    """One page of a repository search.
+
+    Attributes:
+        total_count: Repositories that GitHub counts for the whole query.
+        repositories: The repositories on this page.
+    """
+
+    total_count: int
+    repositories: tuple[ListedRepository, ...]
+
+
 def _unfinished_listing(store: DiscoveryStore) -> ListingRun | None:
     """Return the listing that was started last if it did not complete."""
     stored = store.get_state(_LISTING_KEY)
-    return ListingRun(**json.loads(stored)) if stored else None
+    return _LISTING_RUN.validate_json(stored) if stored else None
 
 
 def open_listing(
@@ -96,33 +116,52 @@ def open_listing(
     return ListingRun(f"{kind}-{format_timestamp(int(now))}", pushed_since, int(now))
 
 
-def normalise_repository(item: dict[str, Any]) -> dict[str, Any]:
-    """Keep the fields of a search result that later stages use.
+def normalise_repository(item: object) -> ListedRepository:
+    """Read one repository of a search answer.
 
     Args:
         item: One entry of ``items`` in a repository search response.
 
-    Returns:
-        A flat record keyed by the lowercase ``owner/name``.
+    Raises:
+        ValueError: If the entry has another form.
     """
-    licence = item.get("license") or {}
-    return {
-        "key": item["full_name"].lower(),
-        "full_name": item["full_name"],
-        "node_id": item["node_id"],
-        "clone_url": item["clone_url"],
-        "description": clean_line(item.get("description"), MAX_DESCRIPTION_CHARACTERS),
-        "topics": clean_topics(item.get("topics")),
-        "stars": item.get("stargazers_count", 0),
-        "forks": item.get("forks_count", 0),
-        "licence": licence.get("spdx_id"),
-        "created_at": item.get("created_at"),
-        "pushed_at": item.get("pushed_at"),
-        "size_kilobytes": item.get("size", 0),
-        "archived": bool(item.get("archived")),
-        "fork": bool(item.get("fork")),
-        "mirror_url": item.get("mirror_url"),
-    }
+    fields = json_values.fields(item)
+    licence = json_values.fields(fields.get("license"))
+    return ListedRepository(
+        full_name=json_values.text(fields.get("full_name")),
+        node_id=json_values.text(fields.get("node_id")),
+        clone_url=json_values.text(fields.get("clone_url")),
+        description=clean_line(fields.get("description"), MAX_DESCRIPTION_CHARACTERS),
+        topics=clean_topics(fields.get("topics")),
+        stars=clean_count(fields.get("stargazers_count")),
+        forks=clean_count(fields.get("forks_count")),
+        licence=json_values.optional_text(licence.get("spdx_id")),
+        created_at=json_values.optional_text(fields.get("created_at")),
+        pushed_at=json_values.optional_text(fields.get("pushed_at")),
+        size_kilobytes=clean_count(fields.get("size")),
+        archived=bool(fields.get("archived")),
+        fork=bool(fields.get("fork")),
+        mirror_url=json_values.optional_text(fields.get("mirror_url")),
+    )
+
+
+def _read_page(answer: object, query: str) -> SearchPage:
+    """Read the answer to a search.
+
+    Raises:
+        ListingError: If it is something else than a search result.
+    """
+    try:
+        fields = json_values.fields(answer)
+        total_count = fields.get("total_count")
+        if not isinstance(total_count, int):
+            raise ValueError("no total count")
+        items = json_values.items(fields.get("items"))
+        return SearchPage(total_count, tuple(map(normalise_repository, items)))
+    except ValueError as error:
+        raise ListingError(
+            f"Unexpected search answer for {query!r}: {error}"
+        ) from error
 
 
 class SearchPager:
@@ -141,7 +180,7 @@ class SearchPager:
         self.run = run
         self.sleep = sleep
 
-    def page(self, query: str, page: int) -> dict[str, Any]:
+    def page(self, query: str, page: int) -> SearchPage:
         """Return one page of results, from the cache when this run has it.
 
         Only complete answers are cached or returned.
@@ -152,19 +191,18 @@ class SearchPager:
         """
         cached = self.store.search_page(self.run, query, page)
         if cached is not None:
-            return cached
+            return _read_page(json.loads(cached), query)
         parameters: dict[str, str | int] = {
             "q": query,
             "per_page": PAGE_SIZE,
             "page": page,
         }
         for attempt in range(1, _INCOMPLETE_ATTEMPTS + 1):
-            payload = self.client.get("search/repositories", parameters).body
-            if not isinstance(payload, dict) or "total_count" not in payload:
-                raise ListingError(f"Unexpected search answer for {query!r}")
-            if not payload.get("incomplete_results"):
-                self.store.save_search_page(self.run, query, page, payload)
-                return payload
+            answer = self.client.get("search/repositories", parameters).body
+            result = _read_page(answer, query)
+            if not json_values.fields(answer).get("incomplete_results"):
+                self.store.save_search_page(self.run, query, page, json.dumps(answer))
+                return result
             logger.warning("Incomplete results for %r page %d", query, page)
             if attempt < _INCOMPLETE_ATTEMPTS:
                 self.sleep(_INCOMPLETE_BACKOFF_SECONDS * attempt)
@@ -174,7 +212,7 @@ class SearchPager:
 
     def count(self, query: str) -> int:
         """Return the result count of a query; its first page stays cached."""
-        return int(self.page(query, 1)["total_count"])
+        return self.page(query, 1).total_count
 
 
 def _day_start(day: str) -> int:
@@ -182,14 +220,17 @@ def _day_start(day: str) -> int:
     return calendar.timegm(date.fromisoformat(day).timetuple())
 
 
-def _list_partition(pager: SearchPager, query: str, total: int) -> list[dict[str, Any]]:
-    """Fetch every page of one partition as records, one per repository."""
+def _list_partition(
+    pager: SearchPager, query: str, total: int
+) -> list[ListedRepository]:
+    """Fetch every page of one partition, keeping each repository once."""
     pages = math.ceil(min(total, SEARCH_RESULT_CAP) / PAGE_SIZE)
-    records = {}
-    for number in range(1, pages + 1):
-        for item in pager.page(query, number).get("items") or []:
-            records[item["node_id"]] = normalise_repository(item)
-    return list(records.values())
+    by_node = {
+        repository.node_id: repository
+        for number in range(1, pages + 1)
+        for repository in pager.page(query, number).repositories
+    }
+    return list(by_node.values())
 
 
 def _require_complete_listing(
@@ -258,7 +299,7 @@ def list_repositories(
     if listing is None or listing.run != run:
         end = int(now if now is not None else time.time())
         listing = ListingRun(run, pushed_since, end)
-        store.set_state(_LISTING_KEY, json.dumps(asdict(listing)))
+        store.set_state(_LISTING_KEY, _LISTING_RUN.dump_json(listing).decode())
     base_query = settings.search_query
     if pushed_since:
         base_query = f"{base_query} pushed:>={pushed_since}"
@@ -271,8 +312,8 @@ def list_repositories(
     saved = expected = 0
     for partition, total in plan:
         query = build_query(base_query, partition)
-        records = _list_partition(pager, query, total)
-        saved += store.save_repositories(records, run)
+        repositories = _list_partition(pager, query, total)
+        saved += store.save_repositories(repositories, run)
         expected += min(total, SEARCH_RESULT_CAP)
     _require_complete_listing(store, settings, saved, expected, not pushed_since)
     store.drop_search_pages()

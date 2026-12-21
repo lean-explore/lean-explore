@@ -7,14 +7,24 @@ results are stored there: an attempt that failed is counted in the
 ``failures`` table and never stands in for a result. Search pages are cached
 per run so that an interrupted listing resumes where it stopped, and deleted
 when the listing completes.
+
+Records are stored as JSON and checked against their type when they are read.
+A row that does not match, because another version wrote it or it is damaged,
+counts as no result, so its stage works on that repository again.
 """
 
-import json
+import logging
 import sqlite3
-from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import astuple, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Generic, Literal, TypeVar
+
+from pydantic import TypeAdapter, ValidationError
+
+from lean_explore.extract.discovery.records import ListedRepository
+
+logger = logging.getLogger(__name__)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repositories (
@@ -36,13 +46,66 @@ CREATE TABLE IF NOT EXISTS search_pages (
     PRIMARY KEY (run, query, page));
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
-_STAGE_TABLES = {
+StageName = Literal["probes", "sources", "classifications"]
+"""Stages with cached results, by the name of their table."""
+
+_INPUT_COLUMNS: dict[StageName, str] = {
     "probes": "pushed_at",
     "sources": "revision",
     "classifications": "fingerprint",
 }
+_REPOSITORY = TypeAdapter(ListedRepository)
 MISSED_LISTINGS_BEFORE_FORGETTING = 2
 """Complete full listings in a row that must miss a repository to drop it."""
+
+
+Record = TypeVar("Record")
+
+
+@dataclass(frozen=True)
+class Stage(Generic[Record]):
+    """A stage with cached results.
+
+    Attributes:
+        name: Name of the stage.
+        adapter: Reads and writes the type of its records as JSON.
+    """
+
+    name: StageName
+    adapter: TypeAdapter[Record]
+
+
+@dataclass(frozen=True)
+class StageResult(Generic[Record]):
+    """What a stage found out about a repository, and from which input.
+
+    Attributes:
+        input_key: Push date, commit or fingerprint it was computed from.
+        record: The result.
+    """
+
+    input_key: str | None
+    record: Record
+
+
+def current_record(
+    result: StageResult[Record] | None, input_key: str | None
+) -> Record | None:
+    """Return the record of a result if it was computed from this input."""
+    if result is None or result.input_key != input_key:
+        return None
+    return result.record
+
+
+def _decode(adapter: TypeAdapter[Record], name: str, text: str) -> Record | None:
+    """Read a stored record, or None when it does not match its type."""
+    try:
+        return adapter.validate_json(text, strict=True)
+    except ValidationError as error:
+        logger.info(
+            "Ignoring a stored record of %s with %d errors", name, error.error_count()
+        )
+        return None
 
 
 @dataclass(frozen=True)
@@ -78,7 +141,9 @@ class DiscoveryStore:
         """Close the database."""
         self.connection.close()
 
-    def save_repositories(self, records: Iterable[dict[str, Any]], run: str) -> int:
+    def save_repositories(
+        self, repositories: Iterable[ListedRepository], run: str
+    ) -> int:
         """Insert or replace listed repositories and mark them seen in ``run``.
 
         A repository is identified by its GitHub node identifier: when it is
@@ -86,8 +151,13 @@ class DiscoveryStore:
         are deleted.
         """
         rows = [
-            (record["key"], json.dumps(record), run, record.get("node_id"))
-            for record in records
+            (
+                repository.key,
+                _REPOSITORY.dump_json(repository).decode(),
+                run,
+                repository.node_id,
+            )
+            for repository in repositories
         ]
         renamed = [(node_id, name) for name, _, _, node_id in rows if node_id]
         with self.connection:
@@ -133,64 +203,63 @@ class DiscoveryStore:
     def _delete_orphans(self) -> None:
         """Delete stage results and failures of repositories no longer listed."""
         with self.connection:
-            for table in (*_STAGE_TABLES, "failures"):
+            for table in (*_INPUT_COLUMNS, "failures"):
                 self.connection.execute(
                     f"DELETE FROM {table} "
                     "WHERE name NOT IN (SELECT name FROM repositories)"
                 )
 
-    def repositories(self) -> Iterator[dict[str, Any]]:
-        """Yield every listed repository record."""
-        cursor = self.connection.execute("SELECT record FROM repositories")
-        for (record,) in cursor:
-            yield json.loads(record)
+    def repositories(self) -> dict[str, ListedRepository | None]:
+        """Return every listed repository by its lowercase ``owner/name``.
+
+        One whose stored record cannot be read is None: it is listed, but
+        nothing is known about it until the next listing.
+        """
+        cursor = self.connection.execute("SELECT name, record FROM repositories")
+        return {name: _decode(_REPOSITORY, name, text) for name, text in cursor}
 
     def repository_count(self) -> int:
         """Return the number of listed repositories."""
         cursor = self.connection.execute("SELECT COUNT(*) FROM repositories")
         return int(cursor.fetchone()[0])
 
-    def save_stage(self, table: str, name: str, key: str | None, record: dict) -> None:
+    def save_result(
+        self, stage: Stage[Record], name: str, input_key: str | None, record: Record
+    ) -> None:
         """Store one stage result with the input it was computed from.
 
         A result ends the count of failed attempts of that stage.
         """
-        column = _STAGE_TABLES[table]
         with self.connection:
             self.connection.execute(
-                f"INSERT OR REPLACE INTO {table} (name, {column}, record) "
-                "VALUES (?, ?, ?)",
-                (name, key, json.dumps(record)),
+                f"INSERT OR REPLACE INTO {stage.name} "
+                f"(name, {_INPUT_COLUMNS[stage.name]}, record) VALUES (?, ?, ?)",
+                (name, input_key, stage.adapter.dump_json(record).decode()),
             )
             self.connection.execute(
-                "DELETE FROM failures WHERE stage = ? AND name = ?", (table, name)
+                "DELETE FROM failures WHERE stage = ? AND name = ?", (stage.name, name)
             )
 
-    def stage(self, table: str) -> dict[str, tuple[str | None, dict[str, Any]]]:
-        """Return every row of a stage table as name -> (input key, record)."""
-        column = _STAGE_TABLES[table]
-        cursor = self.connection.execute(f"SELECT name, {column}, record FROM {table}")
-        return {name: (key, json.loads(record)) for name, key, record in cursor}
+    def results(self, stage: Stage[Record]) -> dict[str, StageResult[Record]]:
+        """Return the results of a stage, by lowercase ``owner/name``."""
+        cursor = self.connection.execute(
+            f"SELECT name, {_INPUT_COLUMNS[stage.name]}, record FROM {stage.name}"
+        )
+        return {
+            name: StageResult(input_key, record)
+            for name, input_key, text in cursor
+            if (record := _decode(stage.adapter, name, text)) is not None
+        }
 
-    def save_failure(self, stage: str, name: str, failure: Failure) -> None:
+    def save_failure(self, stage: StageName, name: str, failure: Failure) -> None:
         """Store the failed attempts of a stage on one repository."""
-        if stage not in _STAGE_TABLES:
-            raise ValueError(f"Unknown stage: {stage}")
         with self.connection:
             self.connection.execute(
                 "INSERT OR REPLACE INTO failures VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (
-                    stage,
-                    name,
-                    failure.input,
-                    failure.attempts,
-                    failure.retry_at,
-                    failure.reason,
-                    failure.detail,
-                ),
+                (stage, name, *astuple(failure)),
             )
 
-    def failures(self, stage: str) -> dict[str, Failure]:
+    def failures(self, stage: StageName) -> dict[str, Failure]:
         """Return the failed attempts of a stage, by repository."""
         cursor = self.connection.execute(
             "SELECT name, input, attempts, retry_at, reason, detail "
@@ -199,21 +268,21 @@ class DiscoveryStore:
         )
         return {name: Failure(*row) for name, *row in cursor}
 
-    def search_page(self, run: str, query: str, page: int) -> dict | None:
-        """Return a cached search page of this run, or None."""
+    def search_page(self, run: str, query: str, page: int) -> str | None:
+        """Return the JSON of a cached search page of this run, or None."""
         cursor = self.connection.execute(
             "SELECT payload FROM search_pages WHERE run = ? AND query = ? AND page = ?",
             (run, query, page),
         )
         row = cursor.fetchone()
-        return json.loads(row[0]) if row else None
+        return str(row[0]) if row else None
 
-    def save_search_page(self, run: str, query: str, page: int, payload: dict) -> None:
-        """Cache one search page of this run."""
+    def save_search_page(self, run: str, query: str, page: int, payload: str) -> None:
+        """Cache the JSON of one search page of this run."""
         with self.connection:
             self.connection.execute(
                 "INSERT OR REPLACE INTO search_pages VALUES (?, ?, ?, ?)",
-                (run, query, page, json.dumps(payload)),
+                (run, query, page, payload),
             )
 
     def drop_search_pages(self, keep_run: str | None = None) -> None:
@@ -236,7 +305,7 @@ class DiscoveryStore:
             "SELECT value FROM state WHERE key = ?", (key,)
         )
         row = cursor.fetchone()
-        return row[0] if row else None
+        return str(row[0]) if row else None
 
     def clear_state(self, key: str) -> None:
         """Delete a state value."""

@@ -7,7 +7,7 @@ import types
 import pytest
 
 from lean_explore.extract.discovery.sources import (
-    DeclarationSummary,
+    DeclarationCounter,
     ParseFailure,
     contained_files,
     parse_in_child,
@@ -50,10 +50,10 @@ def test_parse_lean_files_skips_unreadable_files(tmp_path, monkeypatch):
     for name in names:
         (tmp_path / name).write_text("")
     monkeypatch.setattr(parse_worker, "_load_parser", FakeParser)
-    summary = DeclarationSummary(samples=5, sample_characters=50)
+    summary = DeclarationCounter(samples=5, sample_characters=50)
     assert parse_lean_files(tmp_path, names, summary, max_files=2) == 1
-    assert summary.result()["declarations"] == 2
-    assert summary.result()["samples"] == ["theorem A.x : True", "theorem C.x : True"]
+    assert summary.result().authored == 2
+    assert summary.result().samples == ("theorem A.x : True", "theorem C.x : True")
 
 
 def test_chunks_bound_files_and_bytes(tmp_path):
@@ -98,9 +98,9 @@ def test_only_regular_files_inside_the_root_are_read(tmp_path, monkeypatch):
         "Sub/B.lean",
     ]
     monkeypatch.setattr(parse_worker, "_load_parser", FakeParser)
-    summary = DeclarationSummary(samples=5, sample_characters=50)
+    summary = DeclarationCounter(samples=5, sample_characters=50)
     assert parse_lean_files(root, listed, summary) == 5
-    assert summary.result()["declarations"] == 2
+    assert summary.result().authored == 2
 
 
 def test_worker_parses_in_a_child_process(tmp_path):
@@ -109,12 +109,12 @@ def test_worker_parses_in_a_child_process(tmp_path):
     root.mkdir()
     (root / "A.lean").write_text("theorem a : True := trivial\ndef two : Nat := 2\n")
     (root / "B.lean").write_text("UNREADABLE")
-    summary, unreadable = parse_in_child(
+    result = parse_in_child(
         root, ["A.lean", "B.lean"], 5, 80, 60, fake_worker(tmp_path)
     )
-    assert summary["declarations"] == 2
-    assert summary["samples"] == ["theorem a : True", "def two : Nat"]
-    assert unreadable == 1
+    assert result.summary.authored == 2
+    assert result.summary.samples == ("theorem a : True", "def two : Nat")
+    assert result.unreadable_files == 1
 
 
 @pytest.mark.skipif(
@@ -158,6 +158,7 @@ def test_worker_that_hangs_is_killed(tmp_path):
         ("import sys\nsys.exit(7)\n", "parse-failed"),
         ("print('not json')\n", "parse-failed"),
         ("print('{}')\n", "parse-failed"),
+        ('print(\'{"summary": {}, "unreadable_files": "1"}\')\n', "parse-failed"),
         (
             f"import sys\nsys.stderr.write('no parser')\n"
             f"sys.exit({parse_worker.MISSING_PARSER_STATUS})\n",
@@ -181,12 +182,12 @@ def test_worker_gets_no_credentials(tmp_path, monkeypatch):
     body = (
         "import json, os\n"
         "leaked = [k for k in os.environ if 'KEY' in k or 'TOKEN' in k]\n"
-        "print(json.dumps({'summary': {'leaked': leaked}, 'unreadable_files': 0}))\n"
+        "print(json.dumps({'summary': {'samples': leaked}, 'unreadable_files': 0}))\n"
     )
-    summary, _ = parse_in_child(
+    result = parse_in_child(
         tmp_path, [], 5, 80, 60, script_worker(tmp_path, "env.py", body)
     )
-    assert summary == {"leaked": []}
+    assert result.summary.samples == ()
 
 
 def test_main_reports_a_missing_parser(tmp_path, monkeypatch, capsys):
@@ -214,7 +215,7 @@ def test_real_parser_in_a_child_process(tmp_path):
     (tmp_path / "A.lean").write_text(
         "/-- One. -/\ntheorem one : 1 = 1 := rfl\n\ndef two : Nat := 2\n"
     )
-    summary, unreadable = parse_in_child(tmp_path, ["A.lean"], 5, 80, 120)
-    assert summary["declarations"] == 2
-    assert summary["documented"] == 1
-    assert unreadable == 0
+    result = parse_in_child(tmp_path, ["A.lean"], 5, 80, 120)
+    assert result.summary.authored == 2
+    assert result.summary.documented == 1
+    assert result.unreadable_files == 0

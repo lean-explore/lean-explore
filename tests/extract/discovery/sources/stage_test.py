@@ -6,13 +6,16 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
+from lean_explore.extract.discovery.candidates import ProbedRepository
+from lean_explore.extract.discovery.github import PROBES
+from lean_explore.extract.discovery.records import SUMMARY_VERSION, Refusal
 from lean_explore.extract.discovery.selection import evaluate
 from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.discovery.sources import (
-    SUMMARY_VERSION,
+    SOURCES,
     SourceFailure,
-    refusal_limits,
     run_sources,
+    source_limits,
     stage,
 )
 from lean_explore.extract.discovery.storage import DiscoveryStore, StageError
@@ -27,6 +30,11 @@ from tests.extract.discovery.helpers import (
 SETTINGS = DiscoverySettings(min_declarations=10, model="model-under-test")
 NOW = datetime(2026, 12, 18, 12, tzinfo=timezone.utc)
 TODAY = date(2026, 12, 18)
+
+
+def _pushed(candidate: ProbedRepository, commit: str) -> ProbedRepository:
+    """Return the candidate as probed at another commit."""
+    return replace(candidate, probe=replace(candidate.probe, commit=commit))
 
 
 def _fake_inspect(failing: dict[str, Exception], seen: list[str]):
@@ -51,15 +59,12 @@ class TestSources:
         candidates = probed_candidates(3)
         assert run_sources(store, candidates, SETTINGS, tmp_path).attempted == 3
         assert run_sources(store, candidates, SETTINGS, tmp_path).attempted == 0
-        older = {
-            **sources_record(commit_id("c"), 40),
-            "summary_version": SUMMARY_VERSION - 1,
-        }
-        store.save_stage("sources", "o/r001", commit_id("c"), older)
-        candidates[2].probe["commit"] = commit_id("d")
+        older = sources_record(commit_id("c"), 40, version=SUMMARY_VERSION - 1)
+        store.save_result(SOURCES, "o/r001", commit_id("c"), older)
+        candidates[2] = _pushed(candidates[2], commit_id("d"))
         assert run_sources(store, candidates, SETTINGS, tmp_path).attempted == 2
         assert len(seen) == 5
-        assert store.stage("sources")["o/r002"][0] == commit_id("d")
+        assert store.results(SOURCES)["o/r002"].input_key == commit_id("d")
 
     def test_one_failing_repository_does_not_stop_the_others(
         self, tmp_path, monkeypatch
@@ -76,7 +81,7 @@ class TestSources:
             store, probed_candidates(40), SETTINGS, tmp_path, jobs=4, now=NOW
         )
         assert (outcome.attempted, outcome.failed, outcome.aborted) == (40, 2, False)
-        assert len(store.stage("sources")) == 38
+        assert len(store.results(SOURCES)) == 38
         failures = store.failures("sources")
         assert failures["o/r003"].reason == "inspect-error"
         assert "parser module is missing" in failures["o/r003"].detail
@@ -93,7 +98,7 @@ class TestSources:
         candidates = probed_candidates(1)
         run_sources(store, candidates, settings, tmp_path, now=NOW)
         assert run_sources(store, candidates, settings, tmp_path).attempted == 0
-        candidates[0].probe["commit"] = commit_id("d")
+        candidates[0] = _pushed(candidates[0], commit_id("d"))
         outcome = run_sources(store, candidates, SETTINGS, tmp_path, now=NOW)
         assert outcome.attempted == 1
         assert store.failures("sources")["o/r000"].attempts == 1
@@ -118,15 +123,14 @@ class TestSources:
         refused = sources_record(
             commit_id("c"),
             0,
-            refused="too-many-files",
-            limits=refusal_limits(SETTINGS),
+            refusal=Refusal("too-many-files", "", source_limits(SETTINGS)),
         )
-        store.save_stage("sources", "o/r000", commit_id("c"), refused)
+        store.save_result(SOURCES, "o/r000", commit_id("c"), refused)
         candidates = probed_candidates(1)
         assert run_sources(store, candidates, SETTINGS, tmp_path).attempted == 0
         raised = replace(SETTINGS, max_lean_files=SETTINGS.max_lean_files * 2)
         assert run_sources(store, candidates, raised, tmp_path).attempted == 1
-        assert "refused" not in store.stage("sources")["o/r000"][1]
+        assert store.results(SOURCES)["o/r000"].record.refusal is None
 
     def test_local_errors_are_not_held_against_repositories(
         self, tmp_path, monkeypatch
@@ -142,7 +146,7 @@ class TestSources:
         outcome = run_sources(store, candidates, SETTINGS, tmp_path, now=NOW)
         with pytest.raises(StageError):
             outcome.check("sources", SETTINGS)
-        assert store.failures("sources") == {} and store.stage("sources") == {}
+        assert store.failures("sources") == {} and store.results(SOURCES) == {}
         failing.clear()
         again = run_sources(store, candidates, SETTINGS, tmp_path, now=NOW)
         assert (again.attempted, again.failed) == (3, 0)
@@ -154,8 +158,8 @@ class TestSources:
         """
         store = DiscoveryStore(tmp_path / "cache.sqlite")
         store.save_repositories([repository_record("o/r000")], "run")
-        store.save_stage(
-            "probes", "o/r000", "2026-12-01T00:00:00Z", probe_record(commit_id("c"))
+        store.save_result(
+            PROBES, "o/r000", "2026-12-01T00:00:00Z", probe_record(commit_id("c"))
         )
         seen: list[str] = []
         failing = {"r000": SourceFailure("fetch-failed", "git fetch timed out")}
@@ -171,7 +175,7 @@ class TestSources:
         assert (failure.attempts, failure.reason) == (3, "fetch-failed")
         funnel, _ = evaluate(store, settings)
         assert funnel.steps[-1].rejected == {"gave-up-fetch-failed": 1}
-        candidates[0].probe["commit"] = commit_id("d")
+        candidates[0] = _pushed(candidates[0], commit_id("d"))
         del failing["r000"]
         assert run_sources(store, candidates, settings, tmp_path, now=when).failed == 0
         assert store.failures("sources") == {}
@@ -180,15 +184,15 @@ class TestSources:
         """The funnel names the failure instead of saying the stage has not run."""
         store = DiscoveryStore(tmp_path / "cache.sqlite")
         store.save_repositories([repository_record("o/r000")], "run")
-        store.save_stage(
-            "probes", "o/r000", "2026-12-01T00:00:00Z", probe_record(commit_id("c"))
+        store.save_result(
+            PROBES, "o/r000", "2026-12-01T00:00:00Z", probe_record(commit_id("c"))
         )
         failing = {"r000": SourceFailure("fetch-failed", "boom")}
         monkeypatch.setattr(stage, "inspect_repository", _fake_inspect(failing, []))
         run_sources(store, probed_candidates(1), SETTINGS, tmp_path, now=NOW)
         funnel, _ = evaluate(store, SETTINGS)
         assert funnel.steps[-1].rejected == {"fetch-failed": 1}
-        assert store.stage("sources") == {}, "a failure is never stored as a summary"
+        assert store.results(SOURCES) == {}, "a failure is never stored as a summary"
 
     def test_streak_of_failures_stops_the_stage(self, tmp_path, monkeypatch):
         """When everything fails, the stage stops and blames no repository."""

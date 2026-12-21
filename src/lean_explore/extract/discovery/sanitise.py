@@ -9,7 +9,6 @@ length. A value that does not match is dropped, never repaired.
 
 import re
 import unicodedata
-from typing import Any
 
 MAX_DESCRIPTION_CHARACTERS = 300
 MAX_TOPICS = 20
@@ -31,7 +30,7 @@ _TOPIC = re.compile(r"[a-z0-9][a-z0-9-]*")
 _LICENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]{0,59}")
 
 
-def clean_toolchain(value: Any) -> str | None:
+def clean_toolchain(value: object) -> str | None:
     """Return a toolchain of a known form, or None.
 
     The known forms are ``<origin>/<name>:<release>`` and a bare release, as
@@ -43,35 +42,35 @@ def clean_toolchain(value: Any) -> str | None:
     return text if _TOOLCHAIN.fullmatch(text) else None
 
 
-def clean_revision(value: Any) -> str | None:
+def clean_revision(value: object) -> str | None:
     """Return a branch, tag or commit name of plain characters, or None."""
     if isinstance(value, str) and _REVISION.fullmatch(value) and ".." not in value:
         return value
     return None
 
 
-def clean_commit(value: Any) -> str | None:
+def clean_commit(value: object) -> str | None:
     """Return a full commit identifier in lowercase hexadecimal, or None."""
     if isinstance(value, str) and _COMMIT.fullmatch(value):
         return value
     return None
 
 
-def clean_clone_url(value: Any) -> str | None:
+def clean_clone_url(value: object) -> str | None:
     """Return an HTTPS address of a GitHub repository, or None."""
     if isinstance(value, str) and _CLONE_URL.fullmatch(value):
         return value
     return None
 
 
-def clean_licence(value: Any) -> str | None:
+def clean_licence(value: object) -> str | None:
     """Return an SPDX identifier of plain characters, or None."""
     if isinstance(value, str) and _LICENCE.fullmatch(value):
         return value
     return None
 
 
-def clean_source_entry(value: Any) -> str | None:
+def clean_source_entry(value: object) -> str | None:
     """Return a top-level file or directory name safe to use in a glob, or None."""
     if (
         isinstance(value, str)
@@ -95,24 +94,24 @@ def _without_controls(text: str, keep_newlines: bool) -> str:
     return "".join(kept)
 
 
-def clean_line(value: Any, limit: int) -> str:
+def clean_line(value: object, limit: int) -> str:
     """Return a text as one line without control characters, cut to ``limit``."""
     if not isinstance(value, str):
         return ""
     return " ".join(_without_controls(value, keep_newlines=False).split())[:limit]
 
 
-def clean_block(value: Any, limit: int) -> str:
+def clean_block(value: object, limit: int) -> str:
     """Return a text without control characters, newlines kept, cut to ``limit``."""
     if not isinstance(value, str):
         return ""
     return _without_controls(value, keep_newlines=True).strip()[:limit]
 
 
-def clean_topics(value: Any) -> list[str]:
+def clean_topics(value: object) -> tuple[str, ...]:
     """Keep the topics that look like GitHub topics: lowercase words and hyphens."""
-    if not isinstance(value, list):
-        return []
+    if not isinstance(value, (list, tuple)):
+        return ()
     topics = [
         topic
         for topic in value
@@ -120,10 +119,10 @@ def clean_topics(value: Any) -> list[str]:
         and len(topic) <= MAX_TOPIC_CHARACTERS
         and _TOPIC.fullmatch(topic)
     ]
-    return topics[:MAX_TOPICS]
+    return tuple(topics[:MAX_TOPICS])
 
 
-def clean_count(value: Any) -> int:
+def clean_count(value: object) -> int:
     """Return a non-negative integer, or 0 for anything else."""
     if isinstance(value, bool) or not isinstance(value, int):
         return 0

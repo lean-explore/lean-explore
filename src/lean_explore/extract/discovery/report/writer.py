@@ -19,11 +19,14 @@ fetches, or too many packages of the previous registry gone.
 
 import json
 import logging
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any
 
+from lean_explore.extract.discovery import json_values
 from lean_explore.extract.discovery.classify import (
+    CostEstimate,
     build_prompts,
     estimate_cost,
     write_prompt_sample,
@@ -35,11 +38,15 @@ from lean_explore.extract.discovery.report.limits import (
     select,
 )
 from lean_explore.extract.discovery.report.registry import (
+    PublishedEntry,
     read_registry,
     summary_table,
     write_registry,
 )
 from lean_explore.extract.discovery.selection import (
+    DeclarationVolume,
+    Funnel,
+    FunnelRow,
     days_since,
     declaration_volume,
     evaluate,
@@ -53,8 +60,41 @@ SUMMARY_ROWS = 150
 _CARRIED_SINCE_KEY = "carried_since"
 
 
+@dataclass(frozen=True)
+class RegistryOutcome:
+    """What a report did to the registry.
+
+    Attributes:
+        written: Whether ``registry.json`` was replaced.
+        problems: Why the run is degraded; empty when it is not.
+        selected: Packages selected by a current verdict.
+        carried_over: Days each carried package has had no current result.
+        held: Packages held for review.
+    """
+
+    written: bool
+    problems: list[str]
+    selected: int
+    carried_over: dict[str, int]
+    held: int
+
+
+@dataclass(frozen=True)
+class Report:
+    """The content of ``report.json``."""
+
+    funnel: list[FunnelRow]
+    volume: DeclarationVolume
+    cost: CostEstimate
+    registry: RegistryOutcome
+
+    def to_json(self) -> str:
+        """Render the report as indented JSON."""
+        return json.dumps(asdict(self), indent=2)
+
+
 def _carried_days(
-    store: DiscoveryStore, carried: list[dict[str, Any]], today: date
+    store: DiscoveryStore, carried: Sequence[PublishedEntry], today: date
 ) -> dict[str, int]:
     """Return for how many days each carried entry has had no current result.
 
@@ -62,18 +102,17 @@ def _carried_days(
     in the entry, which stays as it was. It is forgotten once the package has a
     current result again.
     """
-    known = json.loads(store.get_state(_CARRIED_SINCE_KEY) or "{}")
+    known = json_values.fields(json.loads(store.get_state(_CARRIED_SINCE_KEY) or "{}"))
     since = {
-        entry["name"]: known.get(entry["name"], today.isoformat()) for entry in carried
+        entry["name"]: json_values.text(known.get(entry["name"], today.isoformat()))
+        for entry in carried
     }
     store.set_state(_CARRIED_SINCE_KEY, json.dumps(since))
     days = {name: days_since(day, today) or 0 for name, day in since.items()}
     return dict(sorted(days.items(), key=lambda item: (-item[1], item[0])))
 
 
-def _registry_lines(
-    selection: Selection, carried_days: dict[str, int], problems: list[str]
-) -> list[str]:
+def _registry_lines(selection: Selection, outcome: RegistryOutcome) -> list[str]:
     """Say what happened to the registry in the Markdown summary."""
     declarations = sum(
         min(entry["declarations"], entry["max_declarations"])
@@ -82,67 +121,60 @@ def _registry_lines(
     lines = [
         "## Registry",
         "",
-        f"Selected packages: {len(selection.registry)}, with at most "
+        f"Selected packages: {outcome.selected}, with at most "
         f"{declarations:,} declarations after the cap. Held for review: "
-        f"{len(selection.held)}.",
+        f"{outcome.held}.",
         "",
     ]
-    if carried_days:
+    if outcome.carried_over:
         lines += [
-            f"Carried over from the previous registry: {len(carried_days)}, "
+            f"Carried over from the previous registry: {len(outcome.carried_over)}, "
             "because their repositories have no current result. Longest first:",
             "",
         ]
         lines += [
             f"- {name}: {days} days"
-            for name, days in list(carried_days.items())[:SUMMARY_ROWS]
+            for name, days in list(outcome.carried_over.items())[:SUMMARY_ROWS]
         ]
         lines.append("")
-    if problems:
+    if outcome.problems:
         lines += ["The registry was NOT replaced:", ""]
-        lines += [f"- {problem}" for problem in problems]
+        lines += [f"- {problem}" for problem in outcome.problems]
         lines.append("")
     return lines
 
 
-def _summary(
-    funnel_text: str,
-    volume: dict[str, int],
-    cost: dict[str, Any],
-    selection: Selection,
-    carried_days: dict[str, int],
-    problems: list[str],
-) -> str:
+def _summary(funnel: Funnel, report: Report, selection: Selection) -> str:
     """Compose the Markdown summary."""
-    entries = selection.entries
+    volume, cost = report.volume, report.cost
     return "\n".join(
         [
             "# Repository discovery",
             "",
-            *_registry_lines(selection, carried_days, problems),
+            *_registry_lines(selection, report.registry),
             "## Funnel",
             "",
             "```",
-            funnel_text,
+            funnel.render(),
             "```",
             "",
             "## Estimates",
             "",
-            f"Candidates after the cheap filters: {volume['repositories']}.",
+            f"Candidates after the cheap filters: {volume.repositories}.",
             "",
-            f"Declarations to index: {volume['declarations']:,} "
-            f"({volume['authored']:,} written in source); with a cap of "
-            f"{volume['cap']:,} per repository: {volume['declarations_capped']:,} "
-            f"({volume['over_cap']} repositories over the cap).",
+            f"Declarations to index: {volume.declarations:,} "
+            f"({volume.authored:,} written in source); with a cap of "
+            f"{volume.cap:,} per repository: {volume.declarations_capped:,} "
+            f"({volume.over_cap} repositories over the cap).",
             "",
-            f"Classification: {cost['requests']} requests, about "
-            f"{cost['user_tokens'] + cost['system_tokens'] * cost['requests']:,} "
-            f"input and {cost['output_tokens']:,} output tokens; "
-            f"${cost['dollars']:.2f}.",
+            f"Classification: {cost.requests} requests, about "
+            f"{cost.user_tokens + cost.system_tokens * cost.requests:,} "
+            f"input and {cost.output_tokens:,} output tokens; "
+            f"${cost.dollars:.2f}.",
             "",
             f"## Largest candidates (top {SUMMARY_ROWS})",
             "",
-            summary_table(entries, SUMMARY_ROWS),
+            summary_table(selection.entries, SUMMARY_ROWS),
         ]
     )
 
@@ -178,7 +210,7 @@ def write_report(
     today: date,
     prompt_sample: int = 50,
     allow_degraded: bool = False,
-) -> dict[str, Any]:
+) -> Report:
     """Evaluate the cache and write every output file.
 
     Args:
@@ -208,24 +240,18 @@ def write_report(
     volume = declaration_volume(candidates, settings.declaration_cap)
     cost = estimate_cost(
         [f"{prompt.stable}\n{prompt.volatile}" for prompt in prompts], settings
-    ).as_dict()
+    )
     write_prompt_sample(prompts, output_directory / "prompts", prompt_sample)
     written = _write_registries(selection, output_directory, problems, allow_degraded)
-    summary = _summary(funnel.render(), volume, cost, selection, carried_days, problems)
-    write_text_atomic(output_directory / "summary.md", summary)
-    report = {
-        "funnel": funnel.as_dict(),
-        "volume": volume,
-        "cost": cost,
-        "registry": {
-            "written": written,
-            "problems": problems,
-            "selected": len(selection.registry),
-            "carried_over": carried_days,
-            "held": len(selection.held),
-        },
-    }
-    write_text_atomic(
-        output_directory / "report.json", json.dumps(report, indent=2) + "\n"
+    outcome = RegistryOutcome(
+        written=written,
+        problems=problems,
+        selected=len(selection.registry),
+        carried_over=carried_days,
+        held=len(selection.held),
     )
+    report = Report(funnel.rows(), volume, cost, outcome)
+    summary = _summary(funnel, report, selection)
+    write_text_atomic(output_directory / "summary.md", summary)
+    write_text_atomic(output_directory / "report.json", report.to_json() + "\n")
     return report

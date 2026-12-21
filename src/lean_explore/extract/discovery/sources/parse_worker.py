@@ -7,24 +7,29 @@ on this package, and the parent turns a crash, a timeout or a malformed answer
 into a ``ParseFailure`` for that repository alone. The child gets a small
 environment without the parent's credentials.
 
-The child reads NUL-separated relative paths from standard input and writes
-one JSON object, ``{"summary": {...}, "unreadable_files": n}``, to standard
-output. Two exit statuses tell the parent that the cause of a failure lies on
-this machine: the parser is not installed, or a file could not be opened.
+The child reads NUL-separated relative paths from standard input and writes a
+``ParseResult`` as JSON to standard output. Two exit statuses tell the parent
+that the cause of a failure lies on this machine: the parser is not installed,
+or a file could not be opened.
 """
 
 import importlib
-import json
 import os
 import stat
 import subprocess
 import sys
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType
-from typing import Any
+from typing import Protocol, cast
 
-from lean_explore.extract.discovery.sources.declarations import DeclarationSummary
+from pydantic import TypeAdapter, ValidationError
+
+from lean_explore.extract.discovery.records import DeclarationSummary
+from lean_explore.extract.discovery.sources.declarations import (
+    DeclarationCounter,
+    ParsedDeclaration,
+)
 from lean_explore.extract.discovery.sources.processes import kill_process_group
 
 MAX_CHUNK_FILES = 100
@@ -52,19 +57,45 @@ class ParseFailure(RuntimeError):
         self.external = external
 
 
+@dataclass(frozen=True)
+class ParseResult:
+    """What the parse worker answers.
+
+    Attributes:
+        summary: Summary of the declarations.
+        unreadable_files: Number of files that could not be read.
+    """
+
+    summary: DeclarationSummary
+    unreadable_files: int
+
+
+_PARSE_RESULT = TypeAdapter(ParseResult)
+
+
+class SourceParser(Protocol):
+    """The part of ``lean_source_parser`` that the worker uses."""
+
+    def parse_files(
+        self, paths: list[Path], root: Path, text: bool
+    ) -> list[list[ParsedDeclaration]]:
+        """Return the declarations of each file."""
+        ...
+
+
 def default_worker_command() -> list[str]:
     """Return the command that starts the parse worker."""
     return [sys.executable, "-m", "lean_explore.extract.discovery.sources"]
 
 
-def _load_parser() -> ModuleType:
+def _load_parser() -> SourceParser:
     """Import ``lean_source_parser``, which is built separately with maturin.
 
     Raises:
         RuntimeError: If the module is not installed.
     """
     try:
-        return importlib.import_module("lean_source_parser")
+        return cast(SourceParser, importlib.import_module("lean_source_parser"))
     except ImportError as error:
         raise RuntimeError(
             "Discovery needs the lean_source_parser module; build it with maturin "
@@ -73,7 +104,7 @@ def _load_parser() -> ModuleType:
 
 
 def _parse_chunk(
-    parser: ModuleType, paths: list[Path], root: Path, summary: DeclarationSummary
+    parser: SourceParser, paths: list[Path], root: Path, counter: DeclarationCounter
 ) -> int:
     """Parse files together, or one by one when the parser rejects one of them.
 
@@ -98,7 +129,7 @@ def _parse_chunk(
         failures = 0
     for items in per_file:
         for item in items:
-            summary.add(item)
+            counter.add(item)
     return failures
 
 
@@ -147,11 +178,11 @@ def contained_files(root: Path, relative_paths: list[str]) -> list[Path]:
 def parse_lean_files(
     root: Path,
     relative_paths: list[str],
-    summary: DeclarationSummary,
+    counter: DeclarationCounter,
     max_files: int = MAX_CHUNK_FILES,
     max_bytes: int = MAX_CHUNK_BYTES,
 ) -> int:
-    """Parse the listed files into a summary, a chunk at a time.
+    """Parse the listed files and count their declarations, a chunk at a time.
 
     Parsed declarations carry their full text, so chunks are bounded in bytes as
     well as in files to keep memory small on repositories with huge files.
@@ -164,7 +195,7 @@ def parse_lean_files(
     paths = contained_files(root, relative_paths)
     skipped = len(relative_paths) - len(paths)
     return skipped + sum(
-        _parse_chunk(parser, chunk, root, summary)
+        _parse_chunk(parser, chunk, root, counter)
         for chunk in _chunks(paths, max_files, max_bytes)
     )
 
@@ -183,10 +214,10 @@ def main(arguments: list[str] | None = None) -> int:
     """
     root, samples, characters = arguments if arguments is not None else sys.argv[1:]
     listed = sys.stdin.buffer.read().decode("utf-8")
-    summary = DeclarationSummary(int(samples), int(characters))
+    counter = DeclarationCounter(int(samples), int(characters))
     try:
         unreadable = parse_lean_files(
-            Path(root), [path for path in listed.split("\0") if path], summary
+            Path(root), [path for path in listed.split("\0") if path], counter
         )
     except RuntimeError as error:
         sys.stderr.write(f"{error}\n")
@@ -194,7 +225,8 @@ def main(arguments: list[str] | None = None) -> int:
     except OSError as error:
         sys.stderr.write(f"{error}\n")
         return LOCAL_ERROR_STATUS
-    json.dump({"summary": summary.result(), "unreadable_files": unreadable}, sys.stdout)
+    result = ParseResult(counter.result(), unreadable)
+    sys.stdout.write(_PARSE_RESULT.dump_json(result).decode())
     return 0
 
 
@@ -239,7 +271,7 @@ def parse_in_child(
     sample_characters: int,
     timeout_seconds: float,
     worker_command: list[str] | None = None,
-) -> tuple[dict[str, Any], int]:
+) -> ParseResult:
     """Parse a repository's files in a child process.
 
     Args:
@@ -252,8 +284,7 @@ def parse_in_child(
             appended. Defaults to this package run by the current interpreter.
 
     Returns:
-        The declaration summary and the number of files that could not be
-        read.
+        The answer of the child.
 
     Raises:
         ParseFailure: If the child crashes, runs out of time, exits with an
@@ -277,7 +308,6 @@ def parse_in_child(
     if status != 0:
         raise ParseFailure("parse-failed", f"exit status {status}: {message}")
     try:
-        answer = json.loads(output)
-        return dict(answer["summary"]), int(answer["unreadable_files"])
-    except (ValueError, KeyError, TypeError) as error:
+        return _PARSE_RESULT.validate_json(output, strict=True)
+    except ValidationError as error:
         raise ParseFailure("parse-failed", f"unreadable answer: {error}") from error
