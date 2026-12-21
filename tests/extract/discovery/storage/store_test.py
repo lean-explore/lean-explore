@@ -1,7 +1,4 @@
-"""Tests for the discovery cache: renames, forgetting and old caches."""
-
-import json
-import sqlite3
+"""Tests for the discovery cache: renames, forgetting and stored failures."""
 
 import pytest
 
@@ -60,29 +57,6 @@ def test_renamed_repository_replaces_its_old_name(store):
     store.save_repositories([repository_record("b/New", node_id="N1")], "run-2")
     assert [record["key"] for record in store.repositories()] == ["b/new"]
     assert _stage_names(store) == set()
-
-
-def test_cache_of_an_older_version_is_upgraded(tmp_path):
-    """Missing columns are added and node identifiers are filled in."""
-    path = tmp_path / "cache.sqlite"
-    connection = sqlite3.connect(path)
-    connection.execute(
-        "CREATE TABLE repositories (name TEXT PRIMARY KEY, record TEXT NOT NULL, "
-        "last_seen_run TEXT NOT NULL)"
-    )
-    record = repository_record("a/Old", node_id="N1")
-    connection.execute(
-        "INSERT INTO repositories VALUES (?, ?, ?)",
-        ("a/old", json.dumps(record), "full-1"),
-    )
-    connection.commit()
-    connection.close()
-    store = DiscoveryStore(path)
-    assert store.repository_count() == 1
-    store.save_repositories([repository_record("b/New", node_id="N1")], "full-2")
-    assert [item["key"] for item in store.repositories()] == ["b/new"]
-    store.close()
-    assert DiscoveryStore(path).repository_count() == 1
 
 
 def test_failures_round_trip_and_unknown_stage(store):

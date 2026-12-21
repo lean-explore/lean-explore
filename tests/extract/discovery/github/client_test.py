@@ -187,10 +187,8 @@ class TestGraphql:
     def test_data_and_node_errors(self):
         """Errors about single nodes leave the data usable."""
         body = {"data": {"nodes": [None]}, "errors": [{"message": "not found"}]}
-        fake = FakeGh([_output(200, body), _output(200, body)])
-        client = fake.client()
-        assert client.graphql("query", {"ids": ["x"]}) == {"nodes": [None]}
-        assert client.graphql_with_errors("query", {"ids": ["x"]}) == (
+        fake = FakeGh([_output(200, body)])
+        assert fake.client().graphql("query", {"ids": ["x"]}) == (
             {"nodes": [None]},
             [{"message": "not found"}],
         )
@@ -208,7 +206,7 @@ class TestGraphql:
             200, {"errors": [{"type": "RATE_LIMITED"}]}, X_RateLimit_Reset=1100
         )
         fake = FakeGh([limited, _output(200, {"data": {"ok": True}})])
-        assert fake.client().graphql("query", {}) == {"ok": True}
+        assert fake.client().graphql("query", {}) == ({"ok": True}, [])
         assert fake.sleeps == [130.0]
 
     def test_rate_limited_gives_up(self):
@@ -217,3 +215,15 @@ class TestGraphql:
         fake = FakeGh([limited] * 3)
         with pytest.raises(GithubError, match="rate limit"):
             fake.client().graphql("query", {})
+
+
+def test_missing_gh_is_not_a_repository_failure():
+    """A machine without ``gh`` gets no response, for any repository."""
+
+    def missing(*arguments, **options):
+        raise FileNotFoundError("gh")
+
+    client = GithubClient(runner=missing, sleep=lambda seconds: None)
+    with pytest.raises(GithubError, match="gh did not start") as raised:
+        client.graphql("query", {})
+    assert raised.value.external

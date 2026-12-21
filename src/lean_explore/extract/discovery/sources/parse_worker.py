@@ -9,13 +9,13 @@ environment without the parent's credentials.
 
 The child reads NUL-separated relative paths from standard input and writes
 one JSON object, ``{"summary": {...}, "unreadable_files": n}``, to standard
-output.
+output. Two exit statuses tell the parent that the cause of a failure lies on
+this machine: the parser is not installed, or a file could not be opened.
 """
 
 import importlib
 import json
 import os
-import signal
 import stat
 import subprocess
 import sys
@@ -25,10 +25,12 @@ from types import ModuleType
 from typing import Any
 
 from lean_explore.extract.discovery.sources.declarations import DeclarationSummary
+from lean_explore.extract.discovery.sources.processes import kill_process_group
 
 MAX_CHUNK_FILES = 100
 MAX_CHUNK_BYTES = 4_000_000
 MISSING_PARSER_STATUS = 3
+LOCAL_ERROR_STATUS = 4
 _INHERITED_VARIABLES = ("PATH", "PYTHONPATH", "VIRTUAL_ENV", "TMPDIR", "SYSTEMROOT")
 """The only variables of the calling process that the child sees."""
 
@@ -40,12 +42,14 @@ class ParseFailure(RuntimeError):
 
     Attributes:
         reason: Short identifier counted in the funnel.
+        external: Whether the cause is known to be this machine.
     """
 
-    def __init__(self, reason: str, message: str):
+    def __init__(self, reason: str, message: str, external: bool = False):
         """Store the reason with the message."""
         super().__init__(message)
         self.reason = reason
+        self.external = external
 
 
 def default_worker_command() -> list[str]:
@@ -71,10 +75,13 @@ def _load_parser() -> ModuleType:
 def _parse_chunk(
     parser: ModuleType, paths: list[Path], root: Path, summary: DeclarationSummary
 ) -> int:
-    """Parse files together, or one by one when one of them cannot be read.
+    """Parse files together, or one by one when the parser rejects one of them.
 
     Returns:
-        The number of files that could not be read.
+        The number of files that the parser rejected.
+
+    Raises:
+        OSError: If a file was rejected because it cannot be opened.
     """
     try:
         per_file = parser.parse_files(paths, root=root, text=True)
@@ -85,6 +92,7 @@ def _parse_chunk(
             try:
                 per_file.append(parser.parse_files([path], root=root, text=True)[0])
             except ValueError:
+                path.read_bytes()
                 failures += 1
     else:
         failures = 0
@@ -118,6 +126,9 @@ def contained_files(root: Path, relative_paths: list[str]) -> list[Path]:
     A path is kept only if it is itself a regular file, not a link, and its
     resolved location lies below the resolved root. Everything else is left
     out, so the parser never opens a file outside the directory it was given.
+
+    Raises:
+        OSError: If a path cannot be examined, other than because it is absent.
     """
     resolved_root = root.resolve()
     kept = []
@@ -126,7 +137,7 @@ def contained_files(root: Path, relative_paths: list[str]) -> list[Path]:
         try:
             is_regular = stat.S_ISREG(path.lstat().st_mode)
             inside = path.resolve().is_relative_to(resolved_root)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
         if is_regular and inside:
             kept.append(path)
@@ -166,8 +177,9 @@ def main(arguments: list[str] | None = None) -> int:
             each sample; defaults to the command line.
 
     Returns:
-        The exit status: 0, or ``MISSING_PARSER_STATUS`` when the parser
-        module is not installed.
+        The exit status: 0, ``MISSING_PARSER_STATUS`` when the parser module
+        is not installed, or ``LOCAL_ERROR_STATUS`` when a file could not be
+        opened.
     """
     root, samples, characters = arguments if arguments is not None else sys.argv[1:]
     listed = sys.stdin.buffer.read().decode("utf-8")
@@ -179,6 +191,9 @@ def main(arguments: list[str] | None = None) -> int:
     except RuntimeError as error:
         sys.stderr.write(f"{error}\n")
         return MISSING_PARSER_STATUS
+    except OSError as error:
+        sys.stderr.write(f"{error}\n")
+        return LOCAL_ERROR_STATUS
     json.dump({"summary": summary.result(), "unreadable_files": unreadable}, sys.stdout)
     return 0
 
@@ -188,19 +203,6 @@ def _worker_environment() -> dict[str, str]:
     return {
         name: os.environ[name] for name in _INHERITED_VARIABLES if name in os.environ
     }
-
-
-def _kill(process: subprocess.Popen) -> None:
-    """Kill a running child and everything it started."""
-    if process.poll() is not None:
-        return
-    try:
-        if hasattr(os, "killpg"):
-            os.killpg(process.pid, signal.SIGKILL)
-        else:
-            process.kill()
-    except (ProcessLookupError, PermissionError):
-        pass
 
 
 def _run_worker(
@@ -222,7 +224,7 @@ def _run_worker(
     try:
         output, errors = process.communicate(listed, timeout=timeout_seconds)
     except subprocess.TimeoutExpired as error:
-        _kill(process)
+        kill_process_group(process)
         process.communicate()
         raise ParseFailure(
             "parse-timeout", f"parsing took more than {timeout_seconds:.0f} s"
@@ -269,7 +271,9 @@ def parse_in_child(
     if status < 0:
         raise ParseFailure("parse-crashed", f"the parser died of signal {-status}")
     if status == MISSING_PARSER_STATUS:
-        raise ParseFailure("parser-missing", message)
+        raise ParseFailure("parser-missing", message, external=True)
+    if status == LOCAL_ERROR_STATUS:
+        raise ParseFailure("local-error", message, external=True)
     if status != 0:
         raise ParseFailure("parse-failed", f"exit status {status}: {message}")
     try:

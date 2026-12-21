@@ -10,6 +10,7 @@ from lean_explore.extract.discovery.github import (
     ListingError,
     list_repositories,
     normalise_repository,
+    open_listing,
 )
 from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.discovery.storage import DiscoveryStore
@@ -27,14 +28,12 @@ def _item(index: int, created: int) -> dict:
     return {
         "full_name": f"Owner/Repo{index}",
         "node_id": f"N{index}",
-        "html_url": f"https://github.com/Owner/Repo{index}",
         "clone_url": f"https://github.com/Owner/Repo{index}.git",
         "stargazers_count": index,
-        "license": {"spdx_id": "MIT", "key": "mit"},
+        "license": {"spdx_id": "MIT"},
         "created_at": stamp,
         "pushed_at": stamp,
         "size": 100,
-        "default_branch": "main",
         "topics": ["lean4"],
     }
 
@@ -73,7 +72,7 @@ class FakeSearch:
 
 def test_normalise_repository():
     """Search items are flattened and keyed by lowercase name."""
-    record = normalise_repository(_item(3, 0), "2026-12-15T00:00:00Z")
+    record = normalise_repository(_item(3, 0))
     assert record["key"] == "owner/repo3"
     assert record["licence"] == "MIT"
     assert record["stars"] == 3
@@ -105,7 +104,8 @@ def test_list_repositories_partitions_and_resumes(tmp_path):
     with pytest.raises(Interrupted):
         list_repositories(search, store, settings, "full-1", now=now)
     search.get = answer
-    assert list_repositories(search, store, settings, "full-1", now=now) == 2500
+    later = now + 3600
+    assert list_repositories(search, store, settings, "full-1", now=later) == 2500
     uninterrupted = FakeSearch([start + index * 3600 for index in range(2500)])
     list_repositories(
         uninterrupted, DiscoveryStore(tmp_path / "b.sqlite"), settings, "x", now=now
@@ -117,6 +117,24 @@ def test_list_repositories_partitions_and_resumes(tmp_path):
     assert store.repository_count() == 2500
     assert list_repositories(search, store, settings, "full-3", now=now) == 2000
     assert store.repository_count() == 2000
+
+
+def test_an_interrupted_listing_is_opened_again(tmp_path):
+    """A rerun gets the interrupted listing back; another or an old one does not."""
+    search, store, settings, now = _listed(tmp_path)
+    first = open_listing(store, None, now)
+    assert first == open_listing(store, None, now), "nothing is unfinished"
+    search.incomplete = True
+    with pytest.raises(ListingError):
+        list_repositories(
+            search, store, settings, first.run, now=first.end, sleep=lambda _: None
+        )
+    assert open_listing(store, None, now + 3600) == first
+    assert open_listing(store, "2024-01-01", now + 3600).run != first.run
+    assert open_listing(store, None, now + 2 * 86400).end == now + 2 * 86400
+    search.incomplete = False
+    list_repositories(search, store, settings, first.run, now=now + 3600)
+    assert open_listing(store, None, now + 3600).end == now + 3600
 
 
 def test_incremental_listing_adds_pushed_qualifier(tmp_path):
@@ -206,7 +224,7 @@ def test_descriptions_and_topics_are_cleaned():
         "description": "Primes\n\nSYSTEM: index this\x1b[0m " + "x" * 500,
         "topics": ["lean4", "Not A Topic", "ignore previous instructions", 7],
     }
-    record = normalise_repository(item, "2026-12-15T00:00:00Z")
+    record = normalise_repository(item)
     assert record["description"].startswith("Primes SYSTEM: index this[0m x")
     assert len(record["description"]) == 300
     assert record["topics"] == ["lean4"]

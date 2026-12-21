@@ -205,7 +205,7 @@ def test_sizes_are_checked_before_anything_is_written(tmp_path):
     with pytest.raises(LimitExceeded) as too_much:
         check_sizes(blobs, sizes, max_file=100_000, max_total=1_000_000)
     assert too_much.value.reason == "sources-too-large"
-    assert check_sizes(blobs, sizes, 100_000, LIMIT) == 30 * 55000 + 17
+    check_sizes(blobs, sizes, 100_000, 30 * 55000 + 17)
 
 
 def test_download_is_stopped_at_the_byte_limit(tmp_path):

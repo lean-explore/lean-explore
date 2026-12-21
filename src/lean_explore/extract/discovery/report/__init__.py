@@ -2,6 +2,7 @@
 
 from lean_explore.extract.discovery.report.limits import (
     Selection,
+    carry_over,
     degradation,
     select,
     selected_verdict,
@@ -10,7 +11,7 @@ from lean_explore.extract.discovery.report.registry import (
     EVERY_LEAN_FILE,
     MAX_INCLUDE_GLOBS,
     REGISTRY_FORMAT_VERSION,
-    read_registry_names,
+    read_registry,
     registry_document,
     registry_entry,
     source_globs,
@@ -25,8 +26,9 @@ __all__ = [
     "REGISTRY_FORMAT_VERSION",
     "SUMMARY_ROWS",
     "Selection",
+    "carry_over",
     "degradation",
-    "read_registry_names",
+    "read_registry",
     "registry_document",
     "registry_entry",
     "select",

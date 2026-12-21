@@ -18,20 +18,31 @@ from lean_explore.extract.discovery.selection.filters import (
 )
 from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.discovery.sources import is_current_summary
-from lean_explore.extract.discovery.storage import (
-    DiscoveryStore,
-    Failure,
-    failure_reason,
-)
+from lean_explore.extract.discovery.storage import DiscoveryStore, failure_reason
 
 
 @dataclass
 class FunnelStep:
-    """Repositories left after one stage, and why the others were removed."""
+    """Repositories left after one stage, and why the others were removed.
+
+    Attributes:
+        stage: Name of the stage.
+        remaining: Number of repositories left.
+        rejected: Number of repositories removed, by reason.
+        unfinished: Reason of each repository, by lowercase ``owner/name``,
+            that was removed only because the stage has no result for its
+            current input. These are counted in ``rejected`` as well.
+    """
 
     stage: str
-    remaining: int
+    remaining: int = 0
     rejected: Counter = field(default_factory=Counter)
+    unfinished: dict[str, str] = field(default_factory=dict)
+
+    def leave_unfinished(self, name: str, reason: str) -> None:
+        """Remove a repository that the stage has no current result for."""
+        self.rejected[reason] += 1
+        self.unfinished[name] = reason
 
 
 @dataclass
@@ -62,28 +73,22 @@ class Funnel:
         ]
 
 
-def _unfinished(
-    failure: Failure | None, not_reached: str, settings: DiscoverySettings
-) -> str:
-    """Name why a stage has no current result for a repository."""
-    return failure_reason(failure, settings) if failure else not_reached
-
-
 def _after_metadata(
     store: DiscoveryStore, settings: DiscoverySettings, funnel: Funnel
 ) -> list[Candidate]:
     """Keep the listed repositories that pass the metadata filters."""
     records = list(store.repositories())
     funnel.steps.append(FunnelStep("listed", len(records)))
-    rejected: Counter = Counter()
+    step = FunnelStep("metadata")
     kept = []
     for record in records:
         reason = metadata_rejection(record, settings)
         if reason:
-            rejected[reason] += 1
+            step.rejected[reason] += 1
         else:
             kept.append(Candidate(record))
-    funnel.steps.append(FunnelStep("metadata", len(kept), rejected))
+    step.remaining = len(kept)
+    funnel.steps.append(step)
     return kept
 
 
@@ -96,21 +101,26 @@ def _after_probe(
     """Keep the candidates whose current probe passes the probe filters."""
     probes = store.stage("probes")
     failures = store.failures("probes")
-    rejected: Counter = Counter()
+    step = FunnelStep("probe")
     kept = []
     for candidate in candidates:
         key = candidate.record["key"]
         cached = probes.get(key)
-        if cached is None or cached[0] != candidate.record["pushed_at"]:
-            rejected[_unfinished(failures.get(key), "not-probed", settings)] += 1
+        pushed_at = candidate.record["pushed_at"]
+        if cached is None or cached[0] != pushed_at:
+            step.leave_unfinished(
+                key,
+                failure_reason(failures.get(key), pushed_at, "not-probed", settings),
+            )
             continue
         candidate.probe = cached[1]
         reason = probe_rejection(candidate.probe, settings)
         if reason:
-            rejected[reason] += 1
+            step.rejected[reason] += 1
         else:
             kept.append(candidate)
-    funnel.steps.append(FunnelStep("probe", len(kept), rejected))
+    step.remaining = len(kept)
+    funnel.steps.append(step)
     return kept
 
 
@@ -123,21 +133,25 @@ def _after_sources(
     """Keep the candidates whose parsed sources pass the source filters."""
     sources = store.stage("sources")
     failures = store.failures("sources")
-    rejected: Counter = Counter()
+    step = FunnelStep("sources")
     kept = []
     for candidate in candidates:
         key = candidate.record["key"]
         cached = sources.get(key)
-        if cached is None or not is_current_summary(cached, candidate.probe["commit"]):
-            rejected[_unfinished(failures.get(key), "not-parsed", settings)] += 1
+        commit = candidate.probe["commit"]
+        if cached is None or not is_current_summary(cached, commit, settings):
+            step.leave_unfinished(
+                key, failure_reason(failures.get(key), commit, "not-parsed", settings)
+            )
             continue
         candidate.sources = cached[1]
         reason = sources_rejection(candidate.sources, settings)
         if reason:
-            rejected[reason] += 1
+            step.rejected[reason] += 1
         else:
             kept.append(candidate)
-    funnel.steps.append(FunnelStep("sources", len(kept), rejected))
+    step.remaining = len(kept)
+    funnel.steps.append(step)
     return kept
 
 

@@ -11,9 +11,11 @@ from lean_explore.extract.discovery.github.client import (
 from lean_explore.extract.discovery.github.listing import (
     PAGE_SIZE,
     ListingError,
+    ListingRun,
     SearchPager,
     list_repositories,
     normalise_repository,
+    open_listing,
 )
 from lean_explore.extract.discovery.github.probe import (
     BATCH_SIZE,
@@ -46,6 +48,7 @@ __all__ = [
     "GithubError",
     "GithubResponse",
     "ListingError",
+    "ListingRun",
     "MAX_LAKEFILE_CHARACTERS",
     "MAX_MANIFEST_CHARACTERS",
     "MAX_README_CHARACTERS",
@@ -65,6 +68,7 @@ __all__ = [
     "mathlib_from_manifest",
     "normalise_probe",
     "normalise_repository",
+    "open_listing",
     "parse_included_output",
     "plan_partitions",
     "probe_repositories",

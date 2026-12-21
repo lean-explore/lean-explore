@@ -57,6 +57,8 @@ class TestParseAnswer:
         ("text", "message"),
         [
             ("not json", "not valid JSON"),
+            pytest.param("[" * 200_000, "not valid JSON", id="nesting"),
+            pytest.param(f'{{"x": {"9" * 5000}}}', "not valid JSON", id="digits"),
             ("[1, 2]", "must be a JSON object"),
             (json.dumps({"category": "library"}), "missing keys"),
             (_answer(quality="4"), "quality must be an integer"),
@@ -117,7 +119,9 @@ class TestClassifyMessages:
         """A malformed answer is sent back with the error, then accepted."""
         chat = FakeChat(["Sure! Here it is.", _answer()])
         messages = build_messages("Repository: a/b", "Stars: 1")
-        verdict, usage = await classify_messages(chat, "model-under-test", messages)
+        verdict, usage = await classify_messages(
+            chat, "model-under-test", messages, 300
+        )
         assert verdict.category == "library"
         assert usage == {"prompt_tokens": 200, "completion_tokens": 40, "attempts": 2}
         retry = chat.conversations[1]
@@ -139,14 +143,31 @@ class TestClassifyMessages:
 
         chat.generate = generate
         messages = build_messages("Repository: a/b", "Stars: 1")
-        verdict, usage = await classify_messages(chat, "model-under-test", messages)
+        verdict, usage = await classify_messages(
+            chat, "model-under-test", messages, 300
+        )
         assert verdict.category == "library" and usage["attempts"] == 2
+
+    async def test_the_answer_limit_is_sent_and_named_when_it_cuts(self):
+        """An answer cut off by the limit fails with a message that says so."""
+        limits = []
+
+        async def generate(model, messages, max_tokens, **kwargs):
+            limits.append(max_tokens)
+            message = SimpleNamespace(content="")
+            choice = SimpleNamespace(message=message, finish_reason="length")
+            return SimpleNamespace(usage=None, choices=[choice])
+
+        chat = SimpleNamespace(generate=generate)
+        with pytest.raises(AnswerError, match="cut off at 700 tokens"):
+            await classify_messages(chat, "model-under-test", [], 700)
+        assert limits == [700] * 3
 
     async def test_gives_up_after_max_attempts(self):
         """Every malformed answer leads to an error after the last attempt."""
         chat = FakeChat(["{}", "{}"])
         with pytest.raises(AnswerError, match="missing keys"):
-            await classify_messages(chat, "model-under-test", [], max_attempts=2)
+            await classify_messages(chat, "model-under-test", [], 300, max_attempts=2)
 
 
 class TestPrompt:
@@ -222,7 +243,7 @@ class TestPrompt:
 
     def test_estimate_cost(self):
         """Cached instructions, user tokens and answers are priced separately."""
-        prices = Prices(input=1.0, output=2.0, cached_input=0.1, batch_input=0.5)
+        prices = Prices(input=1.0, output=2.0, cached_input=0.1)
         settings = DiscoverySettings(
             prices=prices, characters_per_token=1.0, expected_output_tokens=10
         )
@@ -232,10 +253,8 @@ class TestPrompt:
         assert estimate.user_tokens == 400
         assert estimate.output_tokens == 20
         expected = ((system + 400) * 1.0 + system * 0.1 + 20 * 2.0) / 1e6
-        assert estimate.standard_dollars == pytest.approx(expected, abs=1e-4)
-        batch = (2 * system + 400) * 0.5 / 1e6
-        assert estimate.batch_dollars == pytest.approx(batch, abs=1e-4)
-        assert estimate_cost([], settings).standard_dollars == 0.0
+        assert estimate.dollars == pytest.approx(expected, abs=1e-4)
+        assert estimate_cost([], settings).dollars == 0.0
 
 
 class TestInjection:

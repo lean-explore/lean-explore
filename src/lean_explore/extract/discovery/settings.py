@@ -24,8 +24,6 @@ class Prices:
     input: float = 0.0
     output: float = 0.0
     cached_input: float = 0.0
-    batch_input: float = 0.0
-    batch_output: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -87,6 +85,8 @@ class DiscoverySettings:
         reclassify_after_days: Age after which a cached verdict is refreshed.
         reclassify_spread_days: Days over which the refresh of verdicts of the
             same age is spread.
+        max_answer_tokens: Most tokens one model answer may take, counting
+            what a reasoning model spends before it answers.
         model: OpenRouter model identifier for classification.
         prices: Prices of that model.
         characters_per_token: Ratio used to estimate prompt tokens.
@@ -129,6 +129,7 @@ class DiscoverySettings:
     min_quality: int = 3
     reclassify_after_days: int = 30
     reclassify_spread_days: int = 14
+    max_answer_tokens: int = 1000
     model: str | None = None
     prices: Prices = field(default_factory=Prices)
     characters_per_token: float = 3.2

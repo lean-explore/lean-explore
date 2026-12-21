@@ -117,6 +117,21 @@ def test_worker_parses_in_a_child_process(tmp_path):
     assert unreadable == 1
 
 
+@pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root opens every file"
+)
+def test_file_that_cannot_be_opened_is_a_local_error(tmp_path):
+    """A permission problem is never counted as an unreadable file of the repository."""
+    root = tmp_path / "sources"
+    root.mkdir()
+    (root / "A.lean").write_text("theorem a : True := trivial\n")
+    (root / "B.lean").write_text("theorem b : True := trivial\n")
+    (root / "B.lean").chmod(0)
+    with pytest.raises(ParseFailure, match="Permission denied") as raised:
+        parse_in_child(root, ["A.lean", "B.lean"], 5, 80, 60, fake_worker(tmp_path))
+    assert (raised.value.reason, raised.value.external) == ("local-error", True)
+
+
 def test_worker_that_aborts_is_a_recorded_crash(tmp_path):
     """A worker killed by a signal, as a native panic does, is a parse failure."""
     worker = script_worker(
@@ -156,6 +171,7 @@ def test_worker_errors_have_reasons(tmp_path, body, reason):
     with pytest.raises(ParseFailure) as raised:
         parse_in_child(tmp_path, [], 5, 80, 60, worker)
     assert raised.value.reason == reason
+    assert raised.value.external is (reason == "parser-missing")
 
 
 def test_worker_gets_no_credentials(tmp_path, monkeypatch):

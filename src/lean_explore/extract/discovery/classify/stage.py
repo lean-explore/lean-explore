@@ -1,8 +1,8 @@
 """Run the classification stage: build the prompts and collect the verdicts.
 
 Every verdict is saved as soon as it arrives. A failure is recorded against the
-one repository it concerns, and the stage stops early only when failures follow
-one another without a success.
+one repository it concerns, and the stage stops early only when failed requests
+or invalid answers follow one another without a verdict.
 """
 
 import asyncio
@@ -32,6 +32,7 @@ from lean_explore.extract.discovery.storage import (
     StageOutcome,
     write_text_atomic,
 )
+from lean_explore.util.openrouter_client import rejects_every_request
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,7 @@ class Prompt:
         fingerprint: Hash of the instructions, the model, the commit and the
             stable data.
         revision: Commit the data was read from.
+        max_answer_tokens: Most tokens the answer may take.
     """
 
     key: str
@@ -54,6 +56,17 @@ class Prompt:
     volatile: str
     fingerprint: str
     revision: str | None
+    max_answer_tokens: int
+
+    @property
+    def attempt_key(self) -> str:
+        """What a failed attempt is counted for.
+
+        The answer limit is part of it, so that a prompt whose answers were
+        cut off is tried again at once with a higher one. It is not part of
+        the fingerprint: a verdict does not depend on it.
+        """
+        return f"{self.fingerprint}-{self.max_answer_tokens}"
 
 
 def build_prompts(
@@ -73,6 +86,7 @@ def build_prompts(
                 volatile,
                 fingerprint(stable, settings.model, revision),
                 revision,
+                settings.max_answer_tokens,
             )
         )
     return prompts
@@ -138,16 +152,23 @@ async def _classify_one(
     if log.aborted:
         return
     messages = build_messages(prompt.stable, prompt.volatile)
-    repository: list[tuple[str, str | None]] = [(prompt.key, prompt.fingerprint)]
     try:
-        verdict, usage = await classify_messages(client, model, messages)
+        verdict, usage = await classify_messages(
+            client, model, messages, prompt.max_answer_tokens
+        )
     except AnswerError as error:
         logger.warning("No valid answer for %s: %s", prompt.key, error)
-        log.failed(repository, "answer-invalid", str(error), systemic=False)
+        log.unusable(prompt.key, prompt.attempt_key, "answer-invalid", str(error))
         return
     except Exception as error:  # noqa: BLE001 - one prompt must not end the stage
         logger.warning("Request for %s failed: %r", prompt.key, error)
-        log.failed(repository, "request-failed", repr(error))
+        log.failed(
+            prompt.key,
+            prompt.attempt_key,
+            "request-failed",
+            repr(error),
+            external=rejects_every_request(error),
+        )
         return
     record = {
         **asdict(verdict),
@@ -166,15 +187,17 @@ async def classify_prompts(
     settings: DiscoverySettings,
     client: ChatClient,
     concurrency: int = 8,
+    limit: int | None = None,
     abort_after: int = SYSTEMIC_FAILURE_STREAK,
     now: datetime | None = None,
 ) -> StageOutcome:
     """Classify the prompts that have no current verdict and save the verdicts.
 
-    Each verdict is saved when it arrives. A request that fails, or a model
-    that keeps answering in the wrong format, is counted against that
+    Each verdict is saved when it arrives. A request that fails, or a prompt
+    that the model keeps answering in the wrong format, is counted against that
     repository alone and tried again after a backoff, up to ``max_attempts``
-    times.
+    times. Another model, other instructions or another answer limit start
+    again at once.
 
     Args:
         store: Discovery cache.
@@ -182,6 +205,8 @@ async def classify_prompts(
         settings: Discovery settings; ``model`` must be set.
         client: Chat client, such as ``OpenRouterClient``.
         concurrency: Requests in flight at once.
+        limit: Most prompts to send, counting only those that are due; None
+            for all.
         abort_after: Failed requests in a row that stop the stage.
         now: Time of the run; defaults to the current time.
 
@@ -201,8 +226,8 @@ async def classify_prompts(
         prompt
         for prompt in prompts
         if not is_current(cached.get(prompt.key), prompt, settings, now)
-        and log.may_attempt(prompt.key, prompt.fingerprint)
-    ]
+        and log.may_attempt(prompt.key, prompt.attempt_key)
+    ][:limit]
     logger.info("Classifying %d of %d candidates", len(pending), len(prompts))
     semaphore = asyncio.Semaphore(concurrency)
 

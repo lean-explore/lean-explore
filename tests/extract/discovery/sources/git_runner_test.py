@@ -90,6 +90,33 @@ def test_failure_carries_the_message(tmp_path):
         GitRunner(timeout_seconds=30).run(["rev-parse", "HEAD"], tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("message", "external"),
+    [
+        ("unable to access 'https://github.com/a/b/': Could not resolve host: x", True),
+        ("unable to access 'https://x/': Failed to connect to x port 443", True),
+        ("unable to access 'https://x/': The requested URL returned error: 503", True),
+        ("unable to access 'https://x/': The requested URL returned error: 429", True),
+        ("unable to access 'https://x/': The requested URL returned error: 403", False),
+        ("unable to access 'https://x/': The requested URL returned error: 500", False),
+        ("could not read Username for 'https://github.com'", False),
+        ("write error: No space left on device", True),
+        ("could not open '.git/objects': Permission denied", True),
+        ("early EOF", False),
+    ],
+)
+def test_failures_outside_the_repository_are_told_apart(tmp_path, message, external):
+    """The connection, a busy service and this machine are not the repository."""
+    script = tmp_path / "fail.sh"
+    script.write_text(f"cat >&2 <<'EOF'\nfatal: {message}\nEOF\nexit 128\n")
+    with pytest.raises(FetchError) as raised:
+        GitRunner(timeout_seconds=30).run(
+            ["-c", f"alias.broken=!sh '{script}'", "broken"], tmp_path
+        )
+    assert message in str(raised.value)
+    assert raised.value.external is external
+
+
 def _process_exists(process_id: int) -> bool:
     try:
         os.kill(process_id, 0)

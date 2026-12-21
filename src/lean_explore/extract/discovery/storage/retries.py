@@ -1,33 +1,45 @@
 """Count failed attempts, space out retries and stop a stage that keeps failing.
 
 A failure is never stored as a result. It is counted per repository with the
-input it failed on, and the next attempt waits for a backoff that doubles each
-time. After ``max_attempts`` failures on the same input the repository is
-parked: the stage leaves it alone until its input changes, and the report
-counts it as ``gave-up-<reason>``.
+input it failed on, and the next attempt on that input waits for a backoff that
+doubles each time. After ``max_attempts`` failures on the same input the
+repository is parked: the stage leaves it alone until its input changes, and
+the report counts it as ``gave-up-<reason>``. A new input starts again from
+nothing.
 
-Failures that follow one another without a success in between usually mean
-that the network, the credentials or a tool is broken, not the repositories.
-Such a streak is not counted against the repositories: once it holds enough
-repositories that had not failed before, the stage stops and exits with an
-error.
+Not every failure is about a repository. One that the caller knows to be
+external, such as a network that is down or a disk that is full, is never
+recorded. The others are held back until a success shows that the stage works:
+
+- a run of failures long enough to mean a broken service or tool stops the
+  stage, and none of them is recorded;
+- failures of a run in which nothing succeeded are counted, so that one
+  repository cannot fail every run for ever, but the next run may try again
+  at once.
 """
 
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from lean_explore.extract.discovery.sanitise import clean_line
 from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.discovery.storage.store import DiscoveryStore, Failure
 
 logger = logging.getLogger(__name__)
 
 MAX_BACKOFF = timedelta(days=30)
+MAX_DETAIL_CHARACTERS = 300
 SYSTEMIC_FAILURE_STREAK = 15
-"""First failures in a row, with no success between them, that stop a stage."""
+"""Repositories that fail in a row, with no success between them, and thereby
+stop a stage. Only failures that are external or a repository's first count."""
+
+UNUSABLE_ANSWER_STREAK = 5
+"""Unusable answers in a row, with no usable one between them, that stop a
+stage. Each has been paid for, so the limit is low."""
 
 MIN_FAILURES_FOR_ERROR = 10
-"""Fewest failures of one run that can make its failure share an error."""
+"""Fewest failures of a run with successes that can make their share an error."""
 
 
 class StageError(RuntimeError):
@@ -41,32 +53,40 @@ class StageOutcome:
     Attributes:
         attempted: Repositories the stage worked on.
         failed: Repositories whose attempt failed.
-        aborted: Whether the stage stopped early on a streak of failures.
+        stop_reason: Why the stage stopped early; empty when it did not.
     """
 
     attempted: int = 0
     failed: int = 0
-    aborted: bool = False
+    stop_reason: str = ""
+
+    @property
+    def aborted(self) -> bool:
+        """Whether the stage stopped before it had tried every repository."""
+        return bool(self.stop_reason)
 
     def check(self, stage: str, settings: DiscoverySettings) -> None:
         """Raise when the stage stopped early or too much of it failed.
 
         Raises:
-            StageError: If the stage was aborted, or the share of failed
-                repositories exceeds ``max_stage_failure_share``.
+            StageError: If the stage stopped early, if nothing it attempted
+                succeeded, or if the share of failed repositories exceeds
+                ``max_stage_failure_share``.
         """
         if self.aborted:
+            raise StageError(f"{stage} stopped early: {self.stop_reason}")
+        if not self.failed:
+            return
+        share = self.failed / self.attempted
+        too_many = (
+            self.failed >= MIN_FAILURES_FOR_ERROR
+            and share > settings.max_stage_failure_share
+        )
+        if too_many or self.failed == self.attempted:
             raise StageError(
-                f"{stage} stopped after a streak of failures; nothing was "
-                "recorded against the repositories of the streak"
+                f"{stage} failed for {self.failed} of {self.attempted} "
+                f"repositories ({share:.0%})"
             )
-        if self.failed >= MIN_FAILURES_FOR_ERROR:
-            share = self.failed / self.attempted
-            if share > settings.max_stage_failure_share:
-                raise StageError(
-                    f"{stage} failed for {self.failed} of {self.attempted} "
-                    f"repositories ({share:.0%})"
-                )
 
 
 def is_parked(failure: Failure, settings: DiscoverySettings) -> bool:
@@ -74,8 +94,25 @@ def is_parked(failure: Failure, settings: DiscoverySettings) -> bool:
     return failure.attempts >= settings.max_attempts
 
 
-def failure_reason(failure: Failure, settings: DiscoverySettings) -> str:
-    """Return the reason the report counts for a failure."""
+def failure_reason(
+    failure: Failure | None,
+    input_key: str | None,
+    not_reached: str,
+    settings: DiscoverySettings,
+) -> str:
+    """Name why a stage has no result for the current input of a repository.
+
+    Args:
+        failure: Failed attempts of the stage on the repository, if any.
+        input_key: Input the stage needs a result for.
+        not_reached: Reason to give when the stage has not tried this input.
+        settings: Discovery settings (``max_attempts``).
+
+    Returns:
+        The reason the report counts.
+    """
+    if failure is None or failure.input != input_key:
+        return not_reached
     if is_parked(failure, settings):
         return f"gave-up-{failure.reason}"
     return failure.reason
@@ -96,14 +133,14 @@ def should_attempt(
         settings: Discovery settings (``max_attempts``).
 
     Returns:
-        False while the backoff of the last failure runs, and for a parked
-        repository whose input has not changed.
+        False for an input that failed before while its backoff runs, and once
+        the repository is parked on it. An input that has not failed is
+        always attempted.
     """
-    if failure is None:
+    if failure is None or failure.input != input_key:
         return True
-    if now < datetime.fromisoformat(failure.retry_at):
-        return False
-    return not (is_parked(failure, settings) and failure.input == input_key)
+    waited = now >= datetime.fromisoformat(failure.retry_at)
+    return waited and not is_parked(failure, settings)
 
 
 def next_failure(
@@ -113,24 +150,45 @@ def next_failure(
     detail: str,
     now: datetime,
     settings: DiscoverySettings,
+    wait: bool = True,
 ) -> Failure:
     """Count one more failed attempt and set the time of the next one.
 
-    The count carries over to a new input, so a repository that fails on every
-    commit it pushes is retried less and less often.
+    Args:
+        previous: Earlier failed attempts, if any; those on another input do
+            not count.
+        input_key: Input of the failed attempt.
+        reason: Short identifier of the failure.
+        detail: Message of the failure.
+        now: Time of the attempt, with a time zone.
+        settings: Discovery settings (``retry_backoff_hours``).
+        wait: Whether the next attempt waits for the backoff.
     """
-    attempts = (previous.attempts if previous else 0) + 1
+    repeated = previous is not None and previous.input == input_key
+    attempts = (previous.attempts if previous and repeated else 0) + 1
     backoff = timedelta(hours=settings.retry_backoff_hours) * 2 ** min(attempts - 1, 16)
-    retry_at = now + min(backoff, MAX_BACKOFF)
-    return Failure(input_key, attempts, retry_at.isoformat(), reason, detail[:300])
+    retry_at = now + min(backoff, MAX_BACKOFF) if wait else now
+    return Failure(
+        input_key,
+        attempts,
+        retry_at.isoformat(),
+        reason,
+        clean_line(detail, MAX_DETAIL_CHARACTERS),
+    )
+
+
+@dataclass(frozen=True)
+class _HeldFailure:
+    """A failure that is not recorded yet."""
+
+    name: str
+    input_key: str | None
+    reason: str
+    detail: str
 
 
 class FailureLog:
-    """Record the failures of one stage run and detect a systemic streak.
-
-    Failures are held back until a success follows them, so that a streak that
-    stops the stage leaves no mark on the repositories it hit.
-    """
+    """Record the failures of one stage run and detect a systemic streak."""
 
     def __init__(
         self,
@@ -147,8 +205,7 @@ class FailureLog:
             stage: Stage table the failures belong to.
             settings: Discovery settings (attempts and backoff).
             now: Time of the run, with a time zone.
-            abort_after: Failures in a row, of repositories that had not
-                failed before, that stop the stage.
+            abort_after: Repositories in a row whose failure stops the stage.
         """
         self.store = store
         self.stage = stage
@@ -157,81 +214,111 @@ class FailureLog:
         self.abort_after = abort_after
         self.known = store.failures(stage)
         self.outcome = StageOutcome()
-        self._first_failures = 0
-        self._streak: list[tuple[list[tuple[str, str | None]], str, str]] = []
+        self._streak = 0
+        self._unusable_streak = 0
+        self._service_works = False
+        self._held: list[_HeldFailure] = []
 
     @property
     def aborted(self) -> bool:
-        """Whether a streak of failures has stopped the stage."""
+        """Whether the stage has stopped early."""
         return self.outcome.aborted
 
     def may_attempt(self, name: str, input_key: str | None) -> bool:
         """Tell whether the stage may work on a repository in this run."""
         return should_attempt(self.known.get(name), input_key, self.now, self.settings)
 
-    def succeeded(self, count: int = 1) -> None:
-        """Count successes; the failures held back before them are recorded."""
-        self.outcome.attempted += count
-        if not self.outcome.aborted:
-            self._flush()
+    def succeeded(self) -> None:
+        """Count a success; the failures held back before it are recorded."""
+        self.outcome.attempted += 1
+        self._unusable_streak = 0
+        self._confirm()
 
     def failed(
         self,
-        repositories: list[tuple[str, str | None]],
+        name: str,
+        input_key: str | None,
         reason: str,
         detail: str,
-        systemic: bool = True,
+        external: bool = False,
     ) -> None:
-        """Count one failed unit of work.
+        """Count a failed attempt.
 
         Args:
-            repositories: Name and input of every repository the unit covered.
+            name: Lowercase ``owner/name`` of the repository.
+            input_key: Input the attempt worked on.
             reason: Short identifier of the failure.
             detail: Message of the failure.
-            systemic: Whether the failure may have a cause outside the
-                repository. A failure that cannot, such as an answer the model
-                gave in the wrong format, is recorded at once and does not
-                count towards a streak.
+            external: Whether the cause is known to lie outside the
+                repository. Such a failure is never recorded against it.
         """
-        self.outcome.attempted += len(repositories)
-        self.outcome.failed += len(repositories)
-        if not systemic:
-            self._record(repositories, reason, detail)
-            return
-        self._streak.append((repositories, reason, detail))
-        # A repository that failed before probably fails for its own reasons,
-        # so only first failures can make a streak systemic.
-        self._first_failures += any(name not in self.known for name, _ in repositories)
-        if self._first_failures >= self.abort_after and not self.outcome.aborted:
-            logger.error(
-                "%s: %d failures in a row, stopping. Last: %s (%s)",
-                self.stage,
-                self._first_failures,
-                reason,
-                detail[:300],
+        self.outcome.attempted += 1
+        self.outcome.failed += 1
+        if not external:
+            self._held.append(_HeldFailure(name, input_key, reason, detail))
+        # A repository that failed before probably fails for its own reasons.
+        self._streak += external or name not in self.known
+        if self._streak >= self.abort_after:
+            self._stop(
+                f"{self._streak} repositories failed in a row, last: {reason} "
+                f"({clean_line(detail, MAX_DETAIL_CHARACTERS)}); none of these "
+                "failures was recorded"
             )
-            self.outcome.aborted = True
+
+    def unusable(
+        self, name: str, input_key: str | None, reason: str, detail: str
+    ) -> None:
+        """Count an attempt that the service answered with nothing usable.
+
+        The answer shows that the service works, so the failure is recorded at
+        once, and so are those held back before it.
+        """
+        self.outcome.attempted += 1
+        self.outcome.failed += 1
+        self._confirm()
+        self._record(_HeldFailure(name, input_key, reason, detail))
+        self._unusable_streak += 1
+        if self._unusable_streak >= UNUSABLE_ANSWER_STREAK:
+            self._stop(
+                f"{self._unusable_streak} answers in a row were unusable, last: "
+                f"{clean_line(detail, MAX_DETAIL_CHARACTERS)}"
+            )
 
     def close(self) -> StageOutcome:
         """Record the failures still held back, unless the stage was stopped."""
-        if not self.outcome.aborted:
-            self._flush()
+        if not self.aborted:
+            self._record_held()
         return self.outcome
 
-    def _flush(self) -> None:
-        """Record every failure held back."""
-        for repositories, reason, detail in self._streak:
-            self._record(repositories, reason, detail)
-        self._streak = []
-        self._first_failures = 0
+    def _stop(self, reason: str) -> None:
+        """Stop the stage, keeping the first reason."""
+        if not self.aborted:
+            logger.error("Stopping %s: %s", self.stage, reason)
+            self.outcome.stop_reason = reason
 
-    def _record(
-        self, repositories: list[tuple[str, str | None]], reason: str, detail: str
-    ) -> None:
-        """Store one more failed attempt for each repository."""
-        for name, input_key in repositories:
-            failure = next_failure(
-                self.known.get(name), input_key, reason, detail, self.now, self.settings
-            )
-            self.known[name] = failure
-            self.store.save_failure(self.stage, name, failure)
+    def _confirm(self) -> None:
+        """Note that the service works and record what was held back."""
+        self._service_works = True
+        if not self.aborted:
+            self._record_held()
+
+    def _record_held(self) -> None:
+        """Record every failure held back and end the streak."""
+        for failure in self._held:
+            self._record(failure)
+        self._held = []
+        self._streak = 0
+
+    def _record(self, held: _HeldFailure) -> None:
+        """Store one more failed attempt of a repository."""
+        failure = next_failure(
+            self.known.get(held.name),
+            held.input_key,
+            held.reason,
+            held.detail,
+            self.now,
+            self.settings,
+            wait=self._service_works,
+        )
+        self.known[held.name] = failure
+        self.store.save_failure(self.stage, held.name, failure)

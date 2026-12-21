@@ -1,13 +1,19 @@
 """Tests for summarising a file listing and inspecting whole repositories."""
 
+import errno
 import os
+from functools import partial
 
 import pytest
 
 from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.discovery.sources import (
+    FetchError,
+    ParseFailure,
     SourceFailure,
+    fetch,
     inspect_repository,
+    repository,
     summarise_tree,
 )
 from tests.extract.discovery.helpers import (
@@ -59,7 +65,6 @@ def test_summarise_tree():
         "Mathlib/Mathlib/Extra.lean",
     ]
     assert summary["numbered_file_share"] == round(1 / 6, 3)
-    assert summary["nested_toolchains"] == ["sub/lean-toolchain"]
     assert summary["vendored_directories"] == [".lake"]
 
 
@@ -116,14 +121,11 @@ def test_inspect_repository(project, tmp_path):
     assert summary["lean_files"] == 2
     assert summary["top_level_sources"] == {"Project.lean": 1, "Project": 1}
     assert summary["vendored_directories"] == [".lake"]
-    assert summary["skipped_links"] == 1
     assert summary["declarations"] == 3
     assert summary["sorries"] == 1
     assert summary["unreadable_files"] == 0
     assert not any("leaked_token" in sample for sample in summary["samples"])
     assert not any("vendored" in sample for sample in summary["samples"])
-    assert summary["source_bytes"] > 0 and summary["fetched_bytes"] > 0
-    assert summary["fetch_seconds"] >= 0 and summary["parse_seconds"] >= 0
     assert "refused" not in summary
     assert not (tmp_path / "work" / "clone").exists()
 
@@ -173,6 +175,7 @@ def test_limits_refuse_the_commit_without_parsing(project, tmp_path, limits, rea
     assert summary["refused"] == reason
     assert summary["declarations"] == 0
     assert summary["summary_version"]
+    assert summary["limits"].items() >= limits.items()
     assert not (tmp_path / "work" / "clone" / "sources").exists()
 
 
@@ -204,6 +207,58 @@ def test_fetch_failure_is_raised_not_summarised(tmp_path):
         )
     assert raised.value.reason == "fetch-failed"
     assert not (tmp_path / "clone").exists()
+
+
+@pytest.mark.parametrize("external", [True, False])
+@pytest.mark.parametrize(
+    ("step", "error", "reason"),
+    [
+        ("fetch_commit", FetchError, "fetch-failed"),
+        ("parse_in_child", partial(ParseFailure, "parser-missing"), "parser-missing"),
+    ],
+)
+def test_failures_keep_what_is_known_of_their_cause(
+    project, tmp_path, monkeypatch, step, error, reason, external
+):
+    """The stage learns whether git or the parser blames the repository."""
+
+    def fail(*arguments, **options):
+        raise error("boom", external=external)
+
+    monkeypatch.setattr(repository, step, fail)
+    with pytest.raises(SourceFailure, match="boom") as raised:
+        _inspect(project, tmp_path)
+    assert (raised.value.reason, raised.value.external) == (reason, external)
+
+
+@pytest.mark.parametrize("code", [errno.ENOSPC, errno.EMFILE, errno.EACCES])
+def test_local_error_is_never_a_summary(project, tmp_path, monkeypatch, code):
+    """A file this machine cannot write is a failure, not an unreadable file."""
+    real_open = os.open
+
+    def failing_open(path, flags, *arguments, **options):
+        if flags & os.O_EXCL and str(path).endswith("Basic.lean"):
+            raise OSError(code, os.strerror(code))
+        return real_open(path, flags, *arguments, **options)
+
+    monkeypatch.setattr(fetch.os, "open", failing_open)
+    with pytest.raises(SourceFailure) as raised:
+        _inspect(project, tmp_path)
+    assert (raised.value.reason, raised.value.external) == ("local-error", True)
+    assert not (tmp_path / "work" / "clone").exists()
+
+
+def test_paths_that_collide_are_counted_as_unreadable(project, tmp_path, monkeypatch):
+    """A name the file system does not take is the repository's own affair."""
+    real_open = os.open
+
+    def failing_open(path, flags, *arguments, **options):
+        if flags & os.O_EXCL and str(path).endswith("Basic.lean"):
+            raise FileExistsError(errno.EEXIST, "exists")
+        return real_open(path, flags, *arguments, **options)
+
+    monkeypatch.setattr(fetch.os, "open", failing_open)
+    assert _inspect(project, tmp_path)["unreadable_files"] == 1
 
 
 def test_shipped_runner_refuses_local_repositories(project, tmp_path):

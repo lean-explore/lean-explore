@@ -17,7 +17,7 @@ calling process is visible to git or to anything git starts:
 import contextlib
 import logging
 import os
-import signal
+import re
 import subprocess
 import threading
 import time
@@ -25,6 +25,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from lean_explore.extract.discovery.sources.processes import kill_process_group
 
 logger = logging.getLogger(__name__)
 
@@ -65,9 +67,30 @@ _INHERITED_VARIABLES = (
 _POLL_SECONDS = 0.2
 _STDERR_CHARACTERS = 300
 
+_EXTERNAL_MESSAGE = re.compile(
+    # The connection: anything curl reports but an HTTP status, and the
+    # statuses of a service that is overloaded.
+    r"unable to access '[^']*': (?!The requested URL returned error: (?!429|50[234]))"
+    # This machine.
+    r"|No space left on device|Disk quota exceeded|Read-only file system"
+    r"|Too many open files|Cannot allocate memory|Permission denied",
+    re.IGNORECASE,
+)
+"""Messages of a git command whose failure says nothing about the repository."""
+
 
 class FetchError(RuntimeError):
-    """A git command that failed or ran out of time."""
+    """A git command that failed or ran out of time.
+
+    Attributes:
+        external: Whether the cause is known to be the connection, the service
+            or this machine, and not the repository.
+    """
+
+    def __init__(self, message: str, external: bool = False):
+        """Store the message and where the cause lies."""
+        super().__init__(message)
+        self.external = external
 
 
 class SizeLimitExceeded(FetchError):
@@ -111,19 +134,6 @@ def directory_bytes(directory: Path) -> int:
             with contextlib.suppress(OSError):
                 total += os.lstat(os.path.join(root, name)).st_size
     return total
-
-
-def _kill(process: subprocess.Popen) -> None:
-    """Kill a running process and everything it started."""
-    # A process that was already waited for has given its identifier back,
-    # and the system may have handed it to an unrelated process group.
-    if process.poll() is not None:
-        return
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        if hasattr(os, "killpg"):
-            os.killpg(process.pid, signal.SIGKILL)
-        else:
-            process.kill()
 
 
 @dataclass(frozen=True)
@@ -199,8 +209,11 @@ class GitRunner:
                 pending = None
                 self._enforce(process, arguments, deadline, size_limit)
         if process.returncode != 0:
-            message = errors.decode("utf-8", "replace").strip()[:_STDERR_CHARACTERS]
-            raise FetchError(f"git {arguments[0]} failed: {message}")
+            message = errors.decode("utf-8", "replace").strip()
+            raise FetchError(
+                f"git {arguments[0]} failed: {message[:_STDERR_CHARACTERS]}",
+                external=bool(_EXTERNAL_MESSAGE.search(message)),
+            )
         # A fast command can finish between two checks of the directory.
         if size_limit and directory_bytes(size_limit[0]) > size_limit[1]:
             raise SizeLimitExceeded(
@@ -225,7 +238,7 @@ class GitRunner:
             )
         if error is None:
             return
-        _kill(process)
+        kill_process_group(process)
         with contextlib.suppress(subprocess.TimeoutExpired):
             process.communicate(timeout=5)
         raise error
@@ -256,13 +269,13 @@ class GitRunner:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
-            timer = threading.Timer(self.timeout_seconds, _kill, [process])
+            timer = threading.Timer(self.timeout_seconds, kill_process_group, [process])
             timer.start()
             try:
                 yield process
             finally:
                 timer.cancel()
-                _kill(process)
+                kill_process_group(process)
                 if process.stdout:
                     process.stdout.close()
                 process.wait()

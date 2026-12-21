@@ -20,6 +20,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS repositories (
     name TEXT PRIMARY KEY, record TEXT NOT NULL, last_seen_run TEXT NOT NULL,
     node_id TEXT, missed_full_listings INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS repositories_node_id ON repositories (node_id);
 CREATE TABLE IF NOT EXISTS probes (
     name TEXT PRIMARY KEY, pushed_at TEXT, record TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sources (
@@ -35,12 +36,6 @@ CREATE TABLE IF NOT EXISTS search_pages (
     PRIMARY KEY (run, query, page));
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
-_ADDED_COLUMNS = {
-    "node_id": "TEXT",
-    "missed_full_listings": "INTEGER NOT NULL DEFAULT 0",
-}
-"""Columns of ``repositories`` that caches written by older versions lack."""
-
 _STAGE_TABLES = {
     "probes": "pushed_at",
     "sources": "revision",
@@ -78,26 +73,6 @@ class DiscoveryStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(path, timeout=60)
         self.connection.executescript(_SCHEMA)
-        self._add_missing_columns()
-        self.connection.execute(
-            "CREATE INDEX IF NOT EXISTS repositories_node_id ON repositories (node_id)"
-        )
-
-    def _add_missing_columns(self) -> None:
-        """Bring a cache written by an older version up to the schema."""
-        cursor = self.connection.execute("PRAGMA table_info(repositories)")
-        present = {row[1] for row in cursor}
-        with self.connection:
-            for column, definition in _ADDED_COLUMNS.items():
-                if column not in present:
-                    self.connection.execute(
-                        f"ALTER TABLE repositories ADD COLUMN {column} {definition}"
-                    )
-            if "node_id" not in present:
-                self.connection.execute(
-                    "UPDATE repositories "
-                    "SET node_id = json_extract(record, '$.node_id')"
-                )
 
     def close(self) -> None:
         """Close the database."""
@@ -262,6 +237,11 @@ class DiscoveryStore:
         )
         row = cursor.fetchone()
         return row[0] if row else None
+
+    def clear_state(self, key: str) -> None:
+        """Delete a state value."""
+        with self.connection:
+            self.connection.execute("DELETE FROM state WHERE key = ?", (key,))
 
     def set_state(self, key: str, value: str) -> None:
         """Store a state value."""

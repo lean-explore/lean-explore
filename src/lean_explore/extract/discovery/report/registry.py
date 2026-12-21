@@ -138,8 +138,8 @@ def write_registry(entries: list[dict[str, Any]], path: Path) -> None:
     write_text_atomic(path, registry_document(entries))
 
 
-def read_registry_names(path: Path) -> set[str] | None:
-    """Return the package names of a registry document, or None without one.
+def read_registry(path: Path) -> dict[str, dict[str, Any]] | None:
+    """Return the entries of a registry document by name, or None without one.
 
     Raises:
         ValueError: If the file exists but is not a registry document.
@@ -148,7 +148,7 @@ def read_registry_names(path: Path) -> set[str] | None:
         return None
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
-        return {entry["name"] for entry in document["packages"]}
+        return {entry["name"]: dict(entry) for entry in document["packages"]}
     except (ValueError, KeyError, TypeError) as error:
         raise ValueError(f"{path} is not a registry document: {error}") from error
 

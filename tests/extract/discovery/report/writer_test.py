@@ -1,7 +1,9 @@
 """Tests for the funnel, the selection, the registry and the written report."""
 
 import json
+import os
 import re
+from dataclasses import replace
 from datetime import date, datetime, timezone
 
 import pytest
@@ -11,7 +13,7 @@ from lean_explore.extract.discovery.classify import build_prompts, classify_prom
 from lean_explore.extract.discovery.report import (
     EVERY_LEAN_FILE,
     MAX_INCLUDE_GLOBS,
-    read_registry_names,
+    read_registry,
     registry_entry,
     source_globs,
     summary_table,
@@ -28,6 +30,7 @@ from lean_explore.extract.discovery.storage import (
 )
 from tests.extract.discovery.helpers import (
     FakeChat,
+    add_repository,
     commit_id,
     probe_record,
     repository_record,
@@ -40,24 +43,15 @@ SETTINGS = DiscoverySettings(
 TODAY = date(2026, 12, 15)
 NOW = datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
 PUSHED = "2026-12-01T00:00:00Z"
+NEWER = "2026-12-14T00:00:00Z"
 C1, C2, C3, C4 = (commit_id(label) for label in ("c1", "c2", "c3", "c4"))
-
-
-def _add(store: DiscoveryStore, name: str, commit: str, declarations: int, **record):
-    """Add a repository that passes every cheap filter."""
-    store.save_repositories([repository_record(name, **record)], "run")
-    pushed = record.get("pushed_at", PUSHED)
-    store.save_stage("probes", name.lower(), pushed, probe_record(commit))
-    store.save_stage(
-        "sources", name.lower(), commit, sources_record(commit, declarations)
-    )
 
 
 @pytest.fixture
 def complete(tmp_path) -> DiscoveryStore:
     """A cache whose one repository, ``a/Big``, has passed every cheap filter."""
     store = DiscoveryStore(tmp_path / "complete.sqlite")
-    _add(store, "a/Big", C1, 250)
+    add_repository(store, "a/Big", C1, 250)
     return store
 
 
@@ -213,6 +207,7 @@ async def test_classify_then_report(complete, tmp_path):
         "written": True,
         "problems": [],
         "selected": 1,
+        "carried_over": {},
         "held": 0,
     }
     assert _registry(output, "held.json") == []
@@ -237,9 +232,7 @@ async def test_verdict_is_not_applied_to_a_new_commit(complete, tmp_path):
     await _classify(complete)
     write_report(complete, SETTINGS, output, TODAY)
     assert [entry["ref"] for entry in _registry(output)] == [C1]
-    newer = "2026-12-14T00:00:00Z"
-    complete.save_repositories([repository_record("a/Big", pushed_at=newer)], "run-2")
-    complete.save_stage("probes", "a/big", newer, probe_record(C2))
+    _push(complete, "a/Big", C2)
     complete.save_stage("sources", "a/big", C2, sources_record(C2, 900_000))
     report = write_report(complete, SETTINGS, output, TODAY)
     assert report["funnel"][-1] == {
@@ -247,7 +240,7 @@ async def test_verdict_is_not_applied_to_a_new_commit(complete, tmp_path):
         "remaining": 0,
         "rejected": {"not-classified": 1},
     }
-    assert report["registry"]["written"] is False
+    assert report["registry"]["written"] is True
     assert [entry["ref"] for entry in _registry(output)] == [C1], (
         "the registry still names the commit that was judged"
     )
@@ -275,8 +268,8 @@ async def test_identical_prompt_at_another_commit_is_another_verdict(
 
 async def test_declined_and_failed_classifications_are_counted(complete, tmp_path):
     """The classify step names declined categories and failed requests."""
-    _add(complete, "b/Toy", C2, 50)
-    _add(complete, "b/Broken", C3, 50)
+    add_repository(complete, "b/Toy", C2, 50)
+    add_repository(complete, "b/Broken", C3, 50)
     chat = FakeChat(
         {
             "b/Toy": json.dumps(
@@ -302,7 +295,7 @@ async def test_declined_and_failed_classifications_are_counted(complete, tmp_pat
 
 async def test_large_new_packages_are_held_for_review(complete, tmp_path):
     """A newly selected package over the threshold goes to held.json instead."""
-    _add(complete, "b/Huge", C2, 60_000)
+    add_repository(complete, "b/Huge", C2, 60_000)
     await _classify(complete)
     output = tmp_path / "report"
     settings = DiscoverySettings(
@@ -329,7 +322,9 @@ async def test_large_new_packages_are_held_for_review(complete, tmp_path):
 async def test_budget_limits_what_one_report_adds(complete, tmp_path):
     """New packages enter by stars until the budget is used; the rest wait."""
     for index, stars in enumerate([9, 7, 5, 3]):
-        _add(complete, f"b/New{index}", commit_id(f"n{index}"), 400, stars=stars)
+        add_repository(
+            complete, f"b/New{index}", commit_id(f"n{index}"), 400, stars=stars
+        )
     settings = DiscoverySettings(
         min_declarations=10,
         model="model-under-test",
@@ -352,35 +347,56 @@ async def test_budget_limits_what_one_report_adds(complete, tmp_path):
     assert len(_registry(output)) == 5 and final["funnel"][-1]["rejected"] == {}
 
 
+def _push(store: DiscoveryStore, name: str, commit: str | None) -> None:
+    """Push to a repository; probe the new commit unless there is none."""
+    record = repository_record(name, pushed_at=NEWER)
+    store.save_repositories([record], "run-2")
+    if commit:
+        store.save_stage("probes", name.lower(), NEWER, probe_record(commit))
+
+
 async def test_degraded_run_keeps_the_previous_registry(complete, tmp_path):
-    """Too many unparsed repositories, or a large drop, leave registry.json alone."""
+    """Too many unparsed repositories leave registry.json alone."""
     for index in range(8):
-        _add(complete, f"b/Lib{index}", commit_id(f"l{index}"), 50)
+        add_repository(complete, f"b/Lib{index}", commit_id(f"l{index}"), 50)
     await _classify(complete)
     output = tmp_path / "report"
-    strict = DiscoverySettings(
-        min_declarations=10, model="model-under-test", max_not_parsed_share=0.5
-    )
+    strict = replace(SETTINGS, max_not_parsed_share=0.5)
     assert write_report(complete, strict, output, TODAY)["registry"]["written"]
     good = (output / "registry.json").read_text(encoding="utf-8")
     assert len(_registry(output)) == 9
     for index in range(8):
-        name = f"b/lib{index}"
-        newer = "2026-12-14T00:00:00Z"
-        complete.save_repositories(
-            [repository_record(f"b/Lib{index}", pushed_at=newer)], "run-2"
-        )
-        complete.save_stage("probes", name, newer, probe_record(commit_id(f"m{index}")))
+        _push(complete, f"b/Lib{index}", commit_id(f"m{index}"))
     report = write_report(complete, strict, output, TODAY)
     assert report["registry"]["written"] is False
-    problems = " ".join(report["registry"]["problems"])
-    assert "not parsed" in problems and "would be dropped" in problems
+    assert "not parsed" in " ".join(report["registry"]["problems"])
     assert (output / "registry.json").read_text(encoding="utf-8") == good
     assert "NOT replaced" in (output / "summary.md").read_text(encoding="utf-8")
     assert (
         json.loads((output / "report.json").read_text())["registry"]["written"] is False
     )
     forced = write_report(complete, strict, output, TODAY, allow_degraded=True)
+    assert forced["registry"]["written"]
+    assert (output / "registry.json").read_text(encoding="utf-8") == good, (
+        "a package without a current result stays even then"
+    )
+
+
+async def test_large_drop_keeps_the_previous_registry(complete, tmp_path):
+    """When too many packages are rejected at once, a person has to look."""
+    for index in range(3):
+        add_repository(complete, f"b/Lib{index}", commit_id(f"l{index}"), 50)
+    await _classify(complete)
+    output = tmp_path / "report"
+    write_report(complete, SETTINGS, output, TODAY)
+    stricter = replace(SETTINGS, min_declarations=100)
+    report = write_report(complete, stricter, output, TODAY)
+    assert report["registry"]["written"] is False
+    assert (
+        "75.0% of the previous registry's packages would be dropped"
+        in (report["registry"]["problems"][0])
+    )
+    forced = write_report(complete, stricter, output, TODAY, allow_degraded=True)
     assert forced["registry"]["written"] and len(_registry(output)) == 1
 
 
@@ -396,17 +412,13 @@ def test_failed_shares_block_the_registry(tmp_path, stage, reason, expected):
     """A run where many probes or fetches failed does not publish."""
     store = DiscoveryStore(tmp_path / "cache.sqlite")
     for index in range(10):
-        _add(store, f"b/Lib{index}", commit_id(f"l{index}"), 50)
+        add_repository(store, f"b/Lib{index}", commit_id(f"l{index}"), 50)
     for index in range(3):
-        name = f"b/lib{index}"
-        newer = "2026-12-14T00:00:00Z"
-        store.save_repositories(
-            [repository_record(f"b/Lib{index}", pushed_at=newer)], "run-2"
-        )
-        if stage == "sources":
-            store.save_stage("probes", name, newer, probe_record(commit_id("new")))
-        failure = Failure("x", 9, "2026-12-16T00:00:00+00:00", reason, "boom")
-        store.save_failure(stage, name, failure)
+        parsing = stage == "sources"
+        _push(store, f"b/Lib{index}", C1 if parsing else None)
+        input_key = C1 if parsing else NEWER
+        failure = Failure(input_key, 9, "2026-12-16T00:00:00+00:00", reason, "boom")
+        store.save_failure(stage, f"b/lib{index}", failure)
     report = write_report(store, SETTINGS, tmp_path / "report", TODAY)
     assert report["registry"]["written"] is False
     assert expected in report["registry"]["problems"][0]
@@ -421,7 +433,18 @@ def test_unreadable_previous_registry_stops_the_report(store, tmp_path):
     with pytest.raises(ValueError, match="not a registry document"):
         write_report(store, SETTINGS, output, TODAY)
     assert (output / "registry.json").read_text() == "{ truncated"
-    assert read_registry_names(tmp_path / "missing.json") is None
+    assert read_registry(tmp_path / "missing.json") is None
+
+
+@pytest.mark.parametrize(("umask", "mode"), [(0o022, 0o644), (0o077, 0o600)])
+def test_files_get_the_usual_permissions(tmp_path, umask, mode):
+    """Another user can read the registry when the umask allows it."""
+    previous = os.umask(umask)
+    try:
+        write_text_atomic(tmp_path / "registry.json", "{}")
+    finally:
+        os.umask(previous)
+    assert (tmp_path / "registry.json").stat().st_mode & 0o777 == mode
 
 
 def test_files_are_replaced_in_one_step(tmp_path, monkeypatch):

@@ -15,7 +15,6 @@ repository and is never stored as a summary.
 
 import logging
 import shutil
-import time
 from collections import Counter
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -23,13 +22,13 @@ from typing import Any
 from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.discovery.sources.declarations import (
     SUMMARY_VERSION,
+    DeclarationSummary,
     is_numbered,
-    summarise_declarations,
+    refusal_limits,
 )
 from lean_explore.extract.discovery.sources.fetch import (
     REPOSITORY_DIRECTORY,
     SOURCES_DIRECTORY,
-    SYMBOLIC_LINK_MODE,
     VENDORED_DIRECTORIES,
     LimitExceeded,
     TreeEntry,
@@ -45,7 +44,6 @@ from lean_explore.extract.discovery.sources.fetch import (
 from lean_explore.extract.discovery.sources.git_runner import (
     FetchError,
     GitRunner,
-    directory_bytes,
 )
 from lean_explore.extract.discovery.sources.parse_worker import (
     ParseFailure,
@@ -66,12 +64,15 @@ class SourceFailure(RuntimeError):
 
     Attributes:
         reason: Short identifier counted in the funnel.
+        external: Whether the cause is known to be the connection, the service
+            or this machine, and not the repository.
     """
 
-    def __init__(self, reason: str, message: str):
+    def __init__(self, reason: str, message: str, external: bool = False):
         """Store the reason with the message."""
         super().__init__(message)
         self.reason = reason
+        self.external = external
 
 
 def _layout(lean_paths: list[str]) -> tuple[dict[str, int], list[str]]:
@@ -104,9 +105,9 @@ def summarise_tree(paths: list[str]) -> dict[str, Any]:
     """Describe the Lean files of a file listing.
 
     Returns:
-        Counts of Lean files, the top-level entries that hold them, nested
-        toolchains, vendored directories, the layout of the shallow
-        directories and files, and the share of numbered file names.
+        Counts of Lean files, the top-level entries that hold them, vendored
+        directories, the layout of the shallow directories and files, and the
+        share of numbered file names.
     """
     lean = [path for path in paths if is_source(path)]
     top_level = Counter(PurePosixPath(path).parts[0] for path in lean)
@@ -119,9 +120,6 @@ def summarise_tree(paths: list[str]) -> dict[str, Any]:
     return {
         "lean_files": len(lean),
         "top_level_sources": dict(top_level.most_common(MAX_LAYOUT_ENTRIES)),
-        "nested_toolchains": [
-            path for path in paths if path.endswith("/lean-toolchain")
-        ][:10],
         "vendored_directories": vendored,
         "directory_files": directory_files,
         "shallow_files": shallow_files,
@@ -129,13 +127,20 @@ def summarise_tree(paths: list[str]) -> dict[str, Any]:
     }
 
 
-def _refuse(record: dict[str, Any], reason: str, detail: str) -> None:
-    """Mark a summary as refused for its commit, with empty declarations."""
+def _refuse(
+    record: dict[str, Any], reason: str, detail: str, settings: DiscoverySettings
+) -> None:
+    """Mark a summary as refused for its commit, with empty declarations.
+
+    The limits in force are stored with it, since a higher one may admit the
+    commit.
+    """
     if "lean_files" not in record:
         record.update(summarise_tree([]))
-    record.update(summarise_declarations([], 0, 0))
+    record.update(DeclarationSummary(0, 0).result())
     record["refused"] = reason
     record["detail"] = detail[:300]
+    record["limits"] = refusal_limits(settings)
 
 
 def _fetch_sources(
@@ -143,28 +148,18 @@ def _fetch_sources(
     directory: Path,
     blobs: list[TreeEntry],
     settings: DiscoverySettings,
-    record: dict[str, Any],
 ) -> list[str]:
     """Fetch the listed Lean blobs, check their sizes and write them out.
 
     Returns:
         The relative paths written below the sources directory.
     """
-    started = time.monotonic()
     repository = directory / REPOSITORY_DIRECTORY
     object_ids = [blob.object_id for blob in blobs]
     fetch_blobs(runner, repository, object_ids, settings.max_source_bytes)
     sizes = blob_sizes(runner, repository, object_ids)
-    record["source_bytes"] = check_sizes(
-        blobs, sizes, settings.max_file_bytes, settings.max_source_bytes
-    )
-    written = write_blobs(
-        runner, repository, directory / SOURCES_DIRECTORY, blobs, sizes
-    )
-    record["fetched_bytes"] = directory_bytes(repository)
-    elapsed = time.monotonic() - started
-    record["fetch_seconds"] = round(record["fetch_seconds"] + elapsed, 2)
-    return written
+    check_sizes(blobs, sizes, settings.max_file_bytes, settings.max_source_bytes)
+    return write_blobs(runner, repository, directory / SOURCES_DIRECTORY, blobs, sizes)
 
 
 def _summarise_entries(
@@ -173,23 +168,16 @@ def _summarise_entries(
     """Summarise a listing, counting as Lean files only the blobs that are read.
 
     An entry with a ``.lean`` name that is not read, such as a symbolic link,
-    is left out of every count and reported as ``skipped_lean_entries``.
+    is left out of every count.
     """
     read = {blob.path for blob in blobs}
-    named = [entry for entry in entries if entry.path.endswith(".lean")]
-    paths = [
-        entry.path
-        for entry in entries
-        if not is_source(entry.path) or entry.path in read
-    ]
-    return {
-        **summarise_tree(paths),
-        "tree_paths": len(entries),
-        "skipped_links": sum(entry.mode == SYMBOLIC_LINK_MODE for entry in named),
-        "skipped_lean_entries": sum(
-            is_source(entry.path) and entry.path not in read for entry in named
-        ),
-    }
+    return summarise_tree(
+        [
+            entry.path
+            for entry in entries
+            if not is_source(entry.path) or entry.path in read
+        ]
+    )
 
 
 def _inspect(
@@ -202,7 +190,6 @@ def _inspect(
     record: dict[str, Any],
 ) -> None:
     """Fill a summary record: list the tree, then fetch and parse the files."""
-    started = time.monotonic()
     repository = directory / REPOSITORY_DIRECTORY
     fetch_commit(runner, clone_url, revision, repository, settings.max_listing_bytes)
     entries = list_tree(
@@ -214,15 +201,12 @@ def _inspect(
     )
     blobs = lean_blobs(entries)
     record.update(_summarise_entries(entries, blobs))
-    record["fetch_seconds"] = round(time.monotonic() - started, 2)
     if not blobs:
-        record.update(summarise_declarations([], 0, 0))
+        record.update(DeclarationSummary(0, 0).result())
         return
     if len(blobs) > settings.max_lean_files:
-        _refuse(record, "too-many-files", f"{len(blobs)} Lean files")
-        return
-    written = _fetch_sources(runner, directory, blobs, settings, record)
-    started = time.monotonic()
+        raise LimitExceeded("too-many-files", f"{len(blobs)} Lean files")
+    written = _fetch_sources(runner, directory, blobs, settings)
     summary, unreadable = parse_in_child(
         directory / SOURCES_DIRECTORY,
         written,
@@ -231,7 +215,6 @@ def _inspect(
         settings.parse_timeout_seconds,
         worker_command,
     )
-    record["parse_seconds"] = round(time.monotonic() - started, 2)
     record.update(summary)
     record["unreadable_files"] = unreadable + len(blobs) - len(written)
 
@@ -258,9 +241,9 @@ def inspect_repository(
         worker_command: Command that starts the parse worker.
 
     Returns:
-        The tree summary merged with the declaration summary, the bytes
-        fetched and the seconds spent. ``refused`` is set when the commit is
-        larger than a limit allows; such a summary has no declarations.
+        The tree summary merged with the declaration summary. ``refused`` is
+        set when the commit is larger than a limit allows; such a summary has
+        no declarations.
 
     Raises:
         SourceFailure: If the fetch, the reading or the parsing fails.
@@ -272,13 +255,14 @@ def inspect_repository(
             clone_url, revision, directory, settings, runner, worker_command, record
         )
     except LimitExceeded as error:
-        _refuse(record, error.reason, str(error))
+        _refuse(record, error.reason, str(error), settings)
     except FetchError as error:
-        raise SourceFailure("fetch-failed", str(error)) from error
+        raise SourceFailure("fetch-failed", str(error), error.external) from error
     except ParseFailure as error:
-        raise SourceFailure(error.reason, str(error)) from error
-    except (OSError, UnicodeError) as error:
-        raise SourceFailure("read-failed", str(error)) from error
+        raise SourceFailure(error.reason, str(error), error.external) from error
+    # The paths and sizes were checked, so what is left is this machine.
+    except OSError as error:
+        raise SourceFailure("local-error", str(error), external=True) from error
     finally:
         if not keep:
             shutil.rmtree(directory, ignore_errors=True)

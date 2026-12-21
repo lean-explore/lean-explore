@@ -1,20 +1,20 @@
 """Fetch a repository's Lean files at one commit and parse them in isolation."""
 
 from lean_explore.extract.discovery.sources.declarations import (
+    MAX_KEPT_STATEMENTS,
     STATEMENT_KINDS,
+    SUMMARY_LIMITS,
     SUMMARY_VERSION,
     DeclarationSummary,
     is_current_summary,
     is_numbered,
-    sample_statements,
-    summarise_declarations,
+    refusal_limits,
 )
 from lean_explore.extract.discovery.sources.fetch import (
     REGULAR_FILE_MODES,
     REPOSITORY_DIRECTORY,
     SHA256_LENGTH,
     SOURCES_DIRECTORY,
-    SYMBOLIC_LINK_MODE,
     VENDORED_DIRECTORIES,
     LimitExceeded,
     TreeEntry,
@@ -38,6 +38,7 @@ from lean_explore.extract.discovery.sources.git_runner import (
     git_environment,
 )
 from lean_explore.extract.discovery.sources.parse_worker import (
+    LOCAL_ERROR_STATUS,
     MAX_CHUNK_BYTES,
     MAX_CHUNK_FILES,
     MISSING_PARSER_STATUS,
@@ -47,6 +48,7 @@ from lean_explore.extract.discovery.sources.parse_worker import (
     parse_in_child,
     parse_lean_files,
 )
+from lean_explore.extract.discovery.sources.processes import kill_process_group
 from lean_explore.extract.discovery.sources.repository import (
     LAYOUT_DEPTH,
     MAX_LAYOUT_ENTRIES,
@@ -61,9 +63,11 @@ __all__ = [
     "FetchError",
     "GitRunner",
     "LAYOUT_DEPTH",
+    "LOCAL_ERROR_STATUS",
     "LimitExceeded",
     "MAX_CHUNK_BYTES",
     "MAX_CHUNK_FILES",
+    "MAX_KEPT_STATEMENTS",
     "MAX_LAYOUT_ENTRIES",
     "MISSING_PARSER_STATUS",
     "ParseFailure",
@@ -73,8 +77,8 @@ __all__ = [
     "SHA256_LENGTH",
     "SOURCES_DIRECTORY",
     "STATEMENT_KINDS",
+    "SUMMARY_LIMITS",
     "SUMMARY_VERSION",
-    "SYMBOLIC_LINK_MODE",
     "SizeLimitExceeded",
     "SourceFailure",
     "TreeEntry",
@@ -93,13 +97,13 @@ __all__ = [
     "is_safe_path",
     "is_source",
     "is_vendored",
+    "kill_process_group",
     "lean_blobs",
     "list_tree",
     "parse_in_child",
     "parse_lean_files",
+    "refusal_limits",
     "run_sources",
-    "sample_statements",
-    "summarise_declarations",
     "summarise_tree",
     "write_blobs",
 ]

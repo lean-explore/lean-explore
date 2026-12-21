@@ -1,6 +1,7 @@
 """Tests for the sources stage: isolation of failures."""
 
 import time
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -10,6 +11,7 @@ from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.discovery.sources import (
     SUMMARY_VERSION,
     SourceFailure,
+    refusal_limits,
     run_sources,
     stage,
 )
@@ -82,8 +84,74 @@ class TestSources:
         assert failures["o/r007"].attempts == 1
         outcome.check("sources", SETTINGS)
 
+    def test_new_commit_starts_afresh(self, tmp_path, monkeypatch):
+        """After parking, a push is tried at once and has all its attempts."""
+        store = DiscoveryStore(tmp_path / "cache.sqlite")
+        failing = {"r000": SourceFailure("fetch-failed", "boom")}
+        monkeypatch.setattr(stage, "inspect_repository", _fake_inspect(failing, []))
+        settings = DiscoverySettings(max_attempts=1)
+        candidates = probed_candidates(1)
+        run_sources(store, candidates, settings, tmp_path, now=NOW)
+        assert run_sources(store, candidates, settings, tmp_path).attempted == 0
+        candidates[0].probe["commit"] = commit_id("d")
+        outcome = run_sources(store, candidates, SETTINGS, tmp_path, now=NOW)
+        assert outcome.attempted == 1
+        assert store.failures("sources")["o/r000"].attempts == 1
+
+    def test_limit_counts_only_what_is_due(self, tmp_path, monkeypatch):
+        """Each run with a limit goes on where the last one stopped."""
+        store = DiscoveryStore(tmp_path / "cache.sqlite")
+        seen: list[str] = []
+        monkeypatch.setattr(stage, "inspect_repository", _fake_inspect({}, seen))
+        candidates = probed_candidates(5)
+        attempted = [
+            run_sources(store, candidates, SETTINGS, tmp_path, limit=2).attempted
+            for _ in range(4)
+        ]
+        assert attempted == [2, 2, 1, 0] and len(set(seen)) == 5
+
+    def test_raised_limit_admits_a_refused_commit(self, tmp_path, monkeypatch):
+        """A refused repository is parsed again once a limit is higher."""
+        store = DiscoveryStore(tmp_path / "cache.sqlite")
+        seen: list[str] = []
+        monkeypatch.setattr(stage, "inspect_repository", _fake_inspect({}, seen))
+        refused = sources_record(
+            commit_id("c"),
+            0,
+            refused="too-many-files",
+            limits=refusal_limits(SETTINGS),
+        )
+        store.save_stage("sources", "o/r000", commit_id("c"), refused)
+        candidates = probed_candidates(1)
+        assert run_sources(store, candidates, SETTINGS, tmp_path).attempted == 0
+        raised = replace(SETTINGS, max_lean_files=SETTINGS.max_lean_files * 2)
+        assert run_sources(store, candidates, raised, tmp_path).attempted == 1
+        assert "refused" not in store.stage("sources")["o/r000"][1]
+
+    def test_local_errors_are_not_held_against_repositories(
+        self, tmp_path, monkeypatch
+    ):
+        """A full disk is an error of the run; the next one tries again at once."""
+        store = DiscoveryStore(tmp_path / "cache.sqlite")
+        failing = {
+            f"r{index:03d}": SourceFailure("local-error", "disk full", external=True)
+            for index in range(3)
+        }
+        monkeypatch.setattr(stage, "inspect_repository", _fake_inspect(failing, []))
+        candidates = probed_candidates(3)
+        outcome = run_sources(store, candidates, SETTINGS, tmp_path, now=NOW)
+        with pytest.raises(StageError):
+            outcome.check("sources", SETTINGS)
+        assert store.failures("sources") == {} and store.stage("sources") == {}
+        failing.clear()
+        again = run_sources(store, candidates, SETTINGS, tmp_path, now=NOW)
+        assert (again.attempted, again.failed) == (3, 0)
+
     def test_failures_back_off_then_park(self, tmp_path, monkeypatch):
-        """A repository that always fails is tried a bounded number of times."""
+        """A repository that always fails is tried a bounded number of times.
+
+        It is the only one there is, so it fails as many runs, and no more.
+        """
         store = DiscoveryStore(tmp_path / "cache.sqlite")
         store.save_repositories([repository_record("o/r000")], "run")
         store.save_stage(

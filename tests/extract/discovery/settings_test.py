@@ -68,6 +68,7 @@ def test_unknown_setting(tmp_path):
         ({"prices": [1]}, "prices must be an object"),
         ({"prices": {"input": "cheap"}}, "prices.input must be a number"),
         ({"prices": {"inptu": 1}}, "Unknown prices: inptu"),
+        ({"max_answer_tokens": "300"}, "max_answer_tokens must be an integer"),
     ],
 )
 def test_values_of_the_wrong_type_are_rejected(tmp_path, values, message):

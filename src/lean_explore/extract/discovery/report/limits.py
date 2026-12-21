@@ -12,31 +12,25 @@ and instructions. The model's answer alone never decides what is spent:
   later report;
 - every entry carries ``max_declarations`` for the index build to enforce.
 
+A package of the previous registry is removed only by a judgement: a filter or
+the model rejects it, or it is no longer listed. While a stage has no result
+for its current input, because the stage has not run or keeps failing, its
+previous entry is carried over unchanged. That entry names a commit that was
+judged and costs nothing new, so there is no limit on how long it may stay.
+
 The module also decides whether a run is too degraded to replace the previous
 registry.
 """
 
-from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
-from lean_explore.extract.discovery.candidates import Candidate
+from lean_explore.extract.discovery.candidates import Candidate, package_name
 from lean_explore.extract.discovery.classify import Prompt, Verdict, should_index
 from lean_explore.extract.discovery.report.registry import registry_entry
 from lean_explore.extract.discovery.selection import Funnel, FunnelStep
 from lean_explore.extract.discovery.settings import DiscoverySettings
 from lean_explore.extract.discovery.storage import DiscoveryStore, failure_reason
-
-_FAILED_SOURCE_REASONS = (
-    "fetch-failed",
-    "read-failed",
-    "parse-crashed",
-    "parse-timeout",
-    "parse-failed",
-    "parser-missing",
-    "inspect-error",
-)
-"""Reasons of the sources stage that are failures, not judgements."""
 
 
 @dataclass
@@ -45,15 +39,23 @@ class Selection:
 
     Attributes:
         entries: Every candidate as a registry entry, selected or not.
-        registry: Entries that enter the registry.
+        registry: Entries selected by a current verdict.
+        carried: Entries of the previous registry that stay in it although
+            their repository has no current result.
         held: Newly selected entries held for review.
         step: Funnel step of the classification stage.
     """
 
     entries: list[dict[str, Any]] = field(default_factory=list)
     registry: list[dict[str, Any]] = field(default_factory=list)
+    carried: list[dict[str, Any]] = field(default_factory=list)
     held: list[dict[str, Any]] = field(default_factory=list)
-    step: FunnelStep = field(default_factory=lambda: FunnelStep("classify", 0))
+    step: FunnelStep = field(default_factory=lambda: FunnelStep("classify"))
+
+    @property
+    def published(self) -> list[dict[str, Any]]:
+        """Every entry of the new registry."""
+        return [*self.registry, *self.carried]
 
 
 def selected_verdict(
@@ -64,12 +66,12 @@ def selected_verdict(
     """Return the verdict that applies to a prompt, and why it does not select.
 
     Returns:
-        ``(verdict, reason)``. The verdict is None when none was stored for
-        this fingerprint. The reason is None when the verdict selects the
-        repository.
+        ``(verdict, reason)``. Both are None when no verdict was stored for
+        this fingerprint. The reason alone is None when the verdict selects
+        the repository.
     """
     if cached is None or cached[0] != prompt.fingerprint:
-        return None, "not-classified"
+        return None, None
     record = cached[1]
     fields = {key: record[key] for key in Verdict.__dataclass_fields__}
     if should_index(Verdict(**fields), settings):
@@ -105,7 +107,7 @@ def select(
     candidates: list[Candidate],
     prompts: list[Prompt],
     settings: DiscoverySettings,
-    previous_names: set[str] | None,
+    previous: dict[str, dict[str, Any]],
 ) -> Selection:
     """Pair candidates with their verdicts and apply the cost limits.
 
@@ -114,11 +116,11 @@ def select(
         candidates: Candidates that passed the cheap filters.
         prompts: The current prompt of each candidate, in the same order.
         settings: Selection rule, cap, budget and review threshold.
-        previous_names: Package names of the registry being replaced, or None
-            when there is none.
+        previous: Entries of the registry being replaced, by name.
 
     Returns:
         The entries, the registry, the held entries and the funnel step.
+        ``carry_over`` fills in the carried entries.
     """
     verdicts = store.stage("classifications")
     failures = store.failures("classifications")
@@ -135,13 +137,18 @@ def select(
             settings.declaration_cap,
         )
         selection.entries.append(entry)
-        if verdict is None and key in failures:
-            reason = failure_reason(failures[key], settings)
-        if reason:
+        if verdict is None:
+            selection.step.leave_unfinished(
+                key,
+                failure_reason(
+                    failures.get(key), prompt.attempt_key, "not-classified", settings
+                ),
+            )
+        elif reason:
             selection.step.rejected[reason] += 1
         elif not entry["repo"] or not entry["ref"]:
             selection.step.rejected["invalid-entry"] += 1
-        elif previous_names is not None and entry["name"] in previous_names:
+        elif entry["name"] in previous:
             selection.registry.append(entry)
         else:
             new.append((key, entry))
@@ -150,16 +157,17 @@ def select(
     return selection
 
 
-def _share(rejected: Counter, reasons: tuple[str, ...], total: int) -> float:
-    """Return the share of ``total`` rejected for the given reasons."""
-    if not total:
-        return 0.0
-    count = sum(
-        number
-        for reason, number in rejected.items()
-        if reason.removeprefix("gave-up-") in reasons
-    )
-    return count / total
+def carry_over(
+    funnel: Funnel, previous: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Return the previous entries of repositories without a current result.
+
+    Args:
+        funnel: Funnel with every step, the ``classify`` step included.
+        previous: Entries of the registry being replaced, by name.
+    """
+    names = {package_name(key) for step in funnel.steps for key in step.unfinished}
+    return [previous[name] for name in sorted(names & previous.keys())]
 
 
 def _stage_shares(
@@ -167,22 +175,17 @@ def _stage_shares(
 ) -> list[tuple[str, float, float]]:
     """Return, per threshold, a label, the measured share and its limit."""
     steps = {step.stage: step for step in funnel.steps}
-    probed, parsed = steps["probe"], steps["sources"]
-    listed, reachable = steps["metadata"].remaining, probed.remaining
+    probe, sources = steps["probe"], steps["sources"]
+    listed = max(steps["metadata"].remaining, 1)
+    reachable = max(probe.remaining, 1)
+    not_parsed = sources.rejected["not-parsed"]
+    failed = len(sources.unfinished) - not_parsed
     return [
-        (
-            "not probed",
-            _share(probed.rejected, ("not-probed", "probe-failed"), listed),
-            settings.max_not_probed_share,
-        ),
-        (
-            "not parsed",
-            _share(parsed.rejected, ("not-parsed",), reachable),
-            settings.max_not_parsed_share,
-        ),
+        ("not probed", len(probe.unfinished) / listed, settings.max_not_probed_share),
+        ("not parsed", not_parsed / reachable, settings.max_not_parsed_share),
         (
             "failed to fetch or parse",
-            _share(parsed.rejected, _FAILED_SOURCE_REASONS, reachable),
+            failed / reachable,
             settings.max_fetch_failed_share,
         ),
     ]
@@ -191,15 +194,15 @@ def _stage_shares(
 def degradation(
     funnel: Funnel,
     selection: Selection,
-    previous_names: set[str] | None,
+    previous: dict[str, dict[str, Any]],
     settings: DiscoverySettings,
 ) -> list[str]:
     """List the reasons a run should not replace the previous registry.
 
     Args:
         funnel: Funnel with the ``metadata``, ``probe`` and ``sources`` steps.
-        selection: Selection of this run.
-        previous_names: Package names of the registry being replaced, or None.
+        selection: Selection of this run, with the carried entries.
+        previous: Entries of the registry being replaced, by name.
         settings: The ``max_*_share`` thresholds.
 
     Returns:
@@ -211,9 +214,9 @@ def degradation(
         for label, share, limit in _stage_shares(funnel, settings)
         if share > limit
     ]
-    if previous_names:
-        kept = {entry["name"] for entry in selection.registry}
-        dropped = len(previous_names - kept) / len(previous_names)
+    if previous:
+        kept = {entry["name"] for entry in selection.published}
+        dropped = len(previous.keys() - kept) / len(previous)
         if dropped > settings.max_selected_drop_share:
             problems.append(
                 f"{dropped:.1%} of the previous registry's packages would be "

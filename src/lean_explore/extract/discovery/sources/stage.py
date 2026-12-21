@@ -7,7 +7,6 @@ one another without a success.
 
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -26,6 +25,7 @@ from lean_explore.extract.discovery.storage import (
     FailureLog,
     StageOutcome,
 )
+from lean_explore.extract.discovery.workers import finished_work
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +56,10 @@ def _inspect_candidate(
 
 
 def _unparsed_candidates(
-    store: DiscoveryStore, log: FailureLog, candidates: list[Candidate]
+    store: DiscoveryStore,
+    log: FailureLog,
+    candidates: list[Candidate],
+    settings: DiscoverySettings,
 ) -> list[Candidate]:
     """Select the candidates whose current commit is due to be parsed.
 
@@ -69,7 +72,7 @@ def _unparsed_candidates(
         for candidate in candidates
         if candidate.probe.get("commit")
         and not is_current_summary(
-            cached.get(candidate.record["key"]), candidate.probe["commit"]
+            cached.get(candidate.record["key"]), candidate.probe["commit"], settings
         )
         and log.may_attempt(candidate.record["key"], candidate.probe["commit"])
     ]
@@ -82,6 +85,7 @@ def run_sources(
     work_directory: Path,
     jobs: int = 4,
     keep: bool = False,
+    limit: int | None = None,
     runner: GitRunner | None = None,
     worker_command: list[str] | None = None,
     abort_after: int = SYSTEMIC_FAILURE_STREAK,
@@ -99,9 +103,11 @@ def run_sources(
         work_directory: Directory for the temporary clones.
         jobs: Number of repositories fetched and parsed at once.
         keep: Keep the clones instead of deleting them.
+        limit: Most repositories to work on, counting only those that are due;
+            None for all.
         runner: Hardened git runner, for tests.
         worker_command: Command that starts the parse worker, for tests.
-        abort_after: Failures in a row that stop the stage.
+        abort_after: Repositories that fail in a row and so stop the stage.
         now: Time of the run; defaults to the current time.
 
     Returns:
@@ -109,20 +115,19 @@ def run_sources(
     """
     now = now or datetime.now(timezone.utc)
     log = FailureLog(store, "sources", settings, now, abort_after)
-    pending = _unparsed_candidates(store, log, candidates)
+    pending = _unparsed_candidates(store, log, candidates, settings)[:limit]
     logger.info("Parsing %d of %d candidates", len(pending), len(candidates))
     options = {"keep": keep, "runner": runner, "worker_command": worker_command}
     started = time.monotonic()
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = {
-            pool.submit(
-                _inspect_candidate, candidate, log, work_directory, settings, options
-            ): candidate
-            for candidate in pending
-        }
-        for done, future in enumerate(as_completed(futures), start=1):
-            candidate = futures.pop(future)
-            _save_summary(store, log, candidate, future.result())
+    with finished_work(
+        lambda candidate: _inspect_candidate(
+            candidate, log, work_directory, settings, options
+        ),
+        pending,
+        jobs,
+    ) as finished:
+        for done, (candidate, result) in enumerate(finished, start=1):
+            _save_summary(store, log, candidate, result)
             if done % 100 == 0:
                 elapsed = time.monotonic() - started
                 logger.info("Parsed %d of %d in %.0f s", done, len(pending), elapsed)
@@ -139,7 +144,7 @@ def _save_summary(
     key, commit = candidate.record["key"], candidate.probe["commit"]
     if isinstance(result, SourceFailure):
         logger.debug("Sources failed for %s: %s", key, result)
-        log.failed([(key, commit)], result.reason, str(result))
+        log.failed(key, commit, result.reason, str(result), result.external)
     elif result is not None:
         store.save_stage("sources", key, commit, result)
         log.succeeded()

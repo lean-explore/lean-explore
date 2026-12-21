@@ -15,7 +15,6 @@ prompt, and is refreshed when any of them changes or the verdict gets old.
 import functools
 import hashlib
 import json
-import re
 import secrets
 from dataclasses import asdict, dataclass
 from datetime import date
@@ -63,7 +62,6 @@ AREAS = (
 )
 ANSWER_KEYS = ("category", "area", "quality", "index", "reason")
 MAX_REASON_CHARACTERS = 300
-_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 
 
 @functools.cache
@@ -97,7 +95,9 @@ def _normalise_label(value: Any, allowed: tuple[str, ...], key: str) -> str:
         raise AnswerError(f"{key} must be a string")
     label = "-".join(value.strip().lower().replace("_", " ").split())
     if label not in allowed:
-        raise AnswerError(f"{key} must be one of {', '.join(allowed)}, not {value!r}")
+        raise AnswerError(
+            f"{key} must be one of {', '.join(allowed)}, not {value[:50]!r}"
+        )
     return label
 
 
@@ -116,11 +116,12 @@ def parse_answer(text: str) -> Verdict:
     Raises:
         AnswerError: If the reply is not one JSON object with valid fields.
     """
-    stripped = _FENCE.sub("", text.strip())
+    stripped = text.strip().removeprefix("```json").removeprefix("```")
     try:
-        answer = json.loads(stripped)
-    except json.JSONDecodeError as error:
-        raise AnswerError(f"the answer is not valid JSON ({error.msg})") from error
+        answer = json.loads(stripped.removesuffix("```"))
+    # Besides malformed text: a number with too many digits, or deep nesting.
+    except (ValueError, RecursionError) as error:
+        raise AnswerError(f"the answer is not valid JSON ({error})") from error
     if not isinstance(answer, dict):
         raise AnswerError("the answer must be a JSON object")
     missing = [key for key in ANSWER_KEYS if key not in answer]
@@ -296,6 +297,7 @@ async def classify_messages(
     client: ChatClient,
     model: str,
     messages: list[dict[str, str]],
+    max_answer_tokens: int,
     max_attempts: int = 3,
 ) -> tuple[Verdict, dict[str, int]]:
     """Ask for a verdict, sending malformed answers back with the error.
@@ -304,6 +306,7 @@ async def classify_messages(
         client: Chat client, such as ``OpenRouterClient``.
         model: Model identifier from the settings.
         messages: System and user messages from ``build_messages``.
+        max_answer_tokens: Most tokens one answer may take.
         max_attempts: Most answers to request.
 
     Returns:
@@ -320,7 +323,7 @@ async def classify_messages(
             model,
             conversation,
             temperature=0.0,
-            max_tokens=300,
+            max_tokens=max_answer_tokens,
             response_format={"type": "json_object"},
         )
         usage["attempts"] += 1
@@ -333,11 +336,15 @@ async def classify_messages(
             return parse_answer(answer), usage
         except AnswerError as caught:
             error = caught
+            if choices and getattr(choices[0], "finish_reason", None) == "length":
+                error = AnswerError(
+                    f"{caught}; it was cut off at {max_answer_tokens} tokens"
+                )
             conversation += [
                 {"role": "assistant", "content": answer},
                 {
                     "role": "user",
-                    "content": f"That answer is invalid: {caught}. "
+                    "content": f"That answer is invalid: {error}. "
                     "Reply with the JSON object only.",
                 },
             ]
@@ -352,8 +359,7 @@ class CostEstimate:
     system_tokens: int
     user_tokens: int
     output_tokens: int
-    standard_dollars: float
-    batch_dollars: float
+    dollars: float
 
     def as_dict(self) -> dict[str, Any]:
         """Return the estimate as a plain dictionary."""
@@ -366,8 +372,7 @@ def estimate_cost(
     """Estimate the price of one classification request per user message.
 
     Tokens are estimated from characters with ``characters_per_token``. The
-    standard price assumes the shared instructions are cached after the first
-    request; the batch price assumes no caching.
+    price assumes the shared instructions are cached after the first request.
     """
     count = len(user_messages)
     system_tokens = round(len(system_prompt()) / settings.characters_per_token)
@@ -378,20 +383,15 @@ def estimate_cost(
     prices = settings.prices
     million = 1_000_000
     cached_requests = max(count - 1, 0)
-    standard = (
+    dollars = (
         (system_tokens * min(count, 1) + user_tokens) * prices.input
         + system_tokens * cached_requests * prices.cached_input
         + output_tokens * prices.output
-    ) / million
-    batch = (
-        (system_tokens * count + user_tokens) * prices.batch_input
-        + output_tokens * prices.batch_output
     ) / million
     return CostEstimate(
         requests=count,
         system_tokens=system_tokens,
         user_tokens=user_tokens,
         output_tokens=output_tokens,
-        standard_dollars=round(standard, 4),
-        batch_dollars=round(batch, 4),
+        dollars=round(dollars, 4),
     )

@@ -26,8 +26,11 @@ _COMMAND_TIMEOUT_SECONDS = 60.0
 _NO_RESPONSE_BACKOFF_SECONDS = 5.0
 _NO_RESPONSE_ATTEMPTS = 3
 NO_RESPONSE = 0
-"""Status of a request that got no HTTP response: ``gh`` timed out, could not
-connect or is not signed in."""
+"""Status of a request that got no HTTP response: ``gh`` is missing, timed out,
+could not connect or is not signed in."""
+
+_EXTERNAL_STATUSES = frozenset({NO_RESPONSE, 401, 403, 429, 503})
+"""Statuses that concern the connection, the account or the service."""
 
 
 class GithubError(RuntimeError):
@@ -37,6 +40,11 @@ class GithubError(RuntimeError):
         """Store the HTTP status with the message."""
         super().__init__(f"GitHub returned {status}: {message}")
         self.status = status
+
+    @property
+    def external(self) -> bool:
+        """Whether the cause cannot be the repository that was asked about."""
+        return self.status in _EXTERNAL_STATUSES
 
 
 @dataclass
@@ -117,8 +125,8 @@ class GithubClient:
         """Run one ``gh api`` command and parse what it printed.
 
         Raises:
-            GithubError: With status ``NO_RESPONSE`` if the command times out
-                or prints no HTTP response.
+            GithubError: With status ``NO_RESPONSE`` if the command cannot be
+                started, times out or prints no HTTP response.
         """
         with self._count_lock:
             self.request_count += 1
@@ -129,6 +137,7 @@ class GithubClient:
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
                 check=False,
                 timeout=self.timeout_seconds,
             )
@@ -136,6 +145,8 @@ class GithubClient:
             raise GithubError(
                 NO_RESPONSE, f"gh timed out after {self.timeout_seconds:.0f} s"
             ) from error
+        except OSError as error:
+            raise GithubError(NO_RESPONSE, f"gh did not start: {error}") from error
         if not completed.stdout.startswith("HTTP/"):
             message = completed.stderr.strip()[:300] or "no output from gh"
             raise GithubError(NO_RESPONSE, message)
@@ -218,23 +229,14 @@ class GithubClient:
             arguments += ["-f", f"{name}={value}"]
         return self.request(arguments)
 
-    def graphql(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
-        """Run a GraphQL query and return its ``data``, ignoring partial errors.
-
-        Raises:
-            GithubError: If the response carries errors and no data, or stays
-                rate limited.
-        """
-        return self.graphql_with_errors(query, variables)[0]
-
-    def graphql_with_errors(
+    def graphql(
         self, query: str, variables: dict[str, Any]
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Run a GraphQL query and return its ``data`` and its ``errors``.
 
         An error about a single node, such as a deleted repository, leaves
-        that node null; the caller reads the error's ``type`` and ``path`` to
-        tell why.
+        that node or a field of it null; the caller reads the error's ``type``
+        and ``path`` to tell why.
 
         Raises:
             GithubError: If the response carries errors and no data, or stays

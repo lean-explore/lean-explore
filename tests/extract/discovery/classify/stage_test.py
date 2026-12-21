@@ -1,7 +1,10 @@
 """Tests for the classification stage: isolation of failures and cached verdicts."""
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
+import httpx
+import openai
 import pytest
 
 from lean_explore.extract.discovery.classify import (
@@ -13,7 +16,11 @@ from lean_explore.extract.discovery.classify import (
 )
 from lean_explore.extract.discovery.selection import evaluate
 from lean_explore.extract.discovery.settings import DiscoverySettings
-from lean_explore.extract.discovery.storage import DiscoveryStore
+from lean_explore.extract.discovery.storage import (
+    UNUSABLE_ANSWER_STREAK,
+    DiscoveryStore,
+    StageError,
+)
 from tests.extract.discovery.helpers import (
     FakeChat,
     commit_id,
@@ -100,6 +107,64 @@ class TestClassify:
         assert len(chat.requests) == 2 * 3, "two runs of three answers each"
         assert store.failures("classifications")["o/r000"].attempts == 2
 
+    async def test_a_model_that_never_answers_validly_is_paid_little(self, tmp_path):
+        """A handful of invalid answers in a row stops the run, which fails."""
+        store, prompts = _classified_store(tmp_path, 200)
+        chat = FakeChat({prompt.key: "" for prompt in prompts})
+        outcome = await classify_prompts(
+            store, prompts, SETTINGS, chat, concurrency=2, now=NOW
+        )
+        assert outcome.aborted and outcome.failed == outcome.attempted
+        # Three answers for each of five repositories, and one still in flight.
+        assert len(chat.requests) <= 3 * (UNUSABLE_ANSWER_STREAK + 1)
+        with pytest.raises(StageError, match="unusable"):
+            outcome.check("classify", SETTINGS)
+
+    @pytest.mark.parametrize(
+        "change", [{"model": "another-model"}, {"max_answer_tokens": 4000}]
+    )
+    async def test_corrected_settings_are_tried_at_once(self, tmp_path, change):
+        """After invalid answers, another model or answer limit waits for nothing."""
+        store, prompts = _classified_store(tmp_path, 4)
+        bad = FakeChat({prompt.key: "" for prompt in prompts})
+        await classify_prompts(store, prompts, SETTINGS, bad, now=NOW)
+        same = await classify_prompts(store, prompts, SETTINGS, FakeChat(), now=NOW)
+        assert same.attempted == 0, "nothing changed, so the backoff holds"
+        corrected = replace(SETTINGS, **change)
+        prompts = build_prompts(evaluate(store, corrected)[1], corrected, TODAY)
+        outcome = await classify_prompts(store, prompts, corrected, FakeChat(), now=NOW)
+        assert (outcome.attempted, outcome.failed) == (4, 0)
+
+    async def test_a_higher_answer_limit_keeps_the_verdicts(self, tmp_path):
+        """A verdict does not depend on the limit, so none is paid for again."""
+        store, prompts = _classified_store(tmp_path, 3)
+        await classify_prompts(store, prompts, SETTINGS, FakeChat(), now=NOW)
+        higher = replace(SETTINGS, max_answer_tokens=4000)
+        prompts = build_prompts(evaluate(store, higher)[1], higher, TODAY)
+        again = await classify_prompts(store, prompts, higher, FakeChat(), now=NOW)
+        assert again.attempted == 0
+
+    async def test_limit_counts_only_what_is_due(self, tmp_path):
+        """Each run with a limit goes on where the last one stopped."""
+        store, prompts = _classified_store(tmp_path, 5)
+        sent = []
+        for _ in range(4):
+            chat = FakeChat()
+            await classify_prompts(store, prompts, SETTINGS, chat, limit=2, now=NOW)
+            sent.append(len(chat.requests))
+        assert sent == [2, 2, 1, 0]
+
+    async def test_account_refusals_are_not_held_against_repositories(self, tmp_path):
+        """Without credit nothing is recorded, however few repositories are due."""
+        store, prompts = _classified_store(tmp_path, 2)
+        response = httpx.Response(402, request=httpx.Request("POST", "https://x"))
+        refusal = openai.APIStatusError("no credit", response=response, body=None)
+        chat = FakeChat({prompt.key: refusal for prompt in prompts})
+        outcome = await classify_prompts(store, prompts, SETTINGS, chat, now=NOW)
+        with pytest.raises(StageError):
+            outcome.check("classify", SETTINGS)
+        assert store.failures("classifications") == {}
+
     async def test_streak_of_failures_stops_requests(self, tmp_path):
         """When the service refuses everything, the stage stops asking."""
         store, prompts = _classified_store(tmp_path, 100)
@@ -137,7 +202,7 @@ def test_refresh_is_spread_over_days():
 def test_is_current():
     """Verdicts expire with a new fingerprint or with age."""
     settings = DiscoverySettings(reclassify_after_days=30, reclassify_spread_days=0)
-    prompt = Prompt("a/b", "stable", "volatile", "f1", "c1")
+    prompt = Prompt("a/b", "stable", "volatile", "f1", "c1", 300)
     fresh = ("f1", {"classified_at": "2026-12-10T00:00:00+00:00"})
     stale = ("f1", {"classified_at": "2026-10-01T00:00:00+00:00"})
     assert is_current(fresh, prompt, settings, NOW)

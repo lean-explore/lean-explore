@@ -11,16 +11,26 @@ import json
 import re
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
 
 from lean_explore.extract.discovery import __main__ as cli
-from lean_explore.extract.discovery.__main__ import main, resolve_pushed_since
-from lean_explore.extract.discovery.github import GithubClient
+from lean_explore.extract.discovery.__main__ import (
+    main,
+    next_listing_date,
+    resolve_pushed_since,
+)
+from lean_explore.extract.discovery.github import (
+    GithubClient,
+    listing,
+    search_planner,
+)
 from lean_explore.extract.discovery.sources import GitRunner, run_sources
 from lean_explore.extract.discovery.storage import DiscoveryStore
+from lean_explore.extract.lock import discovery_lock
 from tests.extract.discovery.helpers import FakeChat, fake_worker, serve
 
 _CREATED = re.compile(r"created:(\S+)\.\.(\S+)")
@@ -40,6 +50,23 @@ PUSHED_AT = "2026-12-01T00:00:00Z"
 def test_resolve_pushed_since(full, pushed_since, last, expected):
     """A listing after an earlier one overlaps it by one day."""
     assert resolve_pushed_since(full, pushed_since, last) == expected
+
+
+@pytest.mark.parametrize(
+    ("since", "last", "expected"),
+    [
+        (None, None, "2026-12-20"),
+        (None, "2026-12-10", "2026-12-20"),
+        ("2026-12-09", "2026-12-10", "2026-12-20"),
+        ("2026-12-01", "2026-12-10", "2026-12-20"),
+        ("2026-12-10", "2026-12-10", "2026-12-10"),
+        ("2026-12-19", "2026-12-10", "2026-12-10"),
+        ("2026-12-19", None, None),
+    ],
+)
+def test_next_listing_date(since, last, expected):
+    """The date moves only when the listing leaves no unlisted days behind."""
+    assert next_listing_date(since, last, "2026-12-20") == expected
 
 
 @dataclass(frozen=True)
@@ -85,22 +112,23 @@ class FakeGithub:
         return {
             "full_name": name,
             "node_id": f"node:{name}",
-            "html_url": f"https://github.com/{name}",
             "clone_url": f"https://github.com/{name}.git",
             "description": "A test repository",
             "stargazers_count": 3,
-            "license": {"spdx_id": licence, "key": "x"} if licence else None,
-            "created_at": CREATED_AT,
+            "license": {"spdx_id": licence} if licence else None,
+            "created_at": self.repositories[name].get("created", CREATED_AT),
             "pushed_at": PUSHED_AT,
             "size": 100,
-            "default_branch": "main",
             "topics": ["lean4"],
         }
 
     def _search(self, fields: dict[str, str]) -> dict:
         start, end = _CREATED.search(fields["q"]).groups()
-        inside = start <= CREATED_AT <= end
-        items = [self._item(name) for name in self.repositories] if inside else []
+        items = [
+            item
+            for item in map(self._item, self.repositories)
+            if start <= item["created_at"] <= end
+        ]
         return {"total_count": len(items), "incomplete_results": False, "items": items}
 
     def _node(self, node_id: str) -> dict:
@@ -261,14 +289,15 @@ def test_outage_fails_the_stages_and_keeps_the_registry(world):
     assert all(pushed == PUSHED_AT for pushed, _ in probes.values())
     assert not any(record.get("missing") for _, record in probes.values())
     store.close()
-    assert probe.exit_code == 0, "two failures are recorded, not a failed stage"
+    assert probe.exit_code == 1 and "probe failed for 2 of 2" in probe.output
 
     report = _invoke(state, "report")
     assert report.exit_code != 0
     assert "previous registry was kept" in report.output
     assert (state / "report" / "registry.json").read_text(encoding="utf-8") == registry
     forced = _invoke(state, "report", "--allow-degraded")
-    assert forced.exit_code == 0 and _packages(state) == []
+    assert forced.exit_code == 0, "a person may accept a degraded run"
+    assert (state / "report" / "registry.json").read_text(encoding="utf-8") == registry
 
 
 def test_list_options_are_validated(world):
@@ -295,6 +324,98 @@ def test_list_runs_full_then_incremental(world, monkeypatch):
     queries.clear()
     assert _invoke(world.state, "list").exit_code == 0
     assert queries and all(re.search(r"pushed:>=\d{4}-\d\d-\d\d", q) for q in queries)
+
+
+def test_pushed_since_does_not_skip_a_period(world):
+    """After a listing of recent pushes only, the next one still covers the gap."""
+    store = DiscoveryStore(world.state / "discovery.sqlite")
+    store.set_state("last_listing_date", "2026-01-10")
+    assert _invoke(world.state, "list", "--pushed-since", "2026-06-01").exit_code == 0
+    assert store.get_state("last_listing_date") == "2026-01-10"
+    assert _invoke(world.state, "list", "--pushed-since", "2026-01-09").exit_code == 0
+    assert store.get_state("last_listing_date") > "2026-06-01"
+    store.close()
+
+
+def test_interrupted_listing_resumes_with_the_same_queries(world, monkeypatch):
+    """A rerun at a later second asks only for what the first run did not get."""
+    clock = [datetime(2026, 12, 20, 23, 59, 50, tzinfo=timezone.utc)]
+    monkeypatch.setattr(cli, "_now", lambda: clock[0])
+    queries = []
+    original = world._search
+
+    def search(fields):
+        queries.append((fields["q"], fields["page"]))
+        if len(queries) == 3:
+            raise KeyboardInterrupt
+        return original(fields)
+
+    monkeypatch.setattr(world, "_search", search)
+    monkeypatch.setattr(
+        listing,
+        "plan_partitions",
+        functools.partial(search_planner.plan_partitions, cap=2),
+    )
+    world.repositories["Owner/Good"]["created"] = "2024-01-01T00:00:00Z"
+    assert _invoke(world.state, "list").exit_code != 0
+    clock[0] += timedelta(minutes=5)
+    assert _invoke(world.state, "list").exit_code == 0
+    assert len(queries) == len(set(queries)) + 1, "only the interrupted query repeats"
+    store = DiscoveryStore(world.state / "discovery.sqlite")
+    assert store.get_state("last_listing_date") == "2026-12-20", "when it began"
+    assert store.repository_count() == 3
+    store.close()
+
+
+@pytest.mark.parametrize("command", ["list", "probe", "sources", "classify", "report"])
+def test_two_commands_never_share_a_state_directory(world, command):
+    """While one command runs, every other one refuses to start."""
+    with discovery_lock(world.state):
+        result = _invoke(world.state, command)
+    assert result.exit_code == 1
+    assert "Another discovery command is using" in result.output
+    assert world.commands == 0 and world.chat.requests == []
+
+
+def _reach(world, *commands: str) -> None:
+    for command in commands:
+        assert _invoke(world.state, command).exit_code == 0
+
+
+def test_failed_sources_and_classify_exit_with_an_error(world, monkeypatch, tmp_path):
+    """A stage in which nothing succeeded stops the daily job."""
+    _reach(world, "list", "probe")
+    working = cli.run_sources
+    nowhere = RedirectedRunner(
+        timeout_seconds=60,
+        allow_file_protocol=True,
+        base=(tmp_path / "nowhere").as_uri() + "/",
+    )
+    monkeypatch.setattr(
+        cli, "run_sources", functools.partial(run_sources, runner=nowhere)
+    )
+    failed = _invoke(world.state, "sources")
+    assert failed.exit_code == 1 and "sources failed for 2 of 2" in failed.output
+    monkeypatch.setattr(cli, "run_sources", working)
+    _reach(world, "sources")
+    world.chat.failing = {"Owner/Good": "not JSON"}
+    failed = _invoke(world.state, "classify")
+    assert failed.exit_code == 1 and "classify failed for 1 of 1" in failed.output
+
+
+def test_limit_advances_through_the_repositories(world):
+    """Repeating a command with a limit works off everything that is due."""
+    _reach(world, "list", "probe")
+    for expected in (1, 2, 2):
+        assert _invoke(world.state, "sources", "--limit", "1").exit_code == 0
+        store = DiscoveryStore(world.state / "discovery.sqlite")
+        assert len(store.stage("sources")) == expected
+        store.close()
+    assert _invoke(world.state, "classify", "--limit", "0").exit_code == 0
+    assert world.chat.requests == []
+    assert _invoke(world.state, "classify", "--limit", "1").exit_code == 0
+    assert len(world.chat.requests) == 1
+    assert _invoke(world.state, "classify", "--concurrency", "0").exit_code == 2
 
 
 def test_classify_requires_a_key(world, monkeypatch):

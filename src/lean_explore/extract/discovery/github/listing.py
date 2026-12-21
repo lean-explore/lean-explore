@@ -11,13 +11,19 @@ totals GitHub counted, within ``listing_tolerance``; otherwise the run fails
 with ``ListingError`` and keeps what it saved. Only a complete full listing may
 count a repository as missed, and a repository is dropped from the cache after
 two such listings in a row missed it.
+
+An interrupted listing resumes: the time it covers up to is stored with its
+run identifier, so that a rerun asks the same queries and finds their pages in
+the cache.
 """
 
 import calendar
+import json
 import logging
 import math
 import time
 from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from datetime import date
 from typing import Any
 
@@ -25,6 +31,7 @@ from lean_explore.extract.discovery.github.client import GithubClient
 from lean_explore.extract.discovery.github.search_planner import (
     SEARCH_RESULT_CAP,
     build_query,
+    format_timestamp,
     plan_partitions,
 )
 from lean_explore.extract.discovery.sanitise import (
@@ -40,18 +47,60 @@ logger = logging.getLogger(__name__)
 PAGE_SIZE = 100
 _INCOMPLETE_ATTEMPTS = 4
 _INCOMPLETE_BACKOFF_SECONDS = 20.0
+_LISTING_KEY = "unfinished_listing"
+_RESUME_SECONDS = 24 * 3600
+"""Age after which the pages of an interrupted listing are not used again."""
 
 
 class ListingError(RuntimeError):
     """A listing that GitHub did not answer in full."""
 
 
-def normalise_repository(item: dict[str, Any], listed_at: str) -> dict[str, Any]:
+@dataclass(frozen=True)
+class ListingRun:
+    """One listing, from its first request until it is complete.
+
+    Attributes:
+        run: Identifier under which its search pages are cached.
+        pushed_since: Push date that bounds it, or None for a full listing.
+        end: Unix time up to which it covers creation dates.
+    """
+
+    run: str
+    pushed_since: str | None
+    end: int
+
+
+def _unfinished_listing(store: DiscoveryStore) -> ListingRun | None:
+    """Return the listing that was started last if it did not complete."""
+    stored = store.get_state(_LISTING_KEY)
+    return ListingRun(**json.loads(stored)) if stored else None
+
+
+def open_listing(
+    store: DiscoveryStore, pushed_since: str | None, now: float
+) -> ListingRun:
+    """Return the interrupted listing to resume, or a new one.
+
+    An interrupted listing is resumed when it asked for the same repositories
+    and is less than a day old.
+    """
+    unfinished = _unfinished_listing(store)
+    if (
+        unfinished
+        and unfinished.pushed_since == pushed_since
+        and now - unfinished.end < _RESUME_SECONDS
+    ):
+        return unfinished
+    kind = "incremental" if pushed_since else "full"
+    return ListingRun(f"{kind}-{format_timestamp(int(now))}", pushed_since, int(now))
+
+
+def normalise_repository(item: dict[str, Any]) -> dict[str, Any]:
     """Keep the fields of a search result that later stages use.
 
     Args:
         item: One entry of ``items`` in a repository search response.
-        listed_at: Timestamp of the listing run.
 
     Returns:
         A flat record keyed by the lowercase ``owner/name``.
@@ -61,24 +110,18 @@ def normalise_repository(item: dict[str, Any], listed_at: str) -> dict[str, Any]
         "key": item["full_name"].lower(),
         "full_name": item["full_name"],
         "node_id": item["node_id"],
-        "url": item["html_url"],
         "clone_url": item["clone_url"],
         "description": clean_line(item.get("description"), MAX_DESCRIPTION_CHARACTERS),
-        "homepage": clean_line(item.get("homepage"), MAX_DESCRIPTION_CHARACTERS),
         "topics": clean_topics(item.get("topics")),
         "stars": item.get("stargazers_count", 0),
         "forks": item.get("forks_count", 0),
         "licence": licence.get("spdx_id"),
-        "licence_key": licence.get("key"),
         "created_at": item.get("created_at"),
         "pushed_at": item.get("pushed_at"),
         "size_kilobytes": item.get("size", 0),
-        "default_branch": item.get("default_branch"),
         "archived": bool(item.get("archived")),
         "fork": bool(item.get("fork")),
         "mirror_url": item.get("mirror_url"),
-        "is_template": bool(item.get("is_template")),
-        "listed_at": listed_at,
     }
 
 
@@ -139,15 +182,13 @@ def _day_start(day: str) -> int:
     return calendar.timegm(date.fromisoformat(day).timetuple())
 
 
-def _list_partition(
-    pager: SearchPager, query: str, total: int, listed_at: str
-) -> list[dict[str, Any]]:
+def _list_partition(pager: SearchPager, query: str, total: int) -> list[dict[str, Any]]:
     """Fetch every page of one partition as records, one per repository."""
     pages = math.ceil(min(total, SEARCH_RESULT_CAP) / PAGE_SIZE)
     records = {}
     for number in range(1, pages + 1):
         for item in pager.page(query, number).get("items") or []:
-            records[item["node_id"]] = normalise_repository(item, listed_at)
+            records[item["node_id"]] = normalise_repository(item)
     return list(records.values())
 
 
@@ -197,10 +238,12 @@ def list_repositories(
         client: GitHub client.
         store: Discovery cache.
         settings: Discovery settings.
-        run: Run identifier; search pages are cached under it.
+        run: Run identifier; search pages are cached under it. A run that was
+            interrupted resumes when it is given the same identifier.
         pushed_since: ISO date for an incremental listing, or None for a full
             one.
-        now: Current Unix time, for tests.
+        now: Unix time up to which a new run covers creation dates; defaults
+            to the current time. A resumed run keeps the time it started with.
         sleep: Function that waits a number of seconds.
 
     Returns:
@@ -211,25 +254,29 @@ def list_repositories(
             saved, the cached pages are kept so that a rerun resumes, and no
             repository is counted as missed.
     """
-    current = int(now if now is not None else time.time())
+    listing = _unfinished_listing(store)
+    if listing is None or listing.run != run:
+        end = int(now if now is not None else time.time())
+        listing = ListingRun(run, pushed_since, end)
+        store.set_state(_LISTING_KEY, json.dumps(asdict(listing)))
     base_query = settings.search_query
     if pushed_since:
         base_query = f"{base_query} pushed:>={pushed_since}"
     store.drop_search_pages(keep_run=run)
     pager = SearchPager(client, store, run, sleep)
     plan = plan_partitions(
-        base_query, _day_start(settings.earliest_creation), current, pager.count
+        base_query, _day_start(settings.earliest_creation), listing.end, pager.count
     )
     logger.info("Planned %d partitions for %r", len(plan), base_query)
-    listed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(current))
     saved = expected = 0
     for partition, total in plan:
         query = build_query(base_query, partition)
-        records = _list_partition(pager, query, total, listed_at)
+        records = _list_partition(pager, query, total)
         saved += store.save_repositories(records, run)
         expected += min(total, SEARCH_RESULT_CAP)
     _require_complete_listing(store, settings, saved, expected, not pushed_since)
     store.drop_search_pages()
+    store.clear_state(_LISTING_KEY)
     if not pushed_since:
         forgotten = store.forget_unseen(run)
         logger.info("Dropped %d repositories that are gone from search", forgotten)

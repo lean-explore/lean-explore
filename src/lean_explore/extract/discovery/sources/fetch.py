@@ -17,6 +17,7 @@ filters, links, case collisions) decides what lands on disk or where.
 """
 
 import contextlib
+import errno
 import os
 import shutil
 from collections.abc import Iterable, Iterator
@@ -39,12 +40,15 @@ SHA256_LENGTH = 64
 """Length of a commit identifier in git's SHA-256 object format."""
 
 REGULAR_FILE_MODES = frozenset({"100644", "100755"})
-SYMBOLIC_LINK_MODE = "120000"
 REPOSITORY_DIRECTORY = "repository"
 SOURCES_DIRECTORY = "sources"
 _MAX_PATH_CHARACTERS = 1000
 _MAX_NAME_BYTES = 255
 _READ_BYTES = 1 << 16
+_PATH_ERRORS = frozenset(
+    {errno.EEXIST, errno.ENOTDIR, errno.EISDIR, errno.ENAMETOOLONG, errno.EILSEQ}
+)
+"""Errors that a listed path causes by itself, on any machine in good order."""
 
 
 class LimitExceeded(RuntimeError):
@@ -283,14 +287,11 @@ def blob_sizes(
 
 def check_sizes(
     blobs: list[TreeEntry], sizes: dict[str, int], max_file: int, max_total: int
-) -> int:
+) -> None:
     """Check the listed files against the size limits before any is written.
 
     A blob listed under several paths counts once per path, since each path
     becomes a file.
-
-    Returns:
-        The total size of the files in bytes.
 
     Raises:
         LimitExceeded: If one file exceeds ``max_file`` bytes or all together
@@ -308,7 +309,6 @@ def check_sizes(
             raise LimitExceeded(
                 "sources-too-large", f"the Lean files exceed {max_total} bytes"
             )
-    return total
 
 
 def _read_blob(stream: IO[bytes], sizes: dict[str, int]) -> tuple[str, bytes]:
@@ -335,15 +335,21 @@ def _write_new_file(path: Path, content: bytes) -> bool:
     """Write a regular file that must not exist yet, following no link.
 
     Returns:
-        False when the file cannot be created, for example because a path
-        that differs only in case is already there.
+        False when the path cannot be created, for example because one that
+        differs only in case is already there.
+
+    Raises:
+        OSError: If the file cannot be written for another reason, such as a
+            full disk.
     """
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(path, flags, 0o600)
-    except OSError:
-        return False
+    except OSError as error:
+        if error.errno in _PATH_ERRORS:
+            return False
+        raise
     with os.fdopen(descriptor, "wb") as output:
         output.write(content)
     return True
@@ -370,6 +376,7 @@ def write_blobs(
 
     Raises:
         FetchError: If git fails or returns something else than was listed.
+        OSError: If a file cannot be written for a reason other than its path.
     """
     paths_by_object: dict[str, list[str]] = {}
     for blob in blobs:
