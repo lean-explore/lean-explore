@@ -1,54 +1,70 @@
 """Describe what lacks a description, within limits, and remember failures.
 
-A scheduled run must not spend without bound, and must not ask for the same
-description for ever. Three things keep it from that:
+A scheduled run must not spend without bound, must not throw away a
+description it cannot replace, and must not ask for the same one for ever.
+Four things keep it from that:
 
 - two limits on how many declarations may be sent to the model, one for a
   run and one for the runs of the last days together, both checked before
   the first request and before an update clears any description;
-- a count, kept in the working database, of the runs that asked for each
-  declaration's description without getting one; a declaration at the limit
-  is left out of later runs until its source changes or a person asks again;
-- an outcome that says how many declarations were asked for and how many
-  the model has been given up on, which the version's manifest records.
+- a check that an update clears no description while the settings let none
+  be made;
+- a count of the runs in which the model was asked for a declaration's
+  description and gave none; a declaration at the limit is left out of later
+  runs until its source changes or a person asks again;
+- an outcome that says how many declarations were asked for, how many the
+  model has been given up on and why it failed, for the version's manifest.
+
+What was sent and what failed is kept in the working database, beside the
+descriptions it is about, so neither can be lost without the other.
 
 A model that answers nothing does not stop the run: the declarations are up
 to date either way, and whether a version with that many declarations
-undescribed is made is decided afterwards (see ``build``).
+undescribed is made is decided afterwards (see ``run``).
 """
 
 import hashlib
 import logging
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Collection, Sequence
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
-from lean_explore.extract.daily.builder.state import BuildState, generated_since
 from lean_explore.extract.daily.settings import InformalizeOptions
 from lean_explore.extract.informalize.pipeline import (
     InformalizationBudgetError,
     informalize_declarations,
 )
+from lean_explore.extract.update import UpdateSummary
 from lean_explore.util.text_generation import TextGenerator
 
 logger = logging.getLogger(__name__)
 
-_CREATE = (
+_CREATE_ATTEMPTS = (
     "CREATE TABLE IF NOT EXISTS description_attempts ("
     "name TEXT PRIMARY KEY, source_hash TEXT NOT NULL, attempts INTEGER NOT NULL)"
+)
+_CREATE_REQUESTS = (
+    "CREATE TABLE IF NOT EXISTS description_requests ("
+    "id INTEGER PRIMARY KEY, day TEXT NOT NULL, sent INTEGER NOT NULL)"
 )
 _UNDESCRIBED = (
     "SELECT name, source_text FROM declarations WHERE informalization IS NULL"
 )
-_UNDESCRIBED_COUNT = "SELECT count(*) FROM declarations WHERE informalization IS NULL"
 _UPSERT = (
     "INSERT INTO description_attempts (name, source_hash, attempts) "
     "VALUES (:name, :source_hash, :attempts) ON CONFLICT (name) DO UPDATE "
     "SET source_hash = excluded.source_hash, attempts = excluded.attempts"
 )
+
+Database = AsyncConnection | AsyncSession
+"""What a query is run on: a connection, or an update's open transaction."""
+
+
+class DescriptionsDisabledError(RuntimeError):
+    """An update would clear descriptions that the settings let nobody make."""
 
 
 @dataclass(frozen=True)
@@ -66,8 +82,42 @@ class Described:
     failure: str | None = None
 
 
-def allowed_now(
-    options: InformalizeOptions, state: BuildState, today: date
+@dataclass
+class _Requests:
+    """The requests of one run, and which declarations they were about."""
+
+    count: int = 0
+    answered: int = 0
+    asked: set[str] = field(default_factory=set)
+    in_answered: set[str] = field(default_factory=set)
+
+    def add(self, names: Sequence[str], answered: bool) -> None:
+        """Record a request that was sent."""
+        self.count += 1
+        self.asked.update(names)
+        if answered:
+            self.answered += 1
+            self.in_answered.update(names)
+
+    def attempted(self) -> set[str]:
+        """Return the declarations that this run counts as an attempt for.
+
+        A request without an answer says something about its declarations
+        only while the model answers others. When most requests fail it is
+        the provider that failed, and only those it answered count.
+        """
+        return self.asked if self.answered * 2 >= self.count else self.in_answered
+
+
+async def prepare_records(engine: AsyncEngine) -> None:
+    """Create the tables that this module keeps, if they do not exist."""
+    async with engine.begin() as connection:
+        await connection.execute(text(_CREATE_ATTEMPTS))
+        await connection.execute(text(_CREATE_REQUESTS))
+
+
+async def allowed_now(
+    database: Database, options: InformalizeOptions, today: date
 ) -> int | None:
     """Return how many declarations this run may still send, or None for any."""
     limits = []
@@ -75,40 +125,48 @@ def allowed_now(
         limits.append(options.max_generated)
     if options.max_generated_in_window is not None:
         first_day = today - timedelta(days=options.window_days - 1)
-        used = generated_since(state, first_day)
-        limits.append(max(options.max_generated_in_window - used, 0))
+        used = await database.execute(
+            text(
+                "SELECT coalesce(sum(sent), 0) FROM description_requests "
+                "WHERE day >= :first_day"
+            ),
+            {"first_day": first_day.isoformat()},
+        )
+        limits.append(max(options.max_generated_in_window - used.scalar_one(), 0))
     return min(limits) if limits else None
 
 
-async def _waiting(engine: AsyncEngine) -> dict[str, str]:
+async def _waiting(database: Database) -> dict[str, str]:
     """Return a digest of the source of each declaration without a description."""
-    async with engine.connect() as connection:
-        await connection.execute(text(_CREATE))
-        await connection.commit()
-        rows = await connection.execute(text(_UNDESCRIBED))
-        return {
-            name: hashlib.sha256((source or "").encode()).hexdigest()[:16]
-            for name, source in rows
-        }
+    rows = await database.execute(text(_UNDESCRIBED))
+    return {
+        name: hashlib.sha256((source or "").encode()).hexdigest()[:16]
+        for name, source in rows
+    }
 
 
-async def _attempts(engine: AsyncEngine) -> dict[str, tuple[str, int]]:
-    async with engine.connect() as connection:
-        rows = await connection.execute(
-            text("SELECT name, source_hash, attempts FROM description_attempts")
-        )
-        return {name: (source_hash, attempts) for name, source_hash, attempts in rows}
+async def _attempts(database: Database) -> dict[str, tuple[str, int]]:
+    rows = await database.execute(
+        text("SELECT name, source_hash, attempts FROM description_attempts")
+    )
+    return {name: (source_hash, attempts) for name, source_hash, attempts in rows}
 
 
-async def exhausted(engine: AsyncEngine, max_attempts: int) -> set[str]:
+async def exhausted(
+    database: Database, waiting: dict[str, str], max_attempts: int
+) -> set[str]:
     """Return the declarations whose description was asked for too often.
 
     A declaration whose source changed since is asked for again.
+
+    Args:
+        database: Where the attempts are recorded.
+        waiting: Source digest of each declaration without a description.
+        max_attempts: How many attempts are too many.
     """
-    waiting, attempts = await _waiting(engine), await _attempts(engine)
     return {
         name
-        for name, (source_hash, made) in attempts.items()
+        for name, (source_hash, made) in (await _attempts(database)).items()
         if made >= max_attempts and waiting.get(name) == source_hash
     }
 
@@ -116,23 +174,42 @@ async def exhausted(engine: AsyncEngine, max_attempts: int) -> set[str]:
 async def reset_attempts(engine: AsyncEngine) -> None:
     """Forget every failed attempt, so each declaration is asked for again."""
     async with engine.begin() as connection:
-        await connection.execute(text(_CREATE))
         await connection.execute(text("DELETE FROM description_attempts"))
 
 
-async def _record_attempts(engine: AsyncEngine, asked: dict[str, str]) -> None:
-    """Count an attempt for what was asked for and is still not described."""
-    waiting, attempts = await _waiting(engine), await _attempts(engine)
-    rows = []
-    for name, source_hash in asked.items():
-        if name in waiting:
-            recorded, made = attempts.get(name, (source_hash, 0))
-            made = made if recorded == source_hash else 0
-            rows.append(
-                {"name": name, "source_hash": source_hash, "attempts": made + 1}
-            )
-    gone = [{"name": name} for name in attempts if name not in waiting]
+async def _start_requests(engine: AsyncEngine, today: date, count: int) -> int:
+    """Count declarations as sent before the first request.
+
+    Returns:
+        The number of the record, to correct once the run is over.
+    """
     async with engine.begin() as connection:
+        await connection.execute(
+            text("INSERT INTO description_requests (day, sent) VALUES (:day, :sent)"),
+            {"day": today.isoformat(), "sent": count},
+        )
+        number = await connection.execute(text("SELECT last_insert_rowid()"))
+        return number.scalar_one()
+
+
+async def _finish_requests(
+    engine: AsyncEngine, number: int, sent: int, attempted: dict[str, str]
+) -> None:
+    """Correct the count of a run, and count an attempt for what it did not get."""
+    async with engine.begin() as connection:
+        await connection.execute(
+            text("UPDATE description_requests SET sent = :sent WHERE id = :id"),
+            {"sent": sent, "id": number},
+        )
+        waiting, attempts = await _waiting(connection), await _attempts(connection)
+        rows = []
+        for name in attempted.keys() & waiting.keys():
+            recorded, made = attempts.get(name, ("", 0))
+            made = made if recorded == attempted[name] else 0
+            rows.append(
+                {"name": name, "source_hash": attempted[name], "attempts": made + 1}
+            )
+        gone = [{"name": name} for name in attempts if name not in waiting]
         if rows:
             await connection.execute(text(_UPSERT), rows)
         if gone:
@@ -142,62 +219,46 @@ async def _record_attempts(engine: AsyncEngine, asked: dict[str, str]) -> None:
 
 
 def limit_check(
-    allowed: int | None, given_up: int
-) -> Callable[[AsyncSession], Awaitable[None]]:
-    """Return a check of the limit to run inside the update's transaction.
+    options: InformalizeOptions, today: date
+) -> Callable[[AsyncSession, UpdateSummary], Awaitable[None]]:
+    """Return a check of the limits to run inside the update's transaction.
 
     An update clears the descriptions whose inputs changed. Raising here,
     before it commits, keeps them when more would need describing than the
-    run may send, so the index does not lose descriptions it cannot replace.
+    run may send, or when none may be made at all, so the index does not lose
+    descriptions it cannot replace.
 
     Args:
-        allowed: How many declarations the run may send, or None for any.
-        given_up: Declarations without a description that will not be sent.
+        options: Informalization options.
+        today: The day the run counts for.
     """
 
-    async def check(session: AsyncSession) -> None:
-        if allowed is None:
+    async def check(session: AsyncSession, summary: UpdateSummary) -> None:
+        if not options.enabled:
+            if summary.stale:
+                raise DescriptionsDisabledError(
+                    f"The update would clear {summary.stale} descriptions, and "
+                    "informalize.enabled is false, so they would not be made "
+                    "again; nothing was changed"
+                )
             return
-        waiting = (await session.execute(text(_UNDESCRIBED_COUNT))).scalar_one()
-        if waiting - given_up > allowed:
-            raise InformalizationBudgetError(waiting - given_up, allowed)
+        allowed = await allowed_now(session, options, today)
+        waiting = await _waiting(session)
+        given_up = await exhausted(session, waiting, options.max_attempts)
+        if allowed is not None and len(waiting) - len(given_up) > allowed:
+            raise InformalizationBudgetError(len(waiting) - len(given_up), allowed)
 
     return check
 
 
-async def describe(
+async def _ask(
     engine: AsyncEngine,
     options: InformalizeOptions,
-    allowed: int | None,
     generator: TextGenerator | None,
-    record_sent: Callable[[int], None],
-) -> Described:
-    """Describe the declarations that have no description, within the limit.
-
-    Args:
-        engine: Engine of the working database.
-        options: Informalization options.
-        allowed: How many declarations may be sent, or None for any.
-        generator: Model to send requests to in place of the configured one.
-        record_sent: Called with the number about to be sent, before the
-            first request, so that a run that dies has still been counted.
-
-    Returns:
-        What was sent and what was left out.
-
-    Raises:
-        InformalizationBudgetError: If more declarations need a description
-            than ``allowed``; nothing was sent.
-    """
-    skipped = await exhausted(engine, options.max_attempts)
-    waiting = await _waiting(engine)
-    asked = {name: digest for name, digest in waiting.items() if name not in skipped}
-    if allowed is not None and len(asked) > allowed:
-        raise InformalizationBudgetError(len(asked), allowed)
-    if not asked:
-        return Described(given_up=len(skipped))
-    record_sent(len(asked))
-    failure = None
+    skipped: Collection[str],
+    requests: _Requests,
+) -> str | None:
+    """Ask the model for what is missing; return why it failed, if it did."""
     try:
         await informalize_declarations(
             engine,
@@ -208,11 +269,51 @@ async def describe(
             max_concurrent=options.max_concurrent,
             generator=generator,
             exclude=skipped,
+            on_request=requests.add,
         )
     except RuntimeError as error:
-        failure = str(error)
         logger.error("The descriptions are incomplete: %s", error)
-    await _record_attempts(engine, asked)
-    return Described(
-        len(asked), len(await exhausted(engine, options.max_attempts)), failure
-    )
+        return str(error)
+    return None
+
+
+async def describe(
+    engine: AsyncEngine,
+    options: InformalizeOptions,
+    today: date,
+    generator: TextGenerator | None = None,
+) -> Described:
+    """Describe the declarations that have no description, within the limits.
+
+    Args:
+        engine: Engine of the working database.
+        options: Informalization options.
+        today: The day the run counts for.
+        generator: Model to send requests to in place of the configured one.
+
+    Returns:
+        What was sent and what was left out.
+
+    Raises:
+        InformalizationBudgetError: If more declarations need a description
+            than may be sent; nothing was sent.
+    """
+    limit = options.max_attempts
+    async with engine.connect() as connection:
+        allowed = await allowed_now(connection, options, today)
+        waiting = await _waiting(connection)
+        skipped = await exhausted(connection, waiting, limit)
+    wanted = {name: digest for name, digest in waiting.items() if name not in skipped}
+    if allowed is not None and len(wanted) > allowed:
+        raise InformalizationBudgetError(len(wanted), allowed)
+    if not wanted:
+        return Described(given_up=len(skipped))
+    # Counted in full first, so that a run that dies has still been counted.
+    number = await _start_requests(engine, today, len(wanted))
+    requests = _Requests()
+    failure = await _ask(engine, options, generator, skipped, requests)
+    attempted = {name: wanted[name] for name in requests.attempted()}
+    await _finish_requests(engine, number, len(requests.asked), attempted)
+    async with engine.connect() as connection:
+        given_up = await exhausted(connection, await _waiting(connection), limit)
+    return Described(len(requests.asked), len(given_up), failure)

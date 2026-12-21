@@ -49,7 +49,10 @@ def names(database) -> set[str]:
 
 async def test_three_builds_of_a_local_package(build_settings, package):
     """Build, find nothing to do, then report exactly the changed declaration."""
-    quiet = replace(build_settings, informalize=InformalizeOptions(enabled=False))
+    quiet = replace(
+        build_settings,
+        informalize=InformalizeOptions(enabled=False, max_undescribed_fraction=1.0),
+    )
 
     first = await run_build(quiet, BuildOptions(now=at(1)))
 

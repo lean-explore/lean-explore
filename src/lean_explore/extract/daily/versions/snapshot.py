@@ -145,8 +145,9 @@ def snapshot_database(database: Path, destination: Path) -> None:
     with closing(sqlite3.connect(read_only_uri(database), uri=True)) as connection:
         connection.execute("VACUUM INTO ?", (str(destination),))
     with closing(sqlite3.connect(destination)) as copy:
-        # The build server's record of failed requests is not part of a version.
+        # The build server's records of its requests are not part of a version.
         copy.execute("DROP TABLE IF EXISTS description_attempts")
+        copy.execute("DROP TABLE IF EXISTS description_requests")
         copy.commit()
         embedded = copy.execute(
             "SELECT count(*) FROM declarations "

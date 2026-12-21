@@ -42,7 +42,7 @@ def settings_file(build_settings, tmp_path):
                 "work_directory": str(build_settings.work_directory),
                 "registries": [str(p) for p in build_settings.registries],
                 "allow_file_urls": True,
-                "informalize": {"enabled": False},
+                "informalize": {"enabled": False, "max_undescribed_fraction": 1},
                 "notify_command": [sys.executable, "-c", script],
             }
         )

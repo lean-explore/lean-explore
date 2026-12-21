@@ -47,8 +47,9 @@ class Manifest:
         stage: ``built`` after the build, ``published`` once embeddings and
             indices were added.
         details: Anything else worth keeping: the prompt version, the
-            packages that could not be fetched or were left out, and, once
-            published, the embedding model and dimension.
+            packages that could not be fetched or were left out, why the
+            model described nothing, and, once published, the embedding
+            model and dimension.
         format: Manifest format version.
     """
 

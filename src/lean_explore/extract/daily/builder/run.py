@@ -23,7 +23,6 @@ named after the time its run started.
 """
 
 import logging
-import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -32,32 +31,36 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from lean_explore.extract.daily.builder.assembly import (
+    WorkLayout,
+    manifest_packages,
+    prune_builds,
+    write_version,
+)
 from lean_explore.extract.daily.builder.describing import (
     Described,
-    allowed_now,
     describe,
-    exhausted,
     limit_check,
+    prepare_records,
     reset_attempts,
 )
 from lean_explore.extract.daily.builder.state import (
     load_state,
     save_state,
-    with_generated,
 )
 from lean_explore.extract.daily.builder.transfer import send_version
 from lean_explore.extract.daily.settings import BuildSettings
 from lean_explore.extract.daily.versions import (
     DATABASE_NAME,
-    VERSION_PATTERN,
     Manifest,
     describe_database,
     new_version_name,
-    snapshot_database,
-    write_manifest,
 )
 from lean_explore.extract.lock import extraction_lock, run_lock, sources_lock
-from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
+from lean_explore.extract.packages.registry import (
+    PACKAGE_REGISTRY,
+    UNREAD_REGISTRY_FILES,
+)
 from lean_explore.extract.packages.registry_file import (
     RegistryPackage,
     install_registry_files,
@@ -72,44 +75,6 @@ from lean_explore.models import create_schema
 from lean_explore.util.text_generation import TextGenerator
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True)
-class WorkLayout:
-    """Paths inside the build server's work directory.
-
-    Attributes:
-        root: The work directory, which also holds the run lock.
-    """
-
-    root: Path
-
-    @property
-    def lean_root(self) -> Path:
-        """Clones, one per package, at ``<name>/source``."""
-        return self.root / "lean"
-
-    @property
-    def extraction(self) -> Path:
-        """Directory of the working database, which is updated in place."""
-        return self.root / "extraction"
-
-    @property
-    def builds(self) -> Path:
-        """Built versions, one directory each."""
-        return self.root / "builds"
-
-    @property
-    def state_file(self) -> Path:
-        """What the last completed build was made from."""
-        return self.root / "state.json"
-
-    def database(self, version: str | None) -> Path | None:
-        """Return the database of a built version, if it is still kept."""
-        if version is None:
-            return None
-        path = self.builds / version / DATABASE_NAME
-        return path if path.is_file() else None
 
 
 @dataclass(frozen=True)
@@ -143,6 +108,8 @@ class BuildResult:
         directory: Where the built version is.
         counts: The counts recorded in its manifest, or that would have been.
         note: Why a build was held.
+        problems: What a person should look at whatever the status, by a name
+            that stays the same from run to run.
     """
 
     status: str
@@ -150,6 +117,7 @@ class BuildResult:
     directory: Path | None = None
     counts: dict[str, int] = field(default_factory=dict)
     note: str | None = None
+    problems: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -160,13 +128,29 @@ class _Run:
         started: When the run started; the version is named after it.
         described: What the description step did.
         details: Packages that could not be fetched or were left out.
-        generator: Model to send requests to in place of the configured one.
     """
 
     started: datetime
     described: Described = Described()
     details: dict[str, Any] = field(default_factory=dict)
-    generator: TextGenerator | None = None
+
+    def problems(self) -> dict[str, str]:
+        """Say what a person should look at although the run went on, by name."""
+        found = {
+            f"fetch {name}": f"Package {name} could not be fetched and stays as it "
+            f"was: {reason}"
+            for name, reason in self.details["not_fetched"].items()
+        }
+        for name, reason in self.details["left_out"].items():
+            found[f"left out {name}"] = f"Package {name} was left out: {reason}"
+        for path in UNREAD_REGISTRY_FILES:
+            if Path(path).exists():
+                found[f"registry {path}"] = f"Registry file {path} cannot be read"
+        if self.described.failure:
+            found["descriptions"] = (
+                f"The model did not describe everything: {self.described.failure}"
+            )
+        return found
 
 
 async def _refresh_declarations(
@@ -178,15 +162,9 @@ async def _refresh_declarations(
     that what is parsed is what was fetched. A package that cannot be
     fetched keeps the checkout it had. The update is refused, with nothing
     written, if it would leave more declarations to describe than the run
-    may send.
+    may send, or clear a description that the run may not replace.
     """
-    informalize = settings.informalize
-    check = None
-    if informalize.enabled:
-        today = run.started.date()
-        allowed = allowed_now(informalize, load_state(layout.state_file), today)
-        given_up = await exhausted(engine, informalize.max_attempts)
-        check = limit_check(allowed, len(given_up))
+    check = limit_check(settings.informalize, run.started.date())
     prune = Prune(settings.prune_removed, settings.prune_max_fraction)
     with sources_lock(layout.lean_root):
         configurations = [PACKAGE_REGISTRY[name] for name in get_extraction_order()]
@@ -196,22 +174,6 @@ async def _refresh_declarations(
         )
     run.details["not_fetched"] = dict(report.failed)
     run.details["left_out"] = dict(summary.refused)
-
-
-async def _describe(
-    engine: AsyncEngine, settings: BuildSettings, layout: WorkLayout, run: _Run
-) -> Described:
-    """Describe what lacks a description, counting what is sent in the state."""
-    today = run.started.date()
-    informalize = settings.informalize
-    state = load_state(layout.state_file)
-
-    def record_sent(count: int) -> None:
-        kept = with_generated(state, today, count, informalize.window_days)
-        save_state(layout.state_file, kept)
-
-    allowed = allowed_now(informalize, state, today)
-    return await describe(engine, informalize, allowed, run.generator, record_sent)
 
 
 async def bring_up_to_date(
@@ -229,89 +191,23 @@ async def bring_up_to_date(
         InformalizationBudgetError: If more declarations need a description
             than the settings allow. Nothing was sent to the model, and the
             working database is as the last run left it.
+        DescriptionsDisabledError: If the update would clear descriptions
+            while the settings let none be made; it was not made.
     """
     engine = create_async_engine(database_url_for(layout.extraction))
     try:
         async with engine.begin() as connection:
             await connection.run_sync(create_schema)
+        await prepare_records(engine)
         if options.retry_descriptions:
             await reset_attempts(engine)
         await _refresh_declarations(engine, settings, layout, run)
         if settings.informalize.enabled:
-            run.generator = options.generator
-            run.described = await _describe(engine, settings, layout, run)
+            run.described = await describe(
+                engine, settings.informalize, run.started.date(), options.generator
+            )
     finally:
         await engine.dispose()
-
-
-def _manifest_packages(
-    packages: Sequence[RegistryPackage], sources: dict[str, str]
-) -> list[dict[str, str]]:
-    """Describe each package of a version: where it is and what was read."""
-    registered = {package.name: package for package in packages}
-    described = []
-    for name, configuration in PACKAGE_REGISTRY.items():
-        entry = {"name": name, "repo": configuration.git_url}
-        if name in sources:
-            entry["commit"] = sources[name].split()[0]
-        if name in registered:
-            entry["ref"] = registered[name].ref
-            entry["licence"] = registered[name].licence
-        described.append(entry)
-    return described
-
-
-def write_version(
-    layout: WorkLayout,
-    version: str,
-    manifest: Manifest,
-) -> Path:
-    """Copy the working database into a new version directory.
-
-    The version is made under a hidden name and renamed when its manifest
-    is written, so a directory with a version's name is complete.
-
-    Args:
-        layout: Paths of the work directory.
-        version: Name of the version.
-        manifest: Its manifest, without the files.
-
-    Returns:
-        The version's directory.
-    """
-    partial = layout.builds / f".{version}.partial"
-    shutil.rmtree(partial, ignore_errors=True)
-    partial.mkdir(parents=True)
-    snapshot_database(layout.extraction / DATABASE_NAME, partial / DATABASE_NAME)
-    write_manifest(partial, manifest)
-    final = layout.builds / version
-    partial.rename(final)
-    return final
-
-
-def prune_builds(layout: WorkLayout, keep: int) -> list[str]:
-    """Delete the oldest built versions beyond the newest ``keep``.
-
-    Args:
-        layout: Paths of the work directory.
-        keep: How many of the newest versions to keep, at least one.
-
-    Returns:
-        The versions deleted. Directories of versions that were never
-        completed are deleted too.
-    """
-    for leftover in layout.builds.glob(".*.partial"):
-        shutil.rmtree(leftover)
-    kept = sorted(
-        path.name
-        for path in layout.builds.iterdir()
-        if path.is_dir() and VERSION_PATTERN.fullmatch(path.name)
-    )
-    removed = kept[: max(len(kept) - max(keep, 1), 0)]
-    for version in removed:
-        shutil.rmtree(layout.builds / version)
-        logger.info("Deleted old build %s", version)
-    return removed
 
 
 def send_pending(settings: BuildSettings) -> None:
@@ -340,16 +236,18 @@ def _held(
 
     A version is held when a larger share of its declarations lacks a
     description than the settings allow, as after a night on which the
-    model did not answer.
+    model did not answer, or while the settings let none be made.
     """
     informalize = settings.informalize
     total, lacking = counts["declarations"], counts["undescribed"]
-    if not informalize.enabled or options.allow_undescribed or not total:
+    if options.allow_undescribed or not total:
         return None
     limit = informalize.max_undescribed_fraction
     if lacking <= total * limit:
         return None
-    cause = f" The model: {run.described.failure}." if run.described.failure else ""
+    cause = "" if informalize.enabled else " Describing them is turned off."
+    if run.described.failure:
+        cause = f" The model: {run.described.failure}."
     return (
         f"No version was made: {lacking} of {total} declarations lack a "
         f"description ({lacking / total:.1%}; at most {limit:.1%} may).{cause} "
@@ -392,9 +290,13 @@ def _make_version(
         version=version,
         previous_version=state.version,
         created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        packages=_manifest_packages(packages, sources),
+        packages=manifest_packages(packages, sources),
         counts=counts,
-        details={"prompt_version": sources.get(PROMPT_KEY), **run.details},
+        details={
+            "prompt_version": sources.get(PROMPT_KEY),
+            "description_failure": run.described.failure,
+            **run.details,
+        },
     )
     directory = write_version(layout, version, manifest)
     save_state(
@@ -416,7 +318,9 @@ async def _build_version(
     layout.extraction.mkdir(parents=True, exist_ok=True)
     with extraction_lock(layout.extraction, exclusive=True):
         await bring_up_to_date(settings, layout, options, run)
-        return _make_version(settings, options, packages, run)
+        result = _make_version(settings, options, packages, run)
+    result.problems = run.problems()
+    return result
 
 
 async def run_build(settings: BuildSettings, options: BuildOptions) -> BuildResult:

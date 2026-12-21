@@ -392,7 +392,8 @@ async def update_declarations(
     lean_root: Path = Path("lean"),
     index_directory: Path | None = None,
     prune: Prune = Prune(),
-    before_commit: Callable[[AsyncSession], Awaitable[None]] | None = None,
+    before_commit: Callable[[AsyncSession, UpdateSummary], Awaitable[None]]
+    | None = None,
 ) -> UpdateSummary:
     """Bring the database's declarations up to date with the fetched sources.
 
@@ -410,8 +411,8 @@ async def update_declarations(
             fails leaves no indices, never indices for another database.
         prune: Whether to remove the declarations and clones of packages
             that are no longer in the registry.
-        before_commit: Called with the session once everything is written
-            and before it is committed. If it raises, nothing of the update
+        before_commit: Called with the session and the summary once everything
+            is written and before it is committed. If it raises, nothing of the update
             is kept, no index is removed, and the error is passed on.
 
     Returns:
@@ -439,7 +440,7 @@ async def update_declarations(
                 session, declarations, versions, state, refused, prune
             )
         if before_commit is not None:
-            await before_commit(session)
+            await before_commit(session, summary)
         if index_directory is not None:
             _remove_outdated_indices(index_directory, summary)
     _remove_clones_and_report(lean_root, summary, prune)
