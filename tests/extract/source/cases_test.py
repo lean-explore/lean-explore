@@ -88,7 +88,10 @@ def test_case(case, tmp_path):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     rows = parse_package_sources(
-        root, "https://example.com/", lambda module: True, known_names=case["known"]
+        root,
+        "https://example.com/",
+        lambda module, path: True,
+        known_names=case["known"],
     )
     found = {row.name: sorted(row.dependencies or []) for row in rows}
     assert {name: found.get(name) for name in case["expected"]} == case["expected"]

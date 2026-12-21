@@ -122,6 +122,21 @@ class TestExtractionOrder:
         monkeypatch.setattr(workspace, "PACKAGE_REGISTRY", registry)
         assert get_extraction_order() == ["a", "b", "c"]
 
+    def test_long_chain_and_cycle_are_ordered_without_recursion(self, monkeypatch):
+        """A registry file can chain more packages than calls may nest."""
+        count = 5000
+        registry = {
+            f"p{index}": PackageConfig(
+                f"p{index}", "u", [], depends_on=[f"p{(index + 1) % count}"]
+            )
+            for index in range(count)
+        }
+        monkeypatch.setattr(workspace, "PACKAGE_REGISTRY", registry)
+
+        order = get_extraction_order()
+
+        assert order == [f"p{index}" for index in reversed(range(count))]
+
 
 class TestGetPackageToolchain:
     """Tests for toolchain resolution by version strategy."""

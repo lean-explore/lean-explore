@@ -12,12 +12,13 @@ Layers: CLI resolution (``resolve_*``), orchestration (``run_pipeline``), steps.
 import asyncio
 import logging
 import shutil
-from collections.abc import Sequence
-from contextlib import ExitStack
+from collections.abc import AsyncIterator, Sequence
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 
 import click
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from typing_extensions import Unpack
 
 from lean_explore.extract.lock import (
     ExtractionBusyError,
@@ -26,10 +27,15 @@ from lean_explore.extract.lock import (
     sources_lock,
 )
 from lean_explore.extract.options import (
+    StepSettings,
     embedding_devices_for,
     embedding_options,
+    informalize_options,
+    prune_options,
+    registry_options,
     split_names,
 )
+from lean_explore.extract.prune import Prune
 from lean_explore.extract.resolve import (
     database_url_for,
     require_openrouter_key,
@@ -85,18 +91,22 @@ async def _run_extract_step(engine: AsyncEngine) -> None:
     logger.info("Declaration extraction complete")
 
 
-async def _run_update_step(engine: AsyncEngine, extraction_path: Path) -> None:
+async def _run_update_step(
+    engine: AsyncEngine, extraction_path: Path, prune: Prune = Prune()
+) -> None:
     """Bring the extraction's declarations up to date in place.
 
     Args:
         engine: SQLAlchemy async engine instance.
         extraction_path: Directory of the extraction, whose search indices
             are removed when they no longer match the declarations.
+        prune: Whether to remove what belongs to packages that are no
+            longer in the registry.
     """
     from lean_explore.extract.update import update_declarations
 
     logger.info("Step 1: Updating declarations in place...")
-    await update_declarations(engine, index_directory=extraction_path)
+    await update_declarations(engine, index_directory=extraction_path, prune=prune)
     logger.info("Declaration update complete")
 
 
@@ -172,12 +182,13 @@ async def _run_index_step(engine: AsyncEngine, extraction_path: Path) -> None:
     logger.info("Index building complete")
 
 
-async def _run_source_steps(
+async def _run_sources(
     engine: AsyncEngine,
     extraction_path: Path,
     steps: PipelineSteps,
     run_doc_gen4: bool,
     fresh: bool,
+    prune: Prune = Prune(),
 ) -> None:
     """Fetch the sources and read them into the database.
 
@@ -190,6 +201,8 @@ async def _run_source_steps(
         steps: Which steps to run.
         run_doc_gen4: Fetch the sources first.
         fresh: Clear cached dependencies when fetching.
+        prune: Whether an update removes what belongs to packages that are
+            no longer in the registry.
     """
     if not (run_doc_gen4 or steps.parse_docs or steps.update):
         return
@@ -199,7 +212,7 @@ async def _run_source_steps(
         if steps.parse_docs:
             await _run_extract_step(engine)
         if steps.update:
-            await _run_update_step(engine, extraction_path)
+            await _run_update_step(engine, extraction_path, prune)
 
 
 async def _run_steps(
@@ -224,6 +237,42 @@ async def _run_steps(
         await _run_embeddings_step(engine, embedding_settings)
     if steps.index:
         await _run_index_step(engine, extraction_path)
+
+
+@asynccontextmanager
+async def _locked_engine(
+    database_url: str,
+    extraction_path: Path,
+    *,
+    exclusive: bool,
+    embeddings: bool,
+    echo: bool,
+) -> AsyncIterator[AsyncEngine]:
+    """Lock an extraction for a run and open an engine on its database.
+
+    The locks are released and the engine disposed when the block ends,
+    however it ends.
+
+    Args:
+        database_url: SQLite database URL of the extraction.
+        extraction_path: Directory of the extraction.
+        exclusive: Whether no other run may use the extraction meanwhile.
+        embeddings: Whether the run embeds, and so holds the embeddings too.
+        echo: Whether the engine logs its statements.
+
+    Raises:
+        ExtractionBusyError: If another run holds the extraction.
+    """
+    lock = ExitStack()
+    engine = create_async_engine(database_url, echo=echo)
+    try:
+        lock.enter_context(extraction_lock(extraction_path, exclusive=exclusive))
+        if embeddings:
+            lock.enter_context(embeddings_lock(extraction_path))
+        yield engine
+    finally:
+        lock.close()
+        await engine.dispose()
 
 
 async def run_pipeline(
@@ -252,6 +301,7 @@ async def run_pipeline(
     informalize_packages: Sequence[str] = (),
     update: bool = False,
     embedding_devices: Sequence[str] = (),
+    prune: Prune = Prune(),
 ) -> None:
     """Run the Lean declaration extraction and enrichment pipeline.
 
@@ -289,6 +339,8 @@ async def run_pipeline(
         update: Bring the extraction's declarations up to date in place
         embedding_devices: Devices to embed on at once, ``("all",)`` for every
             visible CUDA device, or empty for one chosen automatically
+        prune: Whether ``update`` deletes the declarations and clones of
+            packages that are no longer in the registry, and how many at most
 
     Raises:
         RuntimeError: If informalization runs through OpenRouter but
@@ -324,21 +376,18 @@ async def run_pipeline(
     logger.info("Database URL: %s", database_url)
     logger.info("Steps to run: %s", ", ".join(steps.enabled_names()))
 
-    lock = ExitStack()
-    engine = create_async_engine(database_url, echo=verbose)
-    try:
-        alone = update or index
-        lock.enter_context(extraction_lock(extraction_path, exclusive=alone))
-        if embeddings:
-            lock.enter_context(embeddings_lock(extraction_path))
+    async with _locked_engine(
+        database_url,
+        extraction_path,
+        exclusive=update or index,
+        embeddings=embeddings,
+        echo=verbose,
+    ) as engine:
         await _create_database_schema(engine)
-        await _run_source_steps(engine, extraction_path, steps, run_doc_gen4, fresh)
+        await _run_sources(engine, extraction_path, steps, run_doc_gen4, fresh, prune)
         await _run_steps(
             engine, extraction_path, steps, informalize_settings, embedding_settings
         )
-    finally:
-        lock.close()
-        await engine.dispose()
 
 
 @click.command()
@@ -378,46 +427,10 @@ async def run_pipeline(
     default=None,
     help="Run FAISS index building step (uses latest extraction)",
 )
-@click.option(
-    "--informalize-provider",
-    type=click.Choice(["openrouter", "codex", "codex-server", "claude"]),
-    default="openrouter",
-    help="Model provider: the OpenRouter API, or the Codex or Claude CLI",
-)
-@click.option(
-    "--informalize-model",
-    default=None,
-    help="Model for generating informalizations (default: the provider's)",
-)
-@click.option(
-    "--informalize-reasoning-effort",
-    default=None,
-    help="Reasoning effort to request (default: the provider's; none for codex)",
-)
-@click.option(
-    "--informalize-group-size",
-    type=click.IntRange(min=1),
-    default=8,
-    help="Declarations asked for in one request",
-)
-@click.option(
-    "--informalize-max-concurrent",
-    type=int,
-    default=10,
-    help="Maximum concurrent informalization requests",
-)
-@click.option(
-    "--informalize-packages",
-    default="",
-    help="Comma-separated packages to describe, in that order (default: all)",
-)
-@click.option(
-    "--informalize-limit",
-    type=int,
-    default=None,
-    help="Limit number of declarations to informalize (for testing)",
-)
+@informalize_options
 @embedding_options
+@registry_options
+@prune_options
 @click.option("--verbose", is_flag=True, help="Enable verbose logging")
 def main(
     run_doc_gen4: bool,
@@ -427,20 +440,12 @@ def main(
     embeddings: bool | None,
     index: bool | None,
     update: bool | None,
-    informalize_provider: str,
-    informalize_model: str | None,
-    informalize_reasoning_effort: str | None,
-    informalize_group_size: int,
-    informalize_max_concurrent: int,
     informalize_packages: str,
-    informalize_limit: int | None,
-    embedding_model: str,
-    embedding_batch_size: int,
-    embedding_limit: int | None,
-    embedding_max_seq_length: int,
     embedding_server_url: str | None,
     embedding_devices: str,
+    prune: Prune,
     verbose: bool,
+    **step_settings: Unpack[StepSettings],
 ) -> None:
     """Run the Lean declaration extraction and enrichment pipeline.
 
@@ -457,33 +462,26 @@ def main(
         raise click.UsageError(str(error)) from error
     extraction_path = resolve_extraction_path(create_new=steps.parse_docs)
     try:
-        asyncio.run(
-            run_pipeline(
-                database_url=database_url_for(extraction_path),
-                extraction_path=extraction_path,
-                run_doc_gen4=run_doc_gen4,
-                fresh=fresh,
-                parse_docs=steps.parse_docs,
-                informalize=steps.informalize,
-                embeddings=steps.embeddings,
-                index=steps.index,
-                update=steps.update,
-                informalize_provider=informalize_provider,
-                informalize_model=informalize_model,
-                informalize_reasoning_effort=informalize_reasoning_effort,
-                informalize_group_size=informalize_group_size,
-                informalize_max_concurrent=informalize_max_concurrent,
-                informalize_packages=split_names(informalize_packages),
-                informalize_limit=informalize_limit,
-                embedding_model=embedding_model,
-                embedding_batch_size=embedding_batch_size,
-                embedding_limit=embedding_limit,
-                embedding_max_seq_length=embedding_max_seq_length,
-                embedding_server_url=embedding_server_url,
-                embedding_devices=devices,
-                verbose=verbose,
-            )
+        pipeline = run_pipeline(
+            database_url=database_url_for(extraction_path),
+            extraction_path=extraction_path,
+            run_doc_gen4=run_doc_gen4,
+            fresh=fresh,
+            parse_docs=steps.parse_docs,
+            informalize=steps.informalize,
+            embeddings=steps.embeddings,
+            index=steps.index,
+            update=steps.update,
+            informalize_packages=split_names(informalize_packages),
+            embedding_server_url=embedding_server_url,
+            embedding_devices=devices,
+            prune=prune,
+            verbose=verbose,
+            # The informalization and embedding options that are named like
+            # run_pipeline's parameters, passed on as they are.
+            **step_settings,
         )
+        asyncio.run(pipeline)
     except ExtractionBusyError as error:
         if steps.parse_docs:
             # Left behind, the empty directory would be the latest extraction.

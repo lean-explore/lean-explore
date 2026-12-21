@@ -3,6 +3,9 @@
 This module contains the registry of Lean packages available for extraction.
 Every package is extracted from its sources: its repository is cloned and
 read by the build-free parser, so no package is built.
+
+The built-in list can be replaced for a run by registry files; see
+:mod:`lean_explore.extract.packages.registry_file`.
 """
 
 from lean_explore.extract.packages.config import (
@@ -166,17 +169,15 @@ PACKAGE_REGISTRY: dict[str, PackageConfig] = {
 }
 
 
-def package_of_module(module_name: str) -> str | None:
-    """Find the registered package that a module belongs to.
+BUILT_IN_PACKAGES: dict[str, PackageConfig] = dict(PACKAGE_REGISTRY)
+"""The built-in list as it is in this file, whatever a run installs later."""
 
-    Args:
-        module_name: Fully qualified module name (e.g., 'Mathlib.Data.List').
+REGISTRY_FILES: list[str] = []
+"""Registry files named for this run; empty while the built-in list is used."""
 
-    Returns:
-        Registry name of the first package that includes the module, or None
-        if no registered package does.
-    """
-    for name, configuration in PACKAGE_REGISTRY.items():
-        if configuration.should_include_module(module_name):
-            return name
-    return None
+UNREAD_REGISTRY_FILES: list[str] = []
+"""Those of them that were missing or could not be read in full.
+
+While there are any, the registry may lack packages that are still wanted,
+so nothing is removed on the evidence that a package is not in it.
+"""

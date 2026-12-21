@@ -61,6 +61,8 @@ See [Search Styles](./search-styles.md).
 |---|---|---|
 | `OPENROUTER_API_KEY` | (none) | Used by the informalization step with the `openrouter` provider. The `codex` and `claude` providers use those tools' own sign-in. |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | Address the `openrouter` provider sends requests to. Set it to use another service with an OpenAI-compatible API; the key and the model names are then that service's. |
+| `LEAN_EXPLORE_REGISTRY` | (none) | Registry files to extract from, separated like `PATH`, when `--registry` is not given. See [Registry files](./extraction-pipeline.md#registry-files). |
+| `LEAN_EXPLORE_REGISTRY_HOSTS` | `github.com` | Comma-separated hosts for packages of a registry file after the first, when `--registry-allowed-hosts` is not given. |
 
 ## On-disk layout
 

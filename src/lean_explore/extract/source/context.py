@@ -6,15 +6,24 @@ a field access through the declaration of the field. For names and notations
 that come from outside the package it needs the source files that declare
 them: those of Lean itself and of the package's dependencies. Nothing is built
 for this; the files are read where they already are.
+
+What names a directory here can come from a repository nobody has read: the
+toolchain file of a checkout, and the dependencies and module directory of a
+registry entry. Each directory is therefore walked without following links
+and confined to the checkout or toolchain it belongs to (see
+:mod:`lean_explore.extract.source.files`).
 """
 
 import os
+import re
 from pathlib import Path
 
 from lean_explore.extract.packages.config import PackageConfig
 from lean_explore.extract.source.fetch import source_directory
+from lean_explore.extract.source.files import is_inside, lean_files
 
 _TOOLCHAIN_FILE = "lean-toolchain"
+_TOOLCHAIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,199}")
 
 
 def toolchain_source_directory(package_directory: Path) -> Path | None:
@@ -27,20 +36,23 @@ def toolchain_source_directory(package_directory: Path) -> Path | None:
         package_directory: Directory with the package's ``lean-toolchain`` file.
 
     Returns:
-        The source directory, or None if the package names no toolchain or
-        the toolchain is not installed.
+        The source directory, or None if the package names no toolchain,
+        the name is not one a toolchain can have, or the toolchain is not
+        installed.
     """
     toolchain_file = package_directory / _TOOLCHAIN_FILE
-    if not toolchain_file.is_file():
+    if not toolchain_file.is_file() or toolchain_file.is_symlink():
         return None
-    toolchain = toolchain_file.read_text(encoding="utf-8").strip()
-    if not toolchain:
+    toolchain = toolchain_file.read_text(encoding="utf-8", errors="replace").strip()
+    if not _TOOLCHAIN_NAME.fullmatch(toolchain) or ".." in toolchain:
         return None
-    elan_home = Path(os.environ.get("ELAN_HOME", Path.home() / ".elan"))
+    toolchains = Path(os.environ.get("ELAN_HOME", Path.home() / ".elan")) / "toolchains"
     # elan writes `leanprover/lean4:v4.36.0` as `leanprover--lean4---v4.36.0`.
     directory_name = toolchain.replace("/", "--").replace(":", "---")
-    directory = elan_home / "toolchains" / directory_name / "src" / "lean"
-    return directory if directory.is_dir() else None
+    directory = toolchains / directory_name / "src" / "lean"
+    if not directory.is_dir() or not is_inside(directory, toolchains.resolve()):
+        return None
+    return directory
 
 
 def _dependency_directories(package_config: PackageConfig) -> list[tuple[str, str]]:
@@ -48,7 +60,9 @@ def _dependency_directories(package_config: PackageConfig) -> list[tuple[str, st
 
     Returns:
         Each dependency's name with the subdirectory that holds its modules.
-        A dependency that is not registered has no further dependencies.
+        A dependency that is not registered has no further dependencies. For
+        a curated package, one that a discovery tool found is left out: what
+        its files declare would change what the package is read as.
     """
     from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 
@@ -59,6 +73,8 @@ def _dependency_directories(package_config: PackageConfig) -> list[tuple[str, st
         if name in found:
             continue
         dependency = PACKAGE_REGISTRY.get(name)
+        if package_config.curated and dependency and not dependency.curated:
+            continue
         found[name] = dependency.source_subdirectory.strip("/") if dependency else ""
         waiting.extend(dependency.depends_on if dependency else [])
     return list(found.items())
@@ -78,17 +94,20 @@ def context_source_files(lean_root: Path, package_config: PackageConfig) -> list
         package_config: Configuration of the source package.
 
     Returns:
-        The files that exist, sorted within each directory. The list is empty
-        if neither the toolchain nor a dependency's sources are present.
+        The files that exist, sorted within each directory. A file that a
+        link leads to outside the directory it was found in is left out.
+        The list is empty if neither the toolchain nor a dependency's
+        sources are present.
     """
-    directories = [
-        toolchain_source_directory(source_directory(lean_root, package_config.name))
-    ]
-    for name, subdirectory in _dependency_directories(package_config):
-        directories.append(lean_root / name / ".lake" / "packages")
-        directories.append(source_directory(lean_root, name) / subdirectory)
     files: list[Path] = []
-    for directory in directories:
-        if directory is not None and directory.is_dir():
-            files.extend(sorted(directory.rglob("*.lean")))
+    toolchain = toolchain_source_directory(
+        source_directory(lean_root, package_config.name)
+    )
+    if toolchain is not None:
+        files.extend(lean_files(toolchain, toolchain))
+    for name, subdirectory in _dependency_directories(package_config):
+        lake_packages = lean_root / name / ".lake" / "packages"
+        files.extend(lean_files(lake_packages, lake_packages))
+        checkout = source_directory(lean_root, name)
+        files.extend(lean_files(checkout / subdirectory, checkout))
     return files

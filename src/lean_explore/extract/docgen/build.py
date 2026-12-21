@@ -14,13 +14,13 @@ from pathlib import Path
 
 from lean_explore.extract.packages.config import ExtractionMethod, PackageConfig
 from lean_explore.extract.packages.github import extract_lean_version
-from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
+from lean_explore.extract.packages.registry import PACKAGE_REGISTRY, REGISTRY_FILES
 from lean_explore.extract.packages.workspace import (
     get_extraction_order,
     get_package_toolchain,
     update_lakefile_docgen_version,
 )
-from lean_explore.extract.source.fetch import fetch_package_sources
+from lean_explore.extract.source.fetch import fetch_sources
 
 logger = logging.getLogger(__name__)
 
@@ -348,7 +348,10 @@ async def run_doc_gen4(
     """Run doc-gen4 for each package to generate documentation data.
 
     Packages configured with ``ExtractionMethod.SOURCE`` are not built: their
-    sources are fetched instead, for the build-free extraction path.
+    sources are fetched instead, for the build-free extraction path. They
+    are fetched first, several at a time. With registry files, one that
+    cannot be fetched does not stop the run (see ``fetch_sources``); with the
+    built-in list, every package is expected to be there.
 
     Args:
         packages: List of package names to process. If None, processes all packages
@@ -360,23 +363,28 @@ async def run_doc_gen4(
 
     Raises:
         ValueError: If a package is not in the registry.
-        RuntimeError: If any build step fails.
+        RuntimeError: If a build step fails, or if sources could not be
+            fetched: those of any package of the built-in list, or of a
+            curated package that has no earlier checkout to read.
     """
     if packages is None:
         packages = get_extraction_order()
+    unknown = [name for name in packages if name not in PACKAGE_REGISTRY]
+    if unknown:
+        raise ValueError(f"Unknown package: {unknown[0]}")
 
     logger.info("Running doc-gen4 for packages: %s", ", ".join(packages))
-
-    for package_name in packages:
-        if package_name not in PACKAGE_REGISTRY:
-            raise ValueError(f"Unknown package: {package_name}")
-
-        logger.info("\n%s\nPackage: %s\n%s", "=" * 50, package_name, "=" * 50)
-        config = PACKAGE_REGISTRY[package_name]
+    configs = [PACKAGE_REGISTRY[name] for name in packages]
+    from_source = [c for c in configs if c.extraction is ExtractionMethod.SOURCE]
+    if from_source:
+        report = fetch_sources(from_source, WORKSPACES_ROOT)
+        if report.failed and not REGISTRY_FILES:
+            raise RuntimeError(f"Could not fetch {', '.join(sorted(report.failed))}")
+    for config in configs:
         if config.extraction is ExtractionMethod.SOURCE:
-            fetch_package_sources(config, WORKSPACES_ROOT)
             continue
+        logger.info("\n%s\nPackage: %s\n%s", "=" * 50, config.name, "=" * 50)
         _prepare_package(config, setup, fresh)
-        _run_lake_for_package(package_name, verbose)
+        _run_lake_for_package(config.name, verbose)
 
     logger.info("doc-gen4 generation complete for all packages")

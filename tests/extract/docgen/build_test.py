@@ -23,6 +23,7 @@ from lean_explore.extract.docgen.build import (
 )
 from lean_explore.extract.packages.config import ExtractionMethod
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
+from lean_explore.extract.source.fetch import FetchReport
 
 SQLITE_TOOLCHAIN = "leanprover/lean4:v4.29.0-rc2"
 LEGACY_TOOLCHAIN = "leanprover/lean4:v4.29.0-rc1"
@@ -280,16 +281,21 @@ class TestRunDocGen4:
         )
         monkeypatch.setattr(
             build,
-            "fetch_package_sources",
-            lambda config, root: recorded_run.append(("fetch", config.name, root)),
+            "fetch_sources",
+            lambda configs, root: (
+                recorded_run.append(
+                    ("fetch", [config.name for config in configs], root)
+                )
+                or FetchReport(fetched=("flt",))
+            ),
         )
 
         await run_doc_gen4(["mathlib", "flt"])
 
         assert recorded_run == [
+            ("fetch", ["flt"], build.Path("ws")),
             ("setup", "mathlib"),
             ("lake", "mathlib"),
-            ("fetch", "flt", build.Path("ws")),
         ]
 
     async def test_defaults_to_extraction_order(self, recorded_run):

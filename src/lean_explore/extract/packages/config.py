@@ -7,6 +7,8 @@ extraction method enums for Lean packages to extract.
 from dataclasses import dataclass, field
 from enum import Enum
 
+from lean_explore.extract.packages.globs import matches_any
+
 
 class VersionStrategy(Enum):
     """Strategy for selecting which version of a package to extract."""
@@ -57,10 +59,41 @@ class PackageConfig:
     ``Init``, ``Std`` and ``Lean`` under ``src``.
     """
 
-    def should_include_module(self, module_name: str) -> bool:
-        """Check if a module belongs to this package based on prefixes.
+    include: list[str] = field(default_factory=list)
+    """Path globs, relative to the repository root, of the files to index.
 
-        Uses exact match or prefix + "." to avoid "Lean" matching "LeanSearchClient".
+    Empty means no path filter. When set, a file must match one of them, and
+    its module one of the module prefixes if any are given, and Lake's
+    ``lakefile.lean`` is never a module of the package.
+    """
+
+    git_ref: str | None = None
+    """Branch, tag or full commit hash to extract.
+
+    None leaves the choice to the version strategy. Read for a package that
+    is extracted from its sources; a doc-gen4 workspace builds the revision
+    that its lakefile requires.
+    """
+
+    max_declarations: int | None = None
+    """Most declarations to take from the package; None for no cap of its own.
+
+    A package that a discovery tool found and that has no cap is held to the
+    default of ``lean_explore.extract.source.parse_worker.PARSE_SETTINGS``.
+    """
+
+    curated: bool = True
+    """Whether somebody chose the package, as for the built-in list and the
+    first registry file. A package that a discovery tool found is not: it is
+    fetched under tighter rules, and what goes wrong with it is held against
+    it alone instead of stopping the run.
+    """
+
+    def has_module_prefix(self, module_name: str) -> bool:
+        """Check a module against the package's module prefixes.
+
+        A prefix matches exactly or followed by ".", so "Lean" does not match
+        "LeanSearchClient".
 
         Args:
             module_name: Fully qualified module name (e.g., 'Mathlib.Data.List').
@@ -72,3 +105,45 @@ class PackageConfig:
             module_name == prefix or module_name.startswith(prefix + ".")
             for prefix in self.module_prefixes
         )
+
+    def should_include_file(self, module_name: str, path: str) -> bool:
+        """Check if a source file belongs to this package.
+
+        Without path globs that is decided by the module prefixes. With
+        them, the file's path must match a glob, and its module a prefix
+        too if the package has any. Lake's ``lakefile.lean``, at the root
+        or in a directory, is then never a module of the package.
+
+        Args:
+            module_name: Module name of the file (e.g., 'Mathlib.Data.List').
+            path: The file's path below the directory that module names are
+                counted from, with ``/`` separators.
+
+        Returns:
+            True if the package indexes the file.
+        """
+        if not self.include:
+            return self.has_module_prefix(module_name)
+        directory = self.source_subdirectory.strip("/")
+        repository_path = f"{directory}/{path}" if directory else path
+        if repository_path.rsplit("/", 1)[-1] == "lakefile.lean":
+            return False
+        if not matches_any(repository_path, self.include):
+            return False
+        return not self.module_prefixes or self.has_module_prefix(module_name)
+
+    def should_include_module(self, module_name: str) -> bool:
+        """Check if a module belongs to this package.
+
+        The module's file is taken to be where its name says, which holds
+        unless a directory on the way has a dot in its name; a caller that
+        has the file uses ``should_include_file``.
+
+        Args:
+            module_name: Fully qualified module name (e.g., 'Mathlib.Data.List').
+
+        Returns:
+            True if the package indexes the module.
+        """
+        path = module_name.replace(".", "/") + ".lean"
+        return self.should_include_file(module_name, path)

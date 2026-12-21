@@ -28,6 +28,7 @@ from lean_explore.extract.docgen.lean_source import select_source_lines
 from lean_explore.extract.packages.config import PackageConfig
 from lean_explore.extract.source.context import context_source_files
 from lean_explore.extract.source.fetch import read_commit, source_directory
+from lean_explore.extract.source.files import lean_files
 from lean_explore.extract.source.statement_context import (
     StatementContext,
     statement_contexts,
@@ -45,8 +46,6 @@ _UNSTORED_KINDS = {
     "where_decl",
 }
 """Parser kinds that doc-gen4 extraction does not store as declarations."""
-
-_IGNORED_DIRECTORIES = {".git", ".lake", "lake-packages"}
 
 
 def load_parser() -> ModuleType:
@@ -128,29 +127,36 @@ def source_link_base(git_url: str, commit: str) -> str:
     return f"{git_url.rstrip('/').removesuffix('.git')}/blob/{commit}/"
 
 
-def _module_name(path: Path, root: Path) -> str:
-    """Return the Lean module name of a source file below ``root``."""
-    return ".".join(path.relative_to(root).with_suffix("").parts)
-
-
 def package_files(
-    source_root: Path, include_module: Callable[[str], bool]
+    source_root: Path,
+    include_file: Callable[[str, str], bool],
+    repository_root: Path | None = None,
 ) -> list[Path]:
-    """List the package's Lean files whose modules the package includes.
+    """List the Lean files that the package includes.
 
     Args:
-        source_root: Root of the package's repository checkout.
-        include_module: Predicate selecting the package's modules.
+        source_root: Directory that the package's module names are counted
+            from: its repository checkout or a directory of it.
+        include_file: Predicate selecting the package's files. It is given
+            the module name and the file's path below ``source_root`` as it
+            is on disk, which the module name does not determine when a
+            directory has a dot in its name.
+        repository_root: The checkout that the files must be part of. A
+            repository can hold a link to any path of the machine that reads
+            it; a file that such a link leads to outside the checkout is not
+            the package's and is left out, and nothing is read if
+            ``source_root`` itself leads outside. None reads every file.
 
     Returns:
         The matching ``.lean`` files, sorted by path.
     """
-    return sorted(
-        path
-        for path in source_root.rglob("*.lean")
-        if not _IGNORED_DIRECTORIES & set(path.relative_to(source_root).parts)
-        and include_module(_module_name(path, source_root))
-    )
+    selected = []
+    for path in lean_files(source_root, repository_root):
+        relative = path.relative_to(source_root)
+        module_name = ".".join(relative.with_suffix("").parts)
+        if include_file(module_name, relative.as_posix()):
+            selected.append(path)
+    return selected
 
 
 def is_stored(declaration: dict[str, Any], include_approximate: bool) -> bool:
@@ -284,17 +290,19 @@ def _set_dependencies(
 def parse_package_sources(
     source_root: Path,
     link_base: str,
-    include_module: Callable[[str], bool],
+    include_file: Callable[[str, str], bool],
     include_approximate: bool = False,
     known_names: Collection[str] = (),
     context_paths: Sequence[Path] = (),
+    repository_root: Path | None = None,
 ) -> list[Declaration]:
     """Parse a package checkout into declaration rows.
 
     Args:
         source_root: Root of the package's repository checkout.
         link_base: URL prefix for source links, from ``source_link_base``.
-        include_module: Predicate selecting the package's modules.
+        include_file: Predicate selecting the package's files by module name
+            and path; see ``package_files``.
         include_approximate: Also keep names that a naming rule derived, such
             as ``to_additive`` translations without a written name. They are
             guesses and can name declarations that do not exist.
@@ -306,11 +314,13 @@ def parse_package_sources(
             nothing) and the declarations that fields are looked up in. A
             file takes part in the modules that import it, so its path must
             end with its module name, as ``.../Init/Core.lean`` does.
+        repository_root: The checkout that every file read must be part of;
+            see ``package_files``.
 
     Returns:
         One row per stored declaration name, in file order.
     """
-    paths = package_files(source_root, include_module)
+    paths = package_files(source_root, include_file, repository_root)
     known_names = frozenset(known_names)
     rows = _read_rows(
         paths, source_root, link_base, include_approximate, known_names, context_paths
@@ -342,6 +352,7 @@ def extract_source_package(
         return []
     link_base = source_link_base(package_config.git_url, read_commit(directory))
     context_paths = context_source_files(lean_root, package_config)
+    repository_root = directory
     subdirectory = package_config.source_subdirectory.strip("/")
     if subdirectory:
         # Modules are named from the subdirectory, links from the repository.
@@ -355,7 +366,8 @@ def extract_source_package(
     return parse_package_sources(
         directory,
         link_base,
-        package_config.should_include_module,
+        package_config.should_include_file,
         known_names=known_names,
         context_paths=context_paths,
+        repository_root=repository_root,
     )

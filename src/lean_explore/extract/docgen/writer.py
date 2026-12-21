@@ -10,7 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from lean_explore.extract.docgen.common import new_progress
 from lean_explore.extract.types import Declaration
 from lean_explore.models import Declaration as DBDeclaration
-from lean_explore.models import StatementContext, create_table_if_missing
+from lean_explore.models import (
+    DeclarationPackage,
+    StatementContext,
+    create_table_if_missing,
+)
 
 
 def declaration_values(declaration: Declaration) -> dict[str, str | None]:
@@ -56,6 +60,15 @@ def _context_statement(declaration: Declaration) -> Insert:
     )
 
 
+def _package_statement(declaration: Declaration) -> Insert:
+    """Build an insert recording the package a declaration was read from."""
+    return (
+        insert(DeclarationPackage)
+        .values(name=declaration.name, package=declaration.package)
+        .on_conflict_do_nothing(index_elements=["name"])
+    )
+
+
 async def insert_declarations_batch(
     session: AsyncSession, declarations: list[Declaration], batch_size: int = 1000
 ) -> int:
@@ -81,10 +94,12 @@ async def insert_declarations_batch(
         )
 
         async with session.begin():
+            # A database made by an earlier version lacks these tables.
+            connection = await session.connection()
             if any(declaration.statement_context for declaration in declarations):
-                # A database made by an earlier version has no such table.
-                connection = await session.connection()
                 await connection.run_sync(create_table_if_missing, StatementContext)
+            if any(declaration.package for declaration in declarations):
+                await connection.run_sync(create_table_if_missing, DeclarationPackage)
             for i in range(0, len(declarations), batch_size):
                 for declaration in declarations[i : i + batch_size]:
                     result = await session.execute(_insert_statement(declaration))
@@ -93,6 +108,8 @@ async def insert_declarations_batch(
                     # A skipped duplicate keeps the context of the stored row.
                     if inserted and declaration.statement_context:
                         await session.execute(_context_statement(declaration))
+                    if inserted and declaration.package:
+                        await session.execute(_package_statement(declaration))
                     progress.update(task, advance=1)
 
     return inserted_count

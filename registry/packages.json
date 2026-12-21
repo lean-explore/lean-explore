@@ -1,0 +1,152 @@
+{
+  "version": 1,
+  "packages": [
+    {
+      "name": "lean",
+      "repo": "https://github.com/leanprover/lean4",
+      "ref": "latest-tag",
+      "licence": "Apache-2.0",
+      "module_root": "src",
+      "module_prefixes": ["Init", "Std", "Lean"],
+      "depends_on": []
+    },
+    {
+      "name": "batteries",
+      "repo": "https://github.com/leanprover-community/batteries",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["Batteries"],
+      "depends_on": ["lean"]
+    },
+    {
+      "name": "mathlib",
+      "repo": "https://github.com/leanprover-community/mathlib4",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["Mathlib"],
+      "depends_on": ["lean", "batteries"]
+    },
+    {
+      "name": "physlean",
+      "repo": "https://github.com/leanprover-community/physlib",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["Physlib", "PhyslibAlpha", "QuantumInfo"],
+      "depends_on": ["mathlib"]
+    },
+    {
+      "name": "flt",
+      "repo": "https://github.com/ImperialCollegeLondon/FLT",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["FLT"],
+      "depends_on": ["mathlib"]
+    },
+    {
+      "name": "formal-conjectures",
+      "repo": "https://github.com/google-deepmind/formal-conjectures",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["FormalConjectures", "FormalConjecturesForMathlib"],
+      "depends_on": ["mathlib"]
+    },
+    {
+      "name": "tauceti",
+      "repo": "https://github.com/TauCetiProject/TauCeti",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["TauCeti"],
+      "depends_on": ["mathlib"]
+    },
+    {
+      "name": "riemann-hypothesis",
+      "repo": "https://github.com/leanprover-community/riemann-hypothesis",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_root": "src",
+      "module_prefixes": ["Lib", "New", "Statements", "Main"],
+      "depends_on": ["mathlib", "tauceti"]
+    },
+    {
+      "name": "cslib",
+      "repo": "https://github.com/leanprover/cslib",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["Cslib"],
+      "depends_on": ["mathlib"]
+    },
+    {
+      "name": "aesop",
+      "repo": "https://github.com/leanprover-community/aesop",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["Aesop"],
+      "depends_on": ["batteries"]
+    },
+    {
+      "name": "qq",
+      "repo": "https://github.com/leanprover-community/quote4",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["Qq"],
+      "depends_on": ["lean"]
+    },
+    {
+      "name": "plausible",
+      "repo": "https://github.com/leanprover-community/plausible",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["Plausible"],
+      "depends_on": ["lean"]
+    },
+    {
+      "name": "iris",
+      "repo": "https://github.com/leanprover-community/iris-lean",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_root": "Iris",
+      "module_prefixes": ["Iris"],
+      "depends_on": ["qq", "batteries"]
+    },
+    {
+      "name": "foundation",
+      "repo": "https://github.com/FormalizedFormalLogic/Foundation",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["Foundation"],
+      "depends_on": ["mathlib"]
+    },
+    {
+      "name": "qeclean",
+      "repo": "https://github.com/QECLean/QECLean",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["QEC"],
+      "depends_on": ["mathlib"]
+    },
+    {
+      "name": "comppoly",
+      "repo": "https://github.com/Verified-zkEVM/CompPoly",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["CompPoly"],
+      "depends_on": ["mathlib"]
+    },
+    {
+      "name": "vcvio",
+      "repo": "https://github.com/Verified-zkEVM/VCVio",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["VCVio", "HashSig", "LatticeCrypto", "ToMathlib"],
+      "depends_on": ["mathlib"]
+    },
+    {
+      "name": "arklib",
+      "repo": "https://github.com/Verified-zkEVM/ArkLib",
+      "ref": "HEAD",
+      "licence": "Apache-2.0",
+      "module_prefixes": ["ArkLib"],
+      "depends_on": ["mathlib", "vcvio", "comppoly"]
+    }
+  ]
+}

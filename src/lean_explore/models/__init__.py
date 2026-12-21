@@ -6,6 +6,7 @@ This package contains database models and type definitions for search results.
 from lean_explore.models.search_db import (
     Base,
     Declaration,
+    DeclarationPackage,
     ExtractionState,
     InformalizationInput,
     StatementContext,
@@ -24,6 +25,7 @@ from lean_explore.models.search_types import (
 __all__ = [
     "Base",
     "Declaration",
+    "DeclarationPackage",
     "ExtractionState",
     "InformalizationInput",
     "SearchResult",

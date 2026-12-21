@@ -34,3 +34,7 @@ class Declaration(BaseModel):
     statement_note: str | None = None
     """How the declaration differs from ``statement_context``, when that is
     the statement of the declaration it is an alias of or is generated from."""
+
+    package: str | None = None
+    """Registry name of the package the declaration was read from, which
+    extraction of several packages fills in."""

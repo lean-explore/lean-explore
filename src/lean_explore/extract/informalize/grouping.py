@@ -3,9 +3,12 @@
 Asking for several declarations in one request shares the instructions and
 the definitions of their terms, and with a command-line provider the tool's
 own per-request overhead. Declarations of one module are grouped in file
-order, since neighbours use the same terms. A model can leave a name out of a
-grouped answer or return something that is not the requested JSON object, so
-an answer is read strictly and whatever is missing is asked for again alone.
+order, since neighbours use the same terms. Two packages can each have a
+module of one name; theirs are not grouped, so that nothing written in one
+package is before the model when it describes another. A model can leave a
+name out of a grouped answer or return something that is not the requested
+JSON object, so an answer is read strictly and whatever is missing is asked
+for again alone.
 """
 
 import json
@@ -15,10 +18,13 @@ from typing import Protocol, TypeVar
 
 
 class _InModule(Protocol):
-    """A declaration with the module it belongs to."""
+    """A declaration with the module and the package it belongs to."""
 
     @property
     def module(self) -> str: ...
+
+    @property
+    def package(self) -> str | None: ...
 
 
 ItemT = TypeVar("ItemT", bound=_InModule)
@@ -32,8 +38,8 @@ def plan_groups(declarations: Sequence[ItemT], group_size: int) -> list[list[Ite
         group_size: Largest number of declarations in one request.
 
     Returns:
-        Groups of consecutive declarations of one module, at most
-        ``group_size`` each.
+        Groups of consecutive declarations of one module of one package, at
+        most ``group_size`` each.
 
     Raises:
         ValueError: If ``group_size`` is not positive.
@@ -41,7 +47,9 @@ def plan_groups(declarations: Sequence[ItemT], group_size: int) -> list[list[Ite
     if group_size < 1:
         raise ValueError("group_size must be at least 1")
     groups = []
-    for _, in_module in groupby(declarations, key=lambda item: item.module):
+    for _, in_module in groupby(
+        declarations, key=lambda item: (item.module, item.package)
+    ):
         members = list(in_module)
         for start in range(0, len(members), group_size):
             groups.append(members[start : start + group_size])
