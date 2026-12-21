@@ -15,10 +15,10 @@ import shutil
 from collections.abc import AsyncIterator, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
-from typing import Any
 
 import click
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from typing_extensions import Unpack
 
 from lean_explore.extract.lock import (
     ExtractionBusyError,
@@ -27,6 +27,7 @@ from lean_explore.extract.lock import (
     sources_lock,
 )
 from lean_explore.extract.options import (
+    StepSettings,
     embedding_devices_for,
     embedding_options,
     informalize_options,
@@ -444,7 +445,7 @@ def main(
     embedding_devices: str,
     prune: Prune,
     verbose: bool,
-    **step_settings: Any,
+    **step_settings: Unpack[StepSettings],
 ) -> None:
     """Run the Lean declaration extraction and enrichment pipeline.
 

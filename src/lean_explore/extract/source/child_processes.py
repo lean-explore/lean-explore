@@ -25,17 +25,18 @@ import os
 import signal
 import subprocess
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from pathlib import Path
 from types import FrameType
-from typing import Any, NoReturn
+from typing import IO, NoReturn
 
 GRACE_SECONDS = 5.0
 """How long a program may take to stop when asked to, before it is killed."""
 
 _ENDING_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
 
-_running: set[subprocess.Popen] = set()
+_running: set[subprocess.Popen[str]] = set()
 _inherited: set[int] = set()
 _ending = threading.Event()
 
@@ -44,7 +45,7 @@ class RunEndingError(RuntimeError):
     """A program is not run any further, because a signal is ending the run."""
 
 
-def _signal_group(process: subprocess.Popen, number: int) -> None:
+def _signal_group(process: subprocess.Popen[str], number: int) -> None:
     """Send a signal to a program and to everything it started."""
     try:
         os.killpg(process.pid, number)
@@ -54,7 +55,7 @@ def _signal_group(process: subprocess.Popen, number: int) -> None:
         process.send_signal(number)
 
 
-def stop(process: subprocess.Popen) -> None:
+def stop(process: subprocess.Popen[str]) -> None:
     """End a program with everything it started, and wait until it has.
 
     Args:
@@ -84,12 +85,23 @@ def check_run_goes_on() -> None:
 
 
 @contextmanager
-def child_process(command: Sequence[str], **options: Any) -> Iterator[subprocess.Popen]:
-    """Start a program and stop it when the block is left.
+def child_process(
+    command: Sequence[str],
+    *,
+    environment: Mapping[str, str] | None = None,
+    directory: Path | None = None,
+    output: int = subprocess.DEVNULL,
+    errors: int | IO[bytes] = subprocess.DEVNULL,
+) -> Iterator[subprocess.Popen[str]]:
+    """Start a program without input and stop it when the block is left.
 
     Args:
         command: The program and its arguments.
-        **options: Further arguments of ``subprocess.Popen``.
+        environment: Its environment variables; None for those of this process.
+        directory: The directory it runs in; None for the current one.
+        output: Where its standard output goes, such as ``subprocess.PIPE``,
+            which is read as text.
+        errors: The same for its standard error; a file can be given too.
 
     Yields:
         The started program.
@@ -99,7 +111,16 @@ def child_process(command: Sequence[str], **options: Any) -> Iterator[subprocess
     """
     check_run_goes_on()
     process = subprocess.Popen(
-        command, start_new_session=True, pass_fds=tuple(_inherited), **options
+        command,
+        cwd=directory,
+        env=environment,
+        stdin=subprocess.DEVNULL,
+        stdout=output,
+        stderr=errors,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+        pass_fds=tuple(_inherited),
     )
     _running.add(process)
     try:
@@ -109,7 +130,7 @@ def child_process(command: Sequence[str], **options: Any) -> Iterator[subprocess
     finally:
         if process.poll() is None:
             stop(process)
-        for pipe in (process.stdin, process.stdout, process.stderr):
+        for pipe in (process.stdout, process.stderr):
             if pipe is not None:
                 pipe.close()
         _running.discard(process)
@@ -137,7 +158,7 @@ def children_end_with_the_run(lock_descriptor: int | None = None) -> Iterator[No
         Nothing. Signal handlers can only be set in the main thread, so in
         another one the programs do no more than inherit the lock.
     """
-    previous: dict[int, Any] = {}
+    previous: dict[int, Callable[[int, FrameType | None], object] | int] = {}
     if threading.current_thread() is threading.main_thread():
         for name in _ENDING_SIGNALS:
             number = getattr(signal, name, None)

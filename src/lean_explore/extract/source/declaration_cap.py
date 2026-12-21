@@ -25,7 +25,7 @@ def _names_within(
     declarations: Sequence[Declaration], cap: int | None, max_characters: int | None
 ) -> frozenset[str]:
     """Take declarations by the rank of their names until a limit is reached."""
-    names = set()
+    names: set[str] = set()
     characters = 0
     for declaration in sorted(declarations, key=lambda row: _rank(row.name)):
         characters += _length(declaration)

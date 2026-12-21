@@ -36,7 +36,6 @@ from collections import Counter
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -74,6 +73,7 @@ from lean_explore.extract.types import Declaration
 from lean_explore.extract.update_rows import (
     EXTRACTED_COLUMNS,
     NEXT_ID_KEY,
+    Row,
     insert_rows,
     next_id,
     record_state,
@@ -172,7 +172,7 @@ class _Changes:
     """The writes that make the stored rows match the parsed declarations."""
 
     added: list[Declaration] = field(default_factory=list)
-    changed: list[dict[str, Any]] = field(default_factory=list)
+    changed: list[Row] = field(default_factory=list)
     reindexed: int = 0
     """Changed rows that differ in more than their source link."""
     removed: list[str] = field(default_factory=list)

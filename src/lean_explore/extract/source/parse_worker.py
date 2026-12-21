@@ -223,7 +223,7 @@ def _resident_bytes(process_id: int) -> int:
         return 0  # It has just ended.
 
 
-def _wait(process: subprocess.Popen, settings: ParseSettings) -> int:
+def _wait(process: subprocess.Popen[str], settings: ParseSettings) -> int:
     """Wait for the child and return its exit status.
 
     Raises:
@@ -257,11 +257,7 @@ def _run_worker(command: list[str], errors: Path, settings: ParseSettings) -> No
     with (
         errors.open("wb") as stream,
         child_process(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=stream,
-            env=_worker_environment(),
+            command, environment=_worker_environment(), errors=stream
         ) as process,
     ):
         status = _wait(process, settings)
