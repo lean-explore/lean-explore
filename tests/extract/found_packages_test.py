@@ -145,6 +145,26 @@ async def test_curated_package_gets_a_name_it_starts_to_declare(index):
     assert "/origins/curated/" in (await index.rows("Late"))["Late.x"][1]
 
 
+@pytest.mark.parametrize("curated", [True, False])
+async def test_package_missing_for_one_night_keeps_its_descriptions(index, curated):
+    """A changed copy of its files gets neither its names nor its rows."""
+    text = "def X.a : Nat := 1\n\ntheorem X.t : 1 = 1 := rfl\n"
+    index.write("mine", {"A.lean": text})
+    index.write("fork", {"A.lean": text.replace("Nat := 1", "Int := 2")})
+    mine, no_entry = {"mine": {}}, {}
+    listed = (mine, no_entry) if curated else (no_entry, mine)
+    index.register({"curated": {}, **listed[0]}, listed[1])
+    await index.update()
+    await index.describe()
+    before = await index.rows("X.")
+
+    for night in (({}, {}), listed):
+        index.register({"curated": {}, **night[0]}, {"fork": {}, **night[1]})
+        summary = await index.update()
+        assert (summary.changed, summary.stale) == (0, 0)
+        assert await index.rows("X.") == before
+
+
 async def test_uses_in_found_packages_do_not_change_curated_prompts(index, monkeypatch):
     """A term does not become too common to quote because others use it."""
     monkeypatch.setattr(terms, "COMMON_USE_COUNT", 100)

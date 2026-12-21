@@ -58,3 +58,17 @@ def test_name_left_out_is_no_dependency():
         row.dependencies = _names(rows)
     kept, _ = limit_declarations(rows, 4)
     assert all(row.dependencies == _names(kept) for row in kept)
+
+
+def test_total_size_is_limited_by_the_same_choice():
+    """Long declarations fill a package's allowance sooner."""
+    names = [f"n{i}" for i in range(50)]
+    rows = _declarations(*names)
+    for row in rows:
+        row.source_text = "x" * 10
+
+    kept, left_out = limit_declarations(rows, None, max_characters=205)
+
+    assert (len(kept), left_out) == (20, 30)
+    assert _names(kept) == _names(limit_declarations(rows, 20)[0])
+    assert limit_declarations(rows, 50, max_characters=500) == (rows, 0)

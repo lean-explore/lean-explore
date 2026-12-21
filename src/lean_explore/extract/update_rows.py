@@ -4,10 +4,19 @@ These are the statements of ``lean_explore.extract.update``, each run inside
 the transaction of the update that calls it.
 """
 
-from collections.abc import Iterable, Sequence
-from typing import Any, cast
+from collections.abc import Iterable, Mapping, Sequence
+from typing import cast
 
-from sqlalchemy import Table, bindparam, delete, func, insert, select, update
+from sqlalchemy import (
+    Executable,
+    Table,
+    bindparam,
+    delete,
+    func,
+    insert,
+    select,
+    update,
+)
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,6 +49,9 @@ Such a statement is written against the table: the ORM would try to keep
 loaded objects in step with it, which it cannot do for these.
 """
 
+Row = Mapping[str, str | int | None]
+"""The values a statement is run with once, by the name of its parameter."""
+
 EXTRACTED_COLUMNS = (
     DBDeclaration.module,
     DBDeclaration.docstring,
@@ -56,7 +68,7 @@ async def stored_state(session: AsyncSession) -> dict[str, str]:
 
 
 async def execute_many(
-    session: AsyncSession, statement: Any, rows: Sequence[dict[str, Any]]
+    session: AsyncSession, statement: Executable, rows: Sequence[Row]
 ) -> None:
     """Run a statement once per row, a batch at a time."""
     for batch in chunked(rows, 1000):
@@ -89,7 +101,7 @@ async def insert_rows(
 
 
 async def write_rows(
-    session: AsyncSession, changed: Sequence[dict[str, Any]], removed: Iterable[str]
+    session: AsyncSession, changed: Sequence[Row], removed: Iterable[str]
 ) -> None:
     """Replace the changed declaration rows and delete those that are gone.
 

@@ -24,7 +24,6 @@ import logging
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 from lean_explore.extract.packages.config import (
     ExtractionMethod,
@@ -56,8 +55,25 @@ DEFAULT_ALLOWED_HOSTS = ("github.com",)
 """Hosts a package of a file after the first may be fetched from."""
 
 
+def _entries(document: object, source: str) -> list[object]:
+    """Return the entries of a decoded registry document.
+
+    Raises:
+        RegistryError: If the document is not a registry of this version.
+    """
+    entries = document.get("packages") if isinstance(document, dict) else None
+    if not isinstance(document, dict) or not isinstance(entries, list):
+        raise RegistryError(f"{source}: expected an object with a 'packages' list")
+    if document.get("version") != REGISTRY_FORMAT_VERSION:
+        raise RegistryError(
+            f"{source}: version must be {REGISTRY_FORMAT_VERSION}, "
+            f"not {str(document.get('version'))[:80]!r}"
+        )
+    return entries
+
+
 def parse_document(
-    document: Any,
+    document: object,
     source: str = "registry",
     allow_file_urls: bool = False,
     allowed_hosts: Collection[str] | None = None,
@@ -81,15 +97,8 @@ def parse_document(
         RegistryError: If the document is not a registry, or it is read
             strictly and an entry is malformed.
     """
-    if not isinstance(document, dict) or not isinstance(document.get("packages"), list):
-        raise RegistryError(f"{source}: expected an object with a 'packages' list")
-    if document.get("version") != REGISTRY_FORMAT_VERSION:
-        raise RegistryError(
-            f"{source}: version must be {REGISTRY_FORMAT_VERSION}, "
-            f"not {str(document.get('version'))[:80]!r}"
-        )
     packages, problems = [], []
-    for entry in document["packages"]:
+    for entry in _entries(document, source):
         try:
             packages.append(parse_package(entry, allow_file_urls, allowed_hosts))
         except RegistryError as error:
@@ -189,7 +198,7 @@ def _replace_curated(package: RegistryPackage) -> RegistryPackage:
     return replace(package, curated=False)
 
 
-def _read_document(path: Path) -> Any:
+def _read_document(path: Path) -> object:
     """Read a registry file as JSON.
 
     Raises:
@@ -249,7 +258,7 @@ def load_registry(
             logger.error("Leaving out a registry file: %s", error)
             UNREAD_REGISTRY_FILES.append(str(path))
             continue
-        if len(found) < len(document["packages"]):
+        if len(found) < len(_entries(document, str(path))):
             UNREAD_REGISTRY_FILES.append(str(path))
         groups.append(found)
     return merge_packages(groups)

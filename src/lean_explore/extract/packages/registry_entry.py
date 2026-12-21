@@ -10,9 +10,8 @@ that writes a registry can record more.
 """
 
 import re
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from typing import Any
 
 from lean_explore.extract.packages.globs import (
     IGNORED_DIRECTORIES,
@@ -113,7 +112,7 @@ def _glob_problem(glob: str) -> str | None:
 
 
 def _string_list(
-    entry: Mapping[str, Any], key: str, limit: int, problems: list[str]
+    entry: Mapping[str, object], key: str, limit: int, problems: list[str]
 ) -> tuple[str, ...]:
     """Read an optional list of strings, recording a problem if malformed."""
     value = entry.get(key, [])
@@ -126,63 +125,98 @@ def _string_list(
     return tuple(value)
 
 
-def _licence(entry: Mapping[str, Any]) -> object:
-    """Return the licence of an entry, under either spelling of the field."""
-    return entry.get("licence", entry.get("license"))
+def _text(
+    entry: Mapping[str, object], key: str, pattern: re.Pattern[str]
+) -> str | None:
+    """Read a field that must be a string of a set form; None if it is not."""
+    value = entry.get(key)
+    return value if isinstance(value, str) and pattern.fullmatch(value) else None
 
 
-def _required_problems(entry: Mapping[str, Any]) -> list[str]:
-    """Check the name, ref and licence of one entry."""
-    problems = []
-    name = entry.get("name")
-    if not isinstance(name, str) or not _NAME.fullmatch(name):
+def _name(entry: Mapping[str, object], problems: list[str]) -> str:
+    """Read the name, recording a problem if it is malformed."""
+    name = _text(entry, "name", _NAME)
+    if name is None:
         problems.append(
             "name must be lower-case letters, digits, '.', '_' or '-', "
-            f"not {str(name)[:80]!r}"
+            f"not {str(entry.get('name'))[:80]!r}"
         )
-    ref = entry.get("ref")
-    if not isinstance(ref, str) or not _REF.fullmatch(ref) or ".." in ref:
+    return name or ""
+
+
+def _ref(entry: Mapping[str, object], problems: list[str]) -> str:
+    """Read the ref, recording a problem if it is malformed."""
+    ref = _text(entry, "ref", _REF)
+    if ref is None or ".." in ref:
         problems.append(
             f"ref must be HEAD, latest-tag, a branch, a tag or a commit, "
-            f"not {str(ref)[:80]!r}"
+            f"not {str(entry.get('ref'))[:80]!r}"
         )
-    licence = _licence(entry)
-    usable = isinstance(licence, str) and 0 < len(licence.strip()) <= _SHORT_TEXT
-    if not usable:
-        problems.append("licence must be a non-empty SPDX identifier")
-    return problems
+    return ref or ""
 
 
-def _optional_problems(
-    entry: Mapping[str, Any], lists: Mapping[str, Sequence[str]]
-) -> list[str]:
-    """Check the optional fields of one entry."""
-    problems = []
+def _licence(entry: Mapping[str, object], problems: list[str]) -> str:
+    """Read the licence, under either spelling of the field."""
+    licence = entry.get("licence", entry.get("license"))
+    if isinstance(licence, str) and 0 < len(licence.strip()) <= _SHORT_TEXT:
+        return licence.strip()
+    problems.append("licence must be a non-empty SPDX identifier")
+    return ""
+
+
+def _cap(entry: Mapping[str, object], problems: list[str]) -> int | None:
+    """Read the optional cap on the declarations."""
     cap = entry.get("max_declarations")
-    if cap is not None and (
-        not isinstance(cap, int) or isinstance(cap, bool) or cap < 1
-    ):
-        problems.append("max_declarations must be a positive integer")
-    root = entry.get("module_root", "")
-    inside = isinstance(root, str) and _MODULE_ROOT.fullmatch(root)
-    if not inside or _leaves_repository(root):
+    if cap is None:
+        return None
+    if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1:
+        return cap
+    problems.append("max_declarations must be a positive integer")
+    return None
+
+
+def _module_root(entry: Mapping[str, object], problems: list[str]) -> str:
+    """Read the optional directory that module names are counted from."""
+    root = _text({"module_root": "", **entry}, "module_root", _MODULE_ROOT)
+    if root is None or _leaves_repository(root):
         problems.append("module_root must be a path inside the repository's sources")
-    problems.extend(filter(None, map(_glob_problem, lists["include"])))
+        return ""
+    return root.strip("/")
+
+
+def _repository(
+    entry: Mapping[str, object],
+    allow_file_urls: bool,
+    allowed_hosts: Collection[str] | None,
+    problems: list[str],
+) -> str:
+    """Read the repository's address in its one written form."""
+    address = entry.get("repo")
+    try:
+        return canonical_repository(address, allow_file_urls, allowed_hosts)
+    except RepositoryAddressError as error:
+        problems.append(f"repo {str(address)[:80]!r}: {error}")
+        return ""
+
+
+def _list_problems(package: RegistryPackage) -> list[str]:
+    """Check the globs, module prefixes and dependencies of a package."""
+    problems = [problem for glob in package.include if (problem := _glob_problem(glob))]
     problems.extend(
         f"module prefix {prefix[:80]!r} must be a module name"
-        for prefix in lists["module_prefixes"]
+        for prefix in package.module_prefixes
         if not _MODULE_PREFIX.fullmatch(prefix)
     )
     problems.extend(
         f"depends_on names {name[:80]!r}, which cannot be a registry name"
-        for name in lists["depends_on"]
+        for name in package.depends_on
         if not _NAME.fullmatch(name)
     )
     return problems
 
 
 def parse_package(
-    entry: Any,
+    entry: object,
     allow_file_urls: bool = False,
     allowed_hosts: Collection[str] | None = None,
 ) -> RegistryPackage:
@@ -203,34 +237,22 @@ def parse_package(
     """
     if not isinstance(entry, dict):
         raise RegistryError(f"a package must be an object, not {str(entry)[:80]!r}")
-    problems = _required_problems(entry)
-    repository = ""
-    try:
-        repository = canonical_repository(
-            entry.get("repo"), allow_file_urls, allowed_hosts
-        )
-    except RepositoryAddressError as error:
-        problems.append(f"repo {str(entry.get('repo'))[:80]!r}: {error}")
-    limits = {
-        "include": MAX_GLOBS,
-        "module_prefixes": MAX_LIST_ENTRIES,
-        "depends_on": MAX_LIST_ENTRIES,
-    }
-    lists = {
-        key: _string_list(entry, key, limit, problems) for key, limit in limits.items()
-    }
-    problems.extend(_optional_problems(entry, lists))
+    problems: list[str] = []
+    package = RegistryPackage(
+        name=_name(entry, problems),
+        ref=_ref(entry, problems),
+        licence=_licence(entry, problems),
+        repo=_repository(entry, allow_file_urls, allowed_hosts, problems),
+        include=_string_list(entry, "include", MAX_GLOBS, problems),
+        module_prefixes=_string_list(
+            entry, "module_prefixes", MAX_LIST_ENTRIES, problems
+        ),
+        depends_on=_string_list(entry, "depends_on", MAX_LIST_ENTRIES, problems),
+        max_declarations=_cap(entry, problems),
+        module_root=_module_root(entry, problems),
+    )
+    problems.extend(_list_problems(package))
     if problems:
         name = str(entry.get("name", "?"))[:80]
         raise RegistryError(f"{name}: " + "; ".join(problems))
-    return RegistryPackage(
-        name=entry["name"],
-        repo=repository,
-        ref=entry["ref"],
-        licence=str(_licence(entry)).strip(),
-        include=lists["include"],
-        module_root=entry.get("module_root", "").strip("/"),
-        module_prefixes=lists["module_prefixes"],
-        depends_on=lists["depends_on"],
-        max_declarations=entry.get("max_declarations"),
-    )
+    return package

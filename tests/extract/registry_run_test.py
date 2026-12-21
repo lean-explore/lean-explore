@@ -151,6 +151,27 @@ def test_package_absent_for_a_short_time_is_not_pruned(machine):
     assert "found" in machine.names() and "found" in machine.clones()
 
 
+def test_clones_are_removed_package_by_package(machine):
+    """Each waits its days, and none with files that are nowhere else goes."""
+    empty, notes = (
+        machine.repository(name, "-- nothing\n") for name in ("empty", "notes")
+    )
+    packages = {"stays": machine.stays, "found": machine.found}
+    machine.registry("found.json", **packages, empty=empty, notes=notes)
+    assert machine.run("--run-doc-gen4", "--update").exit_code == 0
+    (machine.directory / "lean" / "notes" / "source" / "mine.txt").write_text("work")
+
+    machine.registry("found.json", **packages)
+    assert machine.run("--update", "--prune-removed").exit_code == 0
+    assert machine.clones() == {"curated", "found", "stays", "empty", "notes"}
+
+    # The declarations of another absent package do not hold up a clone.
+    machine.registry("found.json", stays=machine.stays)
+    assert machine.run("--update", *PRUNE, "--prune-max-fraction", "0").exit_code == 0
+    assert "found" in machine.names()
+    assert machine.clones() == {"curated", "found", "stays", "notes"}
+
+
 def test_run_without_registry_files_is_as_in_a_new_process(machine):
     """What an earlier run installed is not in effect any more."""
     machine.registry("found.json", FOUND=machine.found)

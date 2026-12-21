@@ -36,8 +36,20 @@ from lean_explore.extract.source.reader import extract_source_package, load_pars
 from lean_explore.extract.types import Declaration
 
 MISSING_PARSER_STATUS = 3
-MAX_DECLARATION_CHARACTERS = 100_000
-"""A declaration whose source or statement is longer is left out."""
+MAX_STATEMENT_CHARACTERS = 20_000
+"""A declaration whose statement with its scope, or whose docstring, is longer
+is left out. The longest found among 307,000 declarations of Mathlib and
+twelve other projects are 8,300 and 11,500 characters."""
+
+MAX_SOURCE_CHARACTERS = 200_000
+"""A declaration whose source, with its proof, is longer is left out. The
+longest found in the same projects is 112,000 characters."""
+
+MAX_PACKAGE_CHARACTERS = 50_000_000
+"""Most characters of source, statements and docstrings taken from a package,
+all of which this process holds until the update is written. The same
+projects have 600 to 3,300 characters a declaration, so 10,000 declarations
+stay below 35 million."""
 
 _MAX_ANSWER_BYTES = 512 * 1024 * 1024
 _POLL_SECONDS = 0.1
@@ -94,7 +106,8 @@ class ParsedPackage:
 
     Attributes:
         declarations: The declarations to store.
-        over_cap: How many more the package has than its cap allows.
+        over_cap: How many more the package has than its caps, on their number and
+            on their size in all, allow.
         too_long: How many were left out for their length.
     """
 
@@ -122,8 +135,10 @@ def default_worker_command() -> list[str]:
 
 def _is_short(declaration: Declaration) -> bool:
     """Whether a declaration is of a length somebody could have written."""
-    texts = (declaration.source_text, declaration.statement_context)
-    return all(len(text or "") <= MAX_DECLARATION_CHARACTERS for text in texts)
+    sent = (declaration.statement_context, declaration.docstring)
+    return len(declaration.source_text) <= MAX_SOURCE_CHARACTERS and all(
+        len(text or "") <= MAX_STATEMENT_CHARACTERS for text in sent
+    )
 
 
 def _parse(request: _Request) -> ParsedPackage:
@@ -138,7 +153,9 @@ def _parse(request: _Request) -> ParsedPackage:
         if declaration.statement_context is None and _is_short(declaration):
             declaration.statement_context = statement_text(declaration.source_text)
     short = [declaration for declaration in declarations if _is_short(declaration)]
-    kept, over_cap = limit_declarations(short, request.max_declarations)
+    kept, over_cap = limit_declarations(
+        short, request.max_declarations, MAX_PACKAGE_CHARACTERS
+    )
     return ParsedPackage(kept, over_cap, len(declarations) - len(short))
 
 
@@ -206,7 +223,7 @@ def _resident_bytes(process_id: int) -> int:
         return 0  # It has just ended.
 
 
-def _wait(process: subprocess.Popen, settings: ParseSettings) -> int:
+def _wait(process: subprocess.Popen[str], settings: ParseSettings) -> int:
     """Wait for the child and return its exit status.
 
     Raises:
@@ -240,11 +257,7 @@ def _run_worker(command: list[str], errors: Path, settings: ParseSettings) -> No
     with (
         errors.open("wb") as stream,
         child_process(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=stream,
-            env=_worker_environment(),
+            command, environment=_worker_environment(), errors=stream
         ) as process,
     ):
         status = _wait(process, settings)

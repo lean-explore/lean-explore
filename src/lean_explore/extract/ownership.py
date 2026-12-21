@@ -16,7 +16,9 @@ before one that a discovery tool found, and among curated packages the one
 extracted first. Among found packages the one that has the name keeps it for
 as long as it declares it, wherever the registry lists the two. A found
 package gets a name that another package has stored only when that package
-was read and no longer declares it, or has left the registry.
+was read and no longer declares it. The names of a package that has left the
+registry stay its own until its rows are pruned, as the registry may only
+have missed it once (see :mod:`lean_explore.extract.prune`).
 """
 
 from collections.abc import Callable, Collection, Iterable, Mapping
@@ -132,16 +134,6 @@ async def packages_of_rows(
     return owners | dict(recorded)
 
 
-def _is_free(owner: str | None, present: Collection[str]) -> bool:
-    """Whether a found package may have a stored name that ``owner`` has.
-
-    It may if the owner was read, and so would be chosen if it still
-    declared the name, or if it has left the registry. The name of an owner
-    that was not read this time, or is not known, is not free.
-    """
-    return owner in present or (owner not in PACKAGE_REGISTRY and is_found(owner))
-
-
 def choose_declarations(
     declarations: Iterable[Declaration],
     owners: Mapping[str, str | None],
@@ -157,8 +149,8 @@ def choose_declarations(
 
     Returns:
         For each name, the declaration of the package that is to have it;
-        see the module's description. A name that a package which was not
-        read keeps from a found one is left out.
+        see the module's description. A name that is kept from a found
+        package, for one that was not read or is not registered, is left out.
     """
     chosen: dict[str, Declaration] = {}
     found = []
@@ -174,7 +166,7 @@ def choose_declarations(
             continue
         if name in owners and owners[name] == declaration.package:
             chosen[name] = declaration
-        elif name not in owners or _is_free(owners[name], present):
+        elif name not in owners or owners[name] in present:
             chosen.setdefault(name, declaration)
     return chosen
 

@@ -1,11 +1,12 @@
 """Command-line options shared by the extraction commands, and their parsing."""
 
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, TypeVar, cast
+from typing import TypeVar, cast
 
 import click
+from typing_extensions import TypedDict
 
 from lean_explore.extract.packages.registry_file import (
     DEFAULT_ALLOWED_HOSTS,
@@ -20,6 +21,22 @@ from lean_explore.extract.source.fetch import FETCH_SETTINGS
 from lean_explore.extract.source.parse_worker import PARSE_SETTINGS
 
 CommandT = TypeVar("CommandT", bound=Callable[..., object])
+
+
+class StepSettings(TypedDict):
+    """The options that ``main`` hands to ``run_pipeline`` as they are."""
+
+    informalize_provider: str
+    informalize_model: str | None
+    informalize_reasoning_effort: str | None
+    informalize_group_size: int
+    informalize_max_concurrent: int
+    informalize_limit: int | None
+    embedding_model: str
+    embedding_batch_size: int
+    embedding_limit: int | None
+    embedding_max_seq_length: int
+
 
 _EMBEDDING_OPTIONS = [
     click.option(
@@ -221,7 +238,9 @@ _PRUNE_OPTIONS = [
 ]
 
 
-def _add_options(command: CommandT, options: list) -> CommandT:
+def _add_options(
+    command: CommandT, options: Sequence[Callable[[CommandT], CommandT]]
+) -> CommandT:
     """Add options to a command so that its help lists them in order."""
     for option in reversed(options):
         command = option(command)
@@ -246,33 +265,16 @@ def prune_options(command: CommandT) -> CommandT:
 
     @functools.wraps(command)
     def with_prune(
-        *arguments: Any,
+        *,
         prune_removed: bool,
         prune_max_fraction: float,
         prune_after_days: float,
-        **options: Any,
+        **others: object,
     ) -> object:
         prune = Prune(prune_removed, prune_max_fraction, prune_after_days)
-        return command(*arguments, prune=prune, **options)
+        return command(prune=prune, **others)
 
     return _add_options(cast(CommandT, with_prune), _PRUNE_OPTIONS)
-
-
-def _apply_source_options(options: dict[str, Any]) -> None:
-    """Take the options for fetching and parsing out of a command's options.
-
-    They are put in effect for the rest of the process.
-    """
-    FETCH_SETTINGS.parallel = options.pop("fetch_parallel")
-    FETCH_SETTINGS.timeout_seconds = options.pop("fetch_timeout")
-    FETCH_SETTINGS.max_repository_megabytes = options.pop("fetch_max_megabytes")
-    FETCH_SETTINGS.max_files = options.pop("fetch_max_files")
-    FETCH_SETTINGS.max_lean_file_megabytes = options.pop(
-        "fetch_max_lean_file_megabytes"
-    )
-    PARSE_SETTINGS.timeout_seconds = options.pop("parse_timeout")
-    PARSE_SETTINGS.max_megabytes = options.pop("parse_max_megabytes")
-    PARSE_SETTINGS.max_declarations = options.pop("parse_max_declarations")
 
 
 def registry_options(command: CommandT) -> CommandT:
@@ -289,19 +291,34 @@ def registry_options(command: CommandT) -> CommandT:
 
     @functools.wraps(command)
     def with_registry(
-        *arguments: Any,
+        *,
         registry: tuple[Path, ...],
         registry_allow_file_urls: bool,
         registry_allowed_hosts: str,
-        **options: Any,
+        fetch_parallel: int,
+        fetch_timeout: float,
+        fetch_max_megabytes: int,
+        fetch_max_files: int,
+        fetch_max_lean_file_megabytes: int,
+        parse_timeout: float,
+        parse_max_megabytes: int,
+        parse_max_declarations: int,
+        **others: object,
     ) -> object:
-        _apply_source_options(options)
+        FETCH_SETTINGS.parallel = fetch_parallel
+        FETCH_SETTINGS.timeout_seconds = fetch_timeout
+        FETCH_SETTINGS.max_repository_megabytes = fetch_max_megabytes
+        FETCH_SETTINGS.max_files = fetch_max_files
+        FETCH_SETTINGS.max_lean_file_megabytes = fetch_max_lean_file_megabytes
+        PARSE_SETTINGS.timeout_seconds = parse_timeout
+        PARSE_SETTINGS.max_megabytes = parse_max_megabytes
+        PARSE_SETTINGS.max_declarations = parse_max_declarations
         hosts = [host.lower() for host in split_names(registry_allowed_hosts)]
         try:
             install_registry_files(registry, registry_allow_file_urls, hosts)
         except (ValueError, FileNotFoundError) as error:
             raise click.UsageError(str(error)) from error
-        return command(*arguments, **options)
+        return command(**others)
 
     return _add_options(cast(CommandT, with_registry), _REGISTRY_OPTIONS)
 

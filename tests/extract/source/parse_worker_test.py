@@ -8,6 +8,8 @@ import pytest
 
 from lean_explore.extract.packages.config import PackageConfig
 from lean_explore.extract.source.parse_worker import (
+    MAX_SOURCE_CHARACTERS,
+    MAX_STATEMENT_CHARACTERS,
     PARSE_SETTINGS,
     ParseFailure,
     parse_in_child,
@@ -126,10 +128,17 @@ class TestRealWorker:
         assert (len(parsed.declarations), parsed.over_cap) == (12, 8)
 
     def test_overlong_declaration_is_left_out_alone(self, tmp_path, package):
-        """One generated table does not end up in the index or in a prompt."""
+        """A generated table, or a book in a comment, is no declaration to index."""
         source = tmp_path / "found" / "source" / "Table.lean"
-        source.write_text(f'def table : String := "{"x" * 200_000}"\n')
+        proof = "  simp -- " + "x" * (MAX_STATEMENT_CHARACTERS + 1)
+        source.write_text(
+            f'def table : String := "{"x" * MAX_SOURCE_CHARACTERS}"\n\n'
+            f"theorem long : 1 = 1 := by\n{proof}\n\n"
+            f"/-- {'x' * MAX_STATEMENT_CHARACTERS}y -/\ndef told : Nat := 1\n"
+        )
 
         parsed = parse_in_child(tmp_path, package)
 
-        assert parsed.too_long == 1 and len(parsed.declarations) == 20
+        names = {declaration.name for declaration in parsed.declarations}
+        assert "long" in names, "only its proof is long"
+        assert parsed.too_long == 2 and len(parsed.declarations) == 21

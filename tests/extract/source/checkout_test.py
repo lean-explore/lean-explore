@@ -185,7 +185,7 @@ def _break(clone) -> None:
     (clone / ".git" / "config").write_text("[core\n")
 
 
-def test_named_package_keeps_what_a_new_clone_replaces(origin, clone):
+def test_named_package_keeps_what_a_new_clone_replaces(origin, clone, monkeypatch):
     """It is moved beside the clone, and never replaced by another."""
     kept = clone.with_name("source.replaced")
     (clone / "notes.txt").write_text("my work")
@@ -197,8 +197,11 @@ def test_named_package_keeps_what_a_new_clone_replaces(origin, clone):
     assert (kept / "notes.txt").read_text() == "my work"
 
     _break(clone)
+    downloads = []
+    monkeypatch.setattr(checkout, "_fetch_and_check_out", downloads.append)
     with pytest.raises(RuntimeError, match="still holds"):
-        checkout_sources(origin.as_uri(), "main", clone)
+        checkout._clone(origin.as_uri(), "main", clone, TRUSTED, None)
+    assert not downloads
     assert (kept / "notes.txt").read_text() == "my work" and clone.exists()
 
 

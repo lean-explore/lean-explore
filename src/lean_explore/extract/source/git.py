@@ -36,7 +36,11 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
 
-from lean_explore.extract.source.child_processes import child_process, stop
+from lean_explore.extract.source.child_processes import (
+    check_run_goes_on,
+    child_process,
+    stop,
+)
 
 _PASSED_VARIABLES = (
     "PATH",
@@ -211,7 +215,7 @@ def directory_size(directory: Path) -> int:
 
 
 def _wait(
-    process: subprocess.Popen,
+    process: subprocess.Popen[str],
     command: str,
     timeout_seconds: float,
     size_limit: SizeLimit | None,
@@ -227,7 +231,7 @@ def _wait(
         try:
             return process.communicate(timeout=_POLL_SECONDS)
         except subprocess.TimeoutExpired:
-            pass
+            check_run_goes_on()
         if time.monotonic() > deadline:
             raise GitLimitError(f"{command} was stopped after {timeout_seconds:.0f}s")
         if size_limit is None:
@@ -267,13 +271,10 @@ def run_git(
     command = f"git {' '.join(arguments)}"
     with child_process(
         ["git", *git_options(policy), *arguments],
-        cwd=cwd,
-        env=git_environment(policy),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
+        directory=cwd,
+        environment=git_environment(policy),
+        output=subprocess.PIPE,
+        errors=subprocess.PIPE,
     ) as process:
         output, errors = _wait(process, command, policy.timeout_seconds, size_limit)
     if process.returncode != 0:
@@ -305,13 +306,9 @@ def git_lines(
     expired = threading.Event()
     with child_process(
         ["git", *git_options(policy), *arguments],
-        cwd=cwd,
-        env=git_environment(policy),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        text=True,
-        errors="replace",
+        directory=cwd,
+        environment=git_environment(policy),
+        output=subprocess.PIPE,
     ) as process:
 
         def expire() -> None:

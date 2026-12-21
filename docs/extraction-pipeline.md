@@ -261,17 +261,23 @@ python -m lean_explore.extract --run-doc-gen4 --update \
   package is the first one with a module prefix of its module, and a row
   that no prefix covers belongs to no package and is never deleted.
 - A package that was taken out of the registry keeps its rows and its
-  clone. The log says how many declarations and clones that is. With
+  clone, and its names stay its own: another package of a file after the
+  first does not get them, so that a package that is missing for one night
+  loses nothing. An entry that is given a new name counts as another
+  package. The log says how many declarations and clones are kept. With
   `--prune-removed` they are deleted instead: the declarations recorded for
-  packages that are no longer registered, and `lean/<name>/source` of each.
+  packages that are no longer registered, and `lean/<name>/source` of each
+  package that has none left. A clone that holds modified or untracked files
+  is kept, with a warning. A name that is freed goes to another package that
+  declares it in the next update that parses.
   A registry that is wrong must not be taken for one that a package was
   removed from, so nothing is pruned
   - in a run without `--registry`, in one that names fewer registry files
     than an earlier update of the extraction did, and while one of the files
     is missing, cannot be read or has a malformed entry. To retire a file for
     good, keep one with no packages in its place;
-  - before the package has been absent for `--prune-after-days` (7) days, in
-    every update since the first that missed it;
+  - before the package itself has been absent for `--prune-after-days` (7)
+    days, in every update since the first that missed it;
   - when more than `--prune-max-fraction` (0.05) of the stored declarations
     would go in one run, or more than half of those that the files after the
     first have contributed (a larger `--prune-max-fraction` raises this too).
@@ -553,13 +559,24 @@ that an interrupted git left are removed before the next fetch. A clone that
 git cannot move is replaced by a new one. If git still recognises the old
 directory as a repository, or it belongs to a curated package, it is not
 deleted but kept as `lean/<name>/source.replaced`. For a curated package an
-earlier `source.replaced` is not overwritten: the fetch fails until somebody
-has looked at it and deleted it.
+earlier `source.replaced` is not overwritten: the fetch fails, before it
+downloads anything, until somebody has looked at it and deleted it.
+
+A clone is not a place to work in. Its `HEAD` is on no branch, tracked files
+are overwritten, and a commit made there that is on no branch is deleted
+when the clone next moves.
 
 Interrupting the run (Ctrl-C, `SIGTERM` or `SIGHUP`) stops the git and parser
 processes it started. Should the run be killed outright, those processes hold
 the lock on the sources until they end, so no other run works on the same
 clones.
+
+A credential helper that git leaves running holds the lock too. With
+`credential.helper=cache` and a curated repository that needs a login, a run
+that starts the helper's daemon keeps the next one out ("Another run is
+fetching or parsing") until the daemon ends, 15 minutes after its last use by
+default. Log in with git once before the run, so that the daemon is already
+there, or end it with `git credential-cache exit`.
 
 ### What to expect from packages that nobody curated
 
@@ -575,10 +592,17 @@ clones.
 - Nothing in such a package ends the run. One that the parser crashes on,
   or that takes longer or more memory than allowed, is left out with every
   package that depends on it: the reason is logged and their stored rows
-  stay. A declaration longer than 100,000 characters is left out on its own.
-- A package with more declarations than its cap has some of them left out.
+  stay. A declaration is left out on its own if its statement or docstring is
+  longer than 20,000 characters, or its source with the proof longer than
+  200,000. The longest in Mathlib and twelve other projects are 8,300, 11,500
+  and 112,000.
+- A package with more declarations than its cap has some of them left out,
+  and so has one whose sources, statements and docstrings are longer than
+  50 million characters together (10,000 declarations of the wordiest of
+  those projects are 33 million).
   Which ones is decided by their names, so the choice stays the same from
-  day to day, and a declaration that is added displaces at most one other.
+  day to day, and with the cap on their number a declaration that is added
+  displaces at most one other.
   The log says how many were left out.
 - A declaration name is stored once. A curated package has it before any
   other, also when it starts to declare the name later; among curated
