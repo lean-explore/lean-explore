@@ -30,6 +30,7 @@ from lean_explore.extract.update import (
 from lean_explore.extract.versions import PROMPT_KEY
 from lean_explore.models import DeclarationPackage
 from tests.extract.builders import create_database, load_by_name
+from tests.extract.source.fixtures import make_repository
 from tests.extract.update_builders import parsed, stored
 
 
@@ -325,7 +326,7 @@ async def test_pruning_removes_the_rows_and_the_clone(removed, tmp_path):
     engine = await removed()
     lean_root = tmp_path / "lean"
     for name in ("one", "two"):
-        (lean_root / name / "source" / ".git").mkdir(parents=True)
+        make_repository(lean_root / name / "source", {"A.lean": ""})
     (lean_root / "workspace").mkdir()
 
     summary = await update_declarations(
@@ -337,6 +338,36 @@ async def test_pruning_removes_the_rows_and_the_clone(removed, tmp_path):
     assert "One.a" not in await load_by_name(engine)
     assert "One.a" not in await _owners(engine)
     assert sorted(path.name for path in lean_root.iterdir()) == ["two", "workspace"]
+    await engine.dispose()
+
+
+async def test_name_of_an_absent_package_is_its_own_until_it_is_pruned(removed, found):
+    """One night without its entry takes nothing from a package."""
+    engine = await removed()
+    before = (await load_by_name(engine))["One.a"]
+    copy = declared("One.a", "two", text="copy")
+    found["declarations"].append(copy)
+
+    for prune in (Prune(), Prune(enabled=True)):
+        assert (await update_declarations(engine, prune=prune)).changed == 0
+        row = (await load_by_name(engine))["One.a"]
+        assert (row.id, row.source_text) == (before.id, before.source_text)
+        assert (await _owners(engine))["One.a"] == "one"
+        found["versions"] = _versions("curated", "two", commit=f"c{prune.enabled}")
+
+    # It is back on its list, with a statement that the copy did not touch.
+    _install([_entry("curated")], [_entry("two"), _entry("one")])
+    found["versions"] = _versions("curated", "one", "two", commit="c3")
+    found["declarations"].append(declared("One.a", "one"))
+    summary = await update_declarations(engine)
+    assert (summary.changed, summary.stale) == (0, 0)
+
+    _install([_entry("curated")], [_entry("two")])
+    del found["declarations"][-1]
+    for commit in ("c4", "c5"):
+        found["versions"] = _versions("curated", "two", commit=commit)
+        await update_declarations(engine, prune=Prune(enabled=True, after_days=0))
+    assert (await _owners(engine))["One.a"] == "two"
     await engine.dispose()
 
 

@@ -5,10 +5,17 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from lean_explore.extract.lock import ExtractionBusyError, sources_lock
+from lean_explore.extract.source import child_processes
+from lean_explore.extract.source.child_processes import (
+    child_process,
+    children_end_with_the_run,
+)
+from lean_explore.extract.source.git import run_git
 
 RUN = """
 import asyncio, signal, sys
@@ -122,6 +129,35 @@ def test_git_that_survives_a_killed_run_holds_the_sources(fetching, tmp_path):
     _wait_until(lambda: not any(map(_is_running, identifiers)))
     with sources_lock(tmp_path / "lean"):
         pass
+
+
+def test_signal_is_handled_while_the_program_is_waited_for():
+    """The handler needs no lock that the wait it interrupts may hold."""
+    with pytest.raises(SystemExit):
+        with children_end_with_the_run(), child_process(["sleep", "60"]) as process:
+            with process._waitpid_lock:
+                signal.raise_signal(signal.SIGTERM)
+
+    assert process.returncode is not None
+
+
+def test_program_that_ignores_the_request_to_stop_is_killed(tmp_path, monkeypatch):
+    """A fetch thread does not go on waiting for it once the run is ending."""
+    monkeypatch.setattr(child_processes, "GRACE_SECONDS", 0.2)
+    git = tmp_path / "git"
+    git.write_text("#!/bin/sh\ntrap '' TERM\ntouch started\nsleep 60 & wait; wait\n")
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    begun = time.monotonic()
+
+    with pytest.raises(SystemExit):
+        with children_end_with_the_run(), ThreadPoolExecutor(1) as pool:
+            fetch = pool.submit(run_git, ["fetch"], tmp_path)
+            _wait_until((tmp_path / "started").exists)
+            signal.raise_signal(signal.SIGTERM)
+
+    assert isinstance(fetch.exception(), child_processes.RunEndingError)
+    assert time.monotonic() - begun < 20
 
 
 def test_handlers_are_restored(tmp_path):

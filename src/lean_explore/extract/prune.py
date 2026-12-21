@@ -17,9 +17,12 @@ was removed from, so nothing is removed
   for an earlier update of the database, or when one of them was missing,
   could not be read or had a malformed entry;
 - before a package has been absent for some days, in every update since the
-  first that missed it;
+  first that missed it, whether it has declarations, a clone or both;
 - when more than a set share of the index would go at once, or more than
   half of what the files after the first have contributed.
+
+A clone is removed when its package is due and none of its declarations are
+left, and never while it holds files that are in no commit.
 
 Without pruning, what would be removed is counted and logged.
 
@@ -32,7 +35,7 @@ import json
 import logging
 import shutil
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -46,6 +49,7 @@ from lean_explore.extract.packages.registry import (
     REGISTRY_FILES,
     UNREAD_REGISTRY_FILES,
 )
+from lean_explore.extract.source.checkout import has_local_changes
 from lean_explore.extract.source.fetch import source_directory
 from lean_explore.models import Declaration as DBDeclaration
 
@@ -62,8 +66,9 @@ _FOUND_FRACTION = 0.5
 prune, unless the caller allows a larger share of all of them."""
 
 ABSENT_KEY = "(absent packages)"
-"""State key of the packages with stored declarations that the registry does
-not have: a JSON object from each name to the time it was first missed."""
+"""State key of the packages with stored declarations or a clone that the
+registry does not have: a JSON object from each name to the time it was first
+missed."""
 
 FILES_KEY = "(registry files)"
 """State key of the most registry files that an update was run with."""
@@ -88,6 +93,22 @@ class Prune:
     after_days: float = DEFAULT_PRUNE_DAYS
 
 
+@dataclass(frozen=True)
+class Pruning:
+    """What an update removes of the packages that left the registry.
+
+    Attributes:
+        names: The declarations to delete.
+        orphaned: How many declarations of such packages are kept.
+        departed: The packages that are due and have no declarations left,
+            so that their clones can go as well.
+    """
+
+    names: list[str]
+    orphaned: int
+    departed: tuple[str, ...]
+
+
 def registry_doubt(state: Mapping[str, str]) -> str | None:
     """Say why the registry is no evidence that a package was removed.
 
@@ -107,12 +128,13 @@ def registry_doubt(state: Mapping[str, str]) -> str | None:
 
 
 def absent_packages(
-    owners: Mapping[str, str], state: Mapping[str, str]
+    packages: Iterable[str], state: Mapping[str, str]
 ) -> dict[str, str]:
-    """Tell since when each package with stored declarations has been absent.
+    """Tell since when each of some packages has been absent.
 
     Args:
-        owners: The recorded package of each stored declaration, by name.
+        packages: Names of the packages that something is stored for: the
+            recorded ones of the declarations, and those with a clone.
         state: What the last update of the database recorded.
 
     Returns:
@@ -124,27 +146,24 @@ def absent_packages(
         return {}
     before = json.loads(state.get(ABSENT_KEY, "{}"))
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    absent = sorted(set(owners.values()).difference(PACKAGE_REGISTRY))
+    absent = sorted(set(packages).difference(PACKAGE_REGISTRY))
     return {name: before.get(name, now) for name in absent}
 
 
 def prune_state(
-    owners: Mapping[str, str], pruned: Collection[str], state: Mapping[str, str]
+    absent: Mapping[str, str], departed: Collection[str], state: Mapping[str, str]
 ) -> dict[str, str]:
     """Return what an update records so that a later one can prune.
 
     Args:
-        owners: The recorded package of each declaration, by name, as it was
-            before the update.
-        pruned: Names of the declarations the update pruned.
+        absent: The result of ``absent_packages``.
+        departed: The packages of ``Pruning.departed``, which are forgotten.
         state: What the last update of the database recorded.
     """
     files = max(len(REGISTRY_FILES), int(state.get(FILES_KEY, 0)))
     recorded = {FILES_KEY: str(files)} if files else {}
-    gone = set(pruned)
-    left = {name: package for name, package in owners.items() if name not in gone}
-    absent = absent_packages(left, state)
-    return recorded | ({ABSENT_KEY: json.dumps(absent)} if absent else {})
+    left = {name: since for name, since in absent.items() if name not in departed}
+    return recorded | ({ABSENT_KEY: json.dumps(left)} if left else {})
 
 
 def due_packages(absent: Mapping[str, str], prune: Prune) -> set[str]:
@@ -174,6 +193,41 @@ def _too_many(
     return None
 
 
+async def _names_to_prune(
+    session: AsyncSession,
+    owners: Mapping[str, str],
+    names: Sequence[str],
+    prune: Prune,
+    due: Collection[str],
+    state: Mapping[str, str],
+) -> list[str]:
+    """Pick from the declarations of unregistered packages those to delete."""
+    kept = f"{len(names)} declarations of {len({owners[name] for name in names})} "
+    kept += "packages that are no longer in the registry are kept"
+    if not prune.enabled:
+        logger.warning("%s; --prune-removed would remove them", kept)
+        return []
+    doubt = registry_doubt(state)
+    if doubt:
+        logger.error("Not pruning, as %s; %s", doubt, kept)
+        return []
+    going = [name for name in names if owners[name] in due]
+    total = (await session.execute(select(func.count(DBDeclaration.id)))).scalar() or 0
+    too_many = _too_many(going, owners, total, prune)
+    if too_many:
+        logger.error("Not pruning, as %s at once; %s", too_many, kept)
+        return []
+    logger.info(
+        "Pruning %d declarations of %d packages; %d of packages absent for less "
+        "than %g days are kept",
+        len(going),
+        len({owners[name] for name in going}),
+        len(names) - len(going),
+        prune.after_days,
+    )
+    return going
+
+
 async def to_prune(
     session: AsyncSession,
     owners: Mapping[str, str],
@@ -181,8 +235,8 @@ async def to_prune(
     prune: Prune,
     absent: Mapping[str, str],
     state: Mapping[str, str],
-) -> tuple[list[str], int]:
-    """Decide which declarations of unregistered packages to delete.
+) -> Pruning:
+    """Decide what of the unregistered packages to delete.
 
     Args:
         session: Async database session.
@@ -191,69 +245,59 @@ async def to_prune(
         prune: Whether to delete, and within which bounds.
         absent: The result of ``absent_packages``.
         state: What the last update of the database recorded.
-
-    Returns:
-        The names to delete, and how many such declarations are kept.
     """
-    names = unregistered(owners, parsed)
-    if not names:
-        return [], 0
-    kept = f"{len(names)} declarations of {len({owners[name] for name in names})} "
-    kept += "packages that are no longer in the registry are kept"
-    if not prune.enabled:
-        logger.warning("%s; --prune-removed would remove them", kept)
-        return [], len(names)
-    doubt = registry_doubt(state)
-    if doubt:
-        logger.error("Not pruning, as %s; %s", doubt, kept)
-        return [], len(names)
     due = due_packages(absent, prune)
-    going = [name for name in names if owners[name] in due]
-    total = (await session.execute(select(func.count(DBDeclaration.id)))).scalar() or 0
-    too_many = _too_many(going, owners, total, prune)
-    if too_many:
-        logger.error("Not pruning, as %s at once; %s", too_many, kept)
-        return [], len(names)
-    logger.info(
-        "Pruning %d declarations of %d packages; %d of packages absent for less "
-        "than %g days are kept",
-        len(going),
-        len(due),
-        len(names) - len(going),
-        prune.after_days,
-    )
-    return going, len(names) - len(going)
+    names = unregistered(owners, parsed)
+    going = []
+    if names:
+        going = await _names_to_prune(session, owners, names, prune, due, state)
+    left = set(names).difference(going)
+    departed = due.difference(owners[name] for name in left)
+    return Pruning(going, len(left), tuple(sorted(departed)))
 
 
-def remove_unregistered_clones(lean_root: Path, remove: bool) -> list[str]:
-    """Find, and if asked remove, the clones of packages not in the registry.
+def unregistered_clones(lean_root: Path) -> list[str]:
+    """List the packages that have a clone and are not in the registry.
 
-    Only ``lean/<name>/source`` is removed, and ``lean/<name>`` with it when
-    nothing else is in it, so a Lake workspace kept there stays.
+    A link, or a worktree of a repository elsewhere, is somebody's own
+    checkout and not a clone.
 
     Args:
         lean_root: Root directory containing the package workspaces.
-        remove: Remove the clones; otherwise only list them.
-
-    Returns:
-        Names of the packages whose clone was found.
     """
     found = []
     for directory in sorted(lean_root.iterdir()) if lean_root.is_dir() else []:
         clone = source_directory(lean_root, directory.name)
-        if directory.name in PACKAGE_REGISTRY or not (clone / ".git").exists():
-            continue
-        if clone.is_symlink() or (clone / ".git").is_file():
-            continue  # A checkout of somebody's repository elsewhere.
-        found.append(directory.name)
-        if remove:
-            shutil.rmtree(clone)
-            if not any(directory.iterdir()):
-                directory.rmdir()
-    if found:
-        logger.info(
-            "%s the clones of %d packages no longer in the registry",
-            "Removed" if remove else "--prune-removed would remove",
-            len(found),
-        )
+        if directory.name not in PACKAGE_REGISTRY and (clone / ".git").is_dir():
+            if not clone.is_symlink():
+                found.append(directory.name)
     return found
+
+
+def remove_clones(lean_root: Path, packages: Collection[str]) -> None:
+    """Remove the clones of packages that have left the index.
+
+    Only ``lean/<name>/source`` is removed, and ``lean/<name>`` with it when
+    nothing else is in it, so a Lake workspace kept there stays. A clone with
+    files that are in no commit is kept, and logged.
+
+    Args:
+        lean_root: Root directory containing the package workspaces.
+        packages: Names of the packages. One that is registered, or has no
+            clone, is passed over.
+    """
+    waiting = 0
+    for name in unregistered_clones(lean_root):
+        if name not in packages:
+            waiting += 1
+            continue
+        clone = source_directory(lean_root, name)
+        if has_local_changes(clone):
+            logger.warning("Kept %s, as it may hold files that are nowhere else", clone)
+            continue
+        shutil.rmtree(clone)
+        if not any(clone.parent.iterdir()):
+            clone.parent.rmdir()
+        logger.info("Removed the clone of %s, which left the registry", name)
+    if waiting:
+        logger.info("%d clones of packages not in the registry are kept", waiting)

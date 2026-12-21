@@ -14,6 +14,11 @@ could change a clone that the next run is reading, so:
 
 A program is asked to stop with ``SIGTERM``, on which git removes its lock
 files, and is killed if it has not after ``GRACE_SECONDS``.
+
+The signal handler only asks the programs to stop and raises. It runs in the
+middle of whatever the main thread was doing, which may be holding any lock,
+so it takes none and waits for nothing: each program is waited for by the
+block that uses it, in its own thread.
 """
 
 import os
@@ -30,14 +35,13 @@ GRACE_SECONDS = 5.0
 
 _ENDING_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
 
-_guard = threading.RLock()
 _running: set[subprocess.Popen] = set()
 _inherited: set[int] = set()
 _ending = threading.Event()
 
 
 class RunEndingError(RuntimeError):
-    """A program was not started, because a signal is ending the run."""
+    """A program is not run any further, because a signal is ending the run."""
 
 
 def _signal_group(process: subprocess.Popen, number: int) -> None:
@@ -63,7 +67,20 @@ def stop(process: subprocess.Popen) -> None:
         pass
     # Also when it has ended: what it started may not have.
     _signal_group(process, signal.SIGKILL)
-    process.wait()
+    try:
+        process.wait(GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass  # The system will not let go of it; waiting longer cannot help.
+
+
+def check_run_goes_on() -> None:
+    """Leave a loop that waits for a program when the run is being ended.
+
+    Raises:
+        RunEndingError: If a signal is ending the run.
+    """
+    if _ending.is_set():
+        raise RunEndingError("the run is being stopped")
 
 
 @contextmanager
@@ -80,14 +97,14 @@ def child_process(command: Sequence[str], **options: Any) -> Iterator[subprocess
     Raises:
         RunEndingError: If the run is being ended by a signal.
     """
-    with _guard:
-        if _ending.is_set():
-            raise RunEndingError("the run is being stopped")
-        process = subprocess.Popen(
-            command, start_new_session=True, pass_fds=tuple(_inherited), **options
-        )
-        _running.add(process)
+    check_run_goes_on()
+    process = subprocess.Popen(
+        command, start_new_session=True, pass_fds=tuple(_inherited), **options
+    )
+    _running.add(process)
     try:
+        # A signal that came while it was started did not reach it.
+        check_run_goes_on()
         yield process
     finally:
         if process.poll() is None:
@@ -99,14 +116,10 @@ def child_process(command: Sequence[str], **options: Any) -> Iterator[subprocess
 
 
 def _end_run(number: int, frame: FrameType | None) -> NoReturn:
-    """Handle a signal that ends the run: stop every program, then leave."""
+    """Handle a signal that ends the run: ask every program to stop, and raise."""
     _ending.set()
-    with _guard:
-        running = list(_running)
-    for process in running:
+    for process in list(_running):
         _signal_group(process, signal.SIGTERM)
-    for process in running:
-        stop(process)
     if number == signal.SIGINT:
         raise KeyboardInterrupt
     raise SystemExit(128 + number)

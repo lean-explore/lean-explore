@@ -26,7 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   own with a time limit and a memory limit (`--parse-timeout`,
   `--parse-max-megabytes`), and is left out with its reason when it fails or
   passes one. At most `max_declarations` of its entry, or
-  `--parse-max-declarations`, are taken from it, the same ones each time.
+  `--parse-max-declarations`, are taken from it, the same ones each time, and
+  declarations of extreme length are left out.
 - `extract --update` records which package each declaration was read from,
   in a new `declaration_packages` table that an existing database gets on
   its first run. Packages without module prefixes, or with modules of the
@@ -37,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   packages that have been absent from the registry for `--prune-after-days`,
   unless that is more than `--prune-max-fraction` of the index or a registry
   file is missing, malformed or no longer named.
-  Without the flag they are kept, as before, and the log says how many
-  there are.
+  A clone with modified or untracked files is never deleted. Without the
+  flag they are kept, as before, and the log says how many there are.
 - Packages are fetched a few at a time (`--fetch-parallel`), each git command
   has a time limit (`--fetch-timeout`), and `lean/.fetch-report.json` says
   which packages failed and why.
@@ -126,7 +127,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The newest tag of a package read from its sources is found with
   `git ls-remote`, not the GitHub API, so it needs no API allowance.
 - A source clone keeps one commit, recovers from an interrupted git command,
-  and is never deleted while git recognises it as a repository: one that has
+  and is not deleted while git recognises it as a repository: one that has
   to be replaced is kept as `source.replaced`. Interrupting a run stops the
   git commands it started.
 - Git runs no hook and downloads no Git LFS object for the clones of the

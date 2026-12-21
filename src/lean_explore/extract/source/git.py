@@ -36,7 +36,11 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
 
-from lean_explore.extract.source.child_processes import child_process, stop
+from lean_explore.extract.source.child_processes import (
+    check_run_goes_on,
+    child_process,
+    stop,
+)
 
 _PASSED_VARIABLES = (
     "PATH",
@@ -227,7 +231,7 @@ def _wait(
         try:
             return process.communicate(timeout=_POLL_SECONDS)
         except subprocess.TimeoutExpired:
-            pass
+            check_run_goes_on()
         if time.monotonic() > deadline:
             raise GitLimitError(f"{command} was stopped after {timeout_seconds:.0f}s")
         if size_limit is None:

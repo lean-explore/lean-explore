@@ -111,6 +111,25 @@ def _is_repository(directory: Path, policy: GitPolicy) -> bool:
     return True
 
 
+def has_local_changes(directory: Path) -> bool:
+    """Whether deleting a clone could lose files that are in no commit.
+
+    Args:
+        directory: Clone directory. Nothing of its repository is trusted.
+
+    Returns:
+        True if it holds modified or untracked files, except ignored ones,
+        and also if git cannot tell.
+    """
+    policy = GitPolicy()
+    if not _is_repository(directory, policy):
+        return True
+    try:
+        return bool(run_git(["status", "--porcelain"], directory, policy))
+    except GitError:
+        return True
+
+
 def _is_own_clone(directory: Path) -> bool:
     """Whether a checkout is a repository of its own, in its place."""
     return not directory.is_symlink() and not (directory / ".git").is_file()
@@ -180,28 +199,33 @@ def _fetch_and_check_out(
     run_git(["checkout", "--force", "--detach", "FETCH_HEAD"], directory, policy)
 
 
-def _make_room(directory: Path, policy: GitPolicy) -> None:
-    """Move aside, or delete, what is in the place of a new clone.
+def _kept_place(directory: Path, policy: GitPolicy) -> Path | None:
+    """Tell where what a new clone replaces is kept, or None if it is not.
 
     Raises:
-        RuntimeError: If a directory that must be kept would take the place
-            of an earlier one that somebody may still want.
+        RuntimeError: If an earlier directory that somebody may still want is
+            kept there.
     """
     in_place = directory.is_symlink() or directory.exists()
     if not in_place or (directory.is_dir() and not any(directory.iterdir())):
+        return None
+    if policy.isolated and not _is_repository(directory, policy):
+        return None
+    kept = directory.with_name(f"{directory.name}.replaced")
+    if kept.exists() and not policy.isolated:
+        raise RuntimeError(
+            f"{directory} has to be replaced, and {kept} still holds what was "
+            "there before; delete it if nothing in it is wanted"
+        )
+    return kept
+
+
+def _make_room(directory: Path, kept: Path | None) -> None:
+    """Move what is in the place of a new clone to ``kept``, or delete it."""
+    if kept is None:
         shutil.rmtree(directory, ignore_errors=True)
         return
-    if policy.isolated and not _is_repository(directory, policy):
-        shutil.rmtree(directory)
-        return
-    kept = directory.with_name(f"{directory.name}.replaced")
-    if kept.exists():
-        if not policy.isolated:
-            raise RuntimeError(
-                f"{directory} has to be replaced, and {kept} still holds what was "
-                "there before; delete it if nothing in it is wanted"
-            )
-        shutil.rmtree(kept)
+    shutil.rmtree(kept, ignore_errors=True)
     os.replace(directory, kept)
     logger.warning("Kept what was in %s as %s", directory, kept)
 
@@ -213,14 +237,20 @@ def _clone(
     policy: GitPolicy,
     limits: TreeLimits | None,
 ) -> None:
-    """Make a clone beside its place and move it there once it is complete."""
+    """Make a clone beside its place and move it there once it is complete.
+
+    Raises:
+        RuntimeError: If there would be no room for it; nothing is then
+            downloaded.
+    """
+    kept = _kept_place(directory, policy)
     partial = directory.with_name(f"{directory.name}.partial")
     shutil.rmtree(partial, ignore_errors=True)
     partial.mkdir(parents=True)
     try:
         run_git(["init", "--quiet"], partial, policy)
         _fetch_and_check_out(git_url, git_ref, partial, policy, limits)
-        _make_room(directory, policy)
+        _make_room(directory, kept)
         os.replace(partial, directory)
     finally:
         shutil.rmtree(partial, ignore_errors=True)

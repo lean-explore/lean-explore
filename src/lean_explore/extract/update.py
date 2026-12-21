@@ -59,9 +59,9 @@ from lean_explore.extract.prune import (
     absent_packages,
     due_packages,
     prune_state,
-    registry_doubt,
-    remove_unregistered_clones,
+    remove_clones,
     to_prune,
+    unregistered_clones,
 )
 from lean_explore.extract.search_indices import (
     INDEX_FILES,
@@ -135,6 +135,8 @@ class UpdateSummary:
         refused: The packages left out of the update, each with the reason.
         limited: The packages of which not every declaration was taken, each
             with how many were left out.
+        departed: The packages that left the registry for good, of which no
+            declaration is kept.
     """
 
     skipped: bool = False
@@ -147,6 +149,7 @@ class UpdateSummary:
     orphaned: int = 0
     refused: tuple[tuple[str, str], ...] = ()
     limited: tuple[tuple[str, str], ...] = ()
+    departed: tuple[str, ...] = ()
 
     @property
     def outdates_indices(self) -> bool:
@@ -253,6 +256,7 @@ async def _apply(
     versions: dict[str, str],
     state: dict[str, str],
     prune: Prune,
+    clones: Collection[str],
 ) -> UpdateSummary:
     """Write an update inside the caller's transaction."""
     recorded = await load_owners(session)
@@ -268,32 +272,37 @@ async def _apply(
     parsed = choose_declarations(extraction.declarations, owners, present)
     first_unused = await next_id(session, state)
     changes = await _compare(session, parsed, present, owners)
-    absent = absent_packages(recorded, state)
-    pruned, orphaned = await to_prune(session, recorded, parsed, prune, absent, state)
-    await write_rows(session, changes.changed, changes.removed + pruned)
+    absent = absent_packages({*recorded.values(), *clones}, state)
+    pruning = await to_prune(session, recorded, parsed, prune, absent, state)
+    removed = changes.removed + pruning.names
+    await write_rows(session, changes.changed, removed)
     await insert_rows(session, changes.added, first_unused)
     await write_contexts(session, parsed)
-    await record_owners(session, recorded, parsed, changes.removed + pruned)
+    await record_owners(session, recorded, parsed, removed)
     stale = await clear_stale_descriptions(session, changes.rebound)
     unused = {NEXT_ID_KEY: str(first_unused + len(changes.added))}
-    await record_state(
-        session, versions | prune_state(recorded, pruned, state) | unused
-    )
+    bookkeeping = prune_state(absent, pruning.departed, state) | unused
+    await record_state(session, versions | bookkeeping)
     return UpdateSummary(
         added=len(changes.added),
         changed=len(changes.changed),
         reindexed=changes.reindexed,
         removed=len(changes.removed),
         stale=stale,
-        pruned=len(pruned),
-        orphaned=orphaned,
+        pruned=len(pruning.names),
+        orphaned=pruning.orphaned,
+        departed=pruning.departed,
         refused=tuple(sorted(refused.items())),
         limited=tuple(sorted(extraction.limited.items())),
     )
 
 
 async def _apply_without_parsing(
-    session: AsyncSession, versions: dict[str, str], state: dict[str, str], prune: Prune
+    session: AsyncSession,
+    versions: dict[str, str],
+    state: dict[str, str],
+    prune: Prune,
+    clones: Collection[str],
 ) -> UpdateSummary:
     """Check the stored descriptions, and prune, when no package has moved.
 
@@ -302,14 +311,20 @@ async def _apply_without_parsing(
     is new, or when a declaration it quotes is pruned.
     """
     owners = await load_owners(session)
-    absent = absent_packages(owners, state)
-    pruned, orphaned = await to_prune(session, owners, (), prune, absent, state)
-    await write_rows(session, [], pruned)
-    await record_owners(session, owners, {}, pruned)
+    absent = absent_packages({*owners.values(), *clones}, state)
+    pruning = await to_prune(session, owners, (), prune, absent, state)
+    await write_rows(session, [], pruning.names)
+    await record_owners(session, owners, {}, pruning.names)
     stale = await clear_stale_descriptions(session)
     kept = {NEXT_ID_KEY: state[NEXT_ID_KEY]} if NEXT_ID_KEY in state else {}
-    await record_state(session, versions | prune_state(owners, pruned, state) | kept)
-    return UpdateSummary(stale=stale, pruned=len(pruned), orphaned=orphaned)
+    bookkeeping = prune_state(absent, pruning.departed, state) | kept
+    await record_state(session, versions | bookkeeping)
+    return UpdateSummary(
+        stale=stale,
+        pruned=len(pruning.names),
+        orphaned=pruning.orphaned,
+        departed=pruning.departed,
+    )
 
 
 def _refused_before_parsing(
@@ -360,17 +375,8 @@ def _remove_outdated_indices(index_directory: Path, summary: UpdateSummary) -> N
         remove_text_index(index_directory)
 
 
-def _remove_clones_and_report(
-    lean_root: Path, summary: UpdateSummary, prune: Prune, state: dict[str, str]
-) -> None:
-    """Deal with unregistered clones after a committed update, and log it.
-
-    Clones are deleted only when pruning is on, no declaration of an
-    unregistered package was kept and the registry is not in doubt.
-    """
-    in_doubt = registry_doubt(state) is not None
-    permitted = prune.enabled and not summary.orphaned and not in_doubt
-    remove_unregistered_clones(lean_root, remove=permitted)
+def _report(summary: UpdateSummary) -> None:
+    """Log what an update changed."""
     logger.info(
         "Update: %d added, %d changed, %d removed, %d pruned, %d descriptions "
         "cleared, %d packages left out",
@@ -415,9 +421,11 @@ async def update_declarations(
             plainly incomplete.
     """
     versions = current_versions(lean_root)
+    clones = unregistered_clones(lean_root)
     async with AsyncSession(engine) as session, session.begin():
         state = await stored_state(session)
-        absent = absent_packages(await load_owners(session), state)
+        owners = await load_owners(session)
+    absent = absent_packages({*owners.values(), *clones}, state)
     recorded = {k: v for k, v in state.items() if k not in _BOOKKEEPING}
     unmoved = all_versioned(versions) and commits(recorded) == commits(versions)
     settled = json.loads(state.get(ABSENT_KEY, "{}")) == absent
@@ -431,10 +439,13 @@ async def update_declarations(
     async with AsyncSession(engine) as session, session.begin():
         if unmoved:
             logger.info("No package has moved; checking the descriptions")
-            summary = await _apply_without_parsing(session, versions, state, prune)
+            summary = await _apply_without_parsing(
+                session, versions, state, prune, clones
+            )
         else:
-            summary = await _apply(session, extraction, versions, state, prune)
+            summary = await _apply(session, extraction, versions, state, prune, clones)
         if index_directory is not None:
             _remove_outdated_indices(index_directory, summary)
-    _remove_clones_and_report(lean_root, summary, prune, state)
+    remove_clones(lean_root, summary.departed)
+    _report(summary)
     return summary

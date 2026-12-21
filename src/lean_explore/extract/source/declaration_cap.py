@@ -11,8 +11,36 @@ def _rank(name: str) -> bytes:
     return hashlib.sha256(name.encode("utf-8", "surrogatepass")).digest()
 
 
+def _length(declaration: Declaration) -> int:
+    """Count the characters of a declaration's texts."""
+    texts = (
+        declaration.source_text,
+        declaration.statement_context,
+        declaration.docstring,
+    )
+    return sum(len(text or "") for text in texts)
+
+
+def _names_within(
+    declarations: Sequence[Declaration], cap: int | None, max_characters: int | None
+) -> frozenset[str]:
+    """Take declarations by the rank of their names until a limit is reached."""
+    names = set()
+    characters = 0
+    for declaration in sorted(declarations, key=lambda row: _rank(row.name)):
+        characters += _length(declaration)
+        if cap is not None and len(names) >= cap:
+            break
+        if max_characters is not None and characters > max_characters:
+            break
+        names.add(declaration.name)
+    return frozenset(names)
+
+
 def limit_declarations(
-    declarations: Sequence[Declaration], cap: int | None
+    declarations: Sequence[Declaration],
+    cap: int | None,
+    max_characters: int | None = None,
 ) -> tuple[list[Declaration], int]:
     """Keep at most ``cap`` declarations, the same ones from day to day.
 
@@ -23,18 +51,20 @@ def limit_declarations(
 
     Args:
         declarations: A package's declarations, each name once.
-        cap: The most to keep; None keeps all.
+        cap: The most to keep; None for no limit on their number.
+        max_characters: The most characters that the sources, statements and
+            docstrings kept may have together; None for no limit on that.
 
     Returns:
         The declarations kept, in their order, and how many were left out.
         A name that was left out is no dependency of the others.
     """
-    if cap is None or len(declarations) <= cap:
+    if (cap is None or len(declarations) <= cap) and max_characters is None:
         return list(declarations), 0
-    names = sorted((declaration.name for declaration in declarations), key=_rank)
-    dropped = frozenset(names[cap:])
-    kept = [row for row in declarations if row.name not in dropped]
-    for declaration in kept:
+    names = _names_within(declarations, cap, max_characters)
+    dropped = frozenset(row.name for row in declarations) - names
+    kept = [row for row in declarations if row.name in names]
+    for declaration in kept if dropped else ():
         references = declaration.dependencies or ()
         declaration.dependencies = [n for n in references if n not in dropped] or None
     return kept, len(dropped)
