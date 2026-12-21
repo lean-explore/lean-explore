@@ -5,13 +5,13 @@ looked at, so every field is checked before it reaches git or the file
 system: the address is ``https://<host>/<owner>/<repository>`` (see
 :mod:`lean_explore.extract.packages.repository_url`), a ref cannot be read
 as an option, and paths and globs stay inside the repository's sources and
-within fixed sizes. Fields this module does not know are kept and ignored,
-so a tool that writes a registry can record more.
+within fixed sizes. Any other field is ignored, whatever it holds, so a tool
+that writes a registry can record more.
 """
 
 import re
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from lean_explore.extract.packages.globs import (
@@ -46,22 +46,6 @@ COMMIT_HASH = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 _MODULE_PREFIX = re.compile(r"[^\s./\\]{1,100}(\.[^\s./\\]{1,100}){0,15}")
 _MODULE_ROOT = re.compile(r"[^\s\\]{0,256}")
 _SHORT_TEXT = 200
-_KNOWN_FIELDS = frozenset(
-    {
-        "name",
-        "repo",
-        "ref",
-        "licence",
-        "license",
-        "toolchain",
-        "stars",
-        "trusted",
-        "include",
-        "module_root",
-        "module_prefixes",
-        "depends_on",
-    }
-)
 
 
 class RegistryError(ValueError):
@@ -78,18 +62,13 @@ class RegistryPackage:
             where that is allowed).
         ref: ``HEAD``, ``latest-tag``, a branch, a tag or a commit hash.
         licence: SPDX licence identifier or expression.
-        toolchain: Lean toolchain the package declares, if known. Recorded
-            only.
-        stars: Repository stars when the entry was written, if known.
-            Recorded only.
-        trusted: Whether somebody has read the package's build scripts.
-            Recorded only: extraction builds no package, trusted or not.
         include: Path globs of the files to index, relative to the repository.
         module_root: Directory, relative to the repository, that module names
             are counted from.
         module_prefixes: Module name prefixes that belong to the package.
         depends_on: Registry names of the packages it imports.
-        extra: Fields this module does not read.
+        max_declarations: Most declarations to take from the package, if the
+            entry sets a cap.
         curated: Whether the entry is of the first registry file.
     """
 
@@ -97,14 +76,11 @@ class RegistryPackage:
     repo: str
     ref: str
     licence: str
-    toolchain: str | None = None
-    stars: int | None = None
-    trusted: bool = False
     include: tuple[str, ...] = ()
     module_root: str = ""
     module_prefixes: tuple[str, ...] = ()
     depends_on: tuple[str, ...] = ()
-    extra: Mapping[str, Any] = field(default_factory=dict)
+    max_declarations: int | None = None
     curated: bool = True
 
     @property
@@ -182,16 +158,11 @@ def _optional_problems(
 ) -> list[str]:
     """Check the optional fields of one entry."""
     problems = []
-    if not isinstance(entry.get("trusted", False), bool):
-        problems.append("trusted must be true or false")
-    stars = entry.get("stars")
-    if stars is not None and (not isinstance(stars, int) or isinstance(stars, bool)):
-        problems.append("stars must be an integer")
-    toolchain = entry.get("toolchain")
-    if toolchain is not None and (
-        not isinstance(toolchain, str) or len(toolchain) > _SHORT_TEXT
+    cap = entry.get("max_declarations")
+    if cap is not None and (
+        not isinstance(cap, int) or isinstance(cap, bool) or cap < 1
     ):
-        problems.append("toolchain must be a short string")
+        problems.append("max_declarations must be a positive integer")
     root = entry.get("module_root", "")
     inside = isinstance(root, str) and _MODULE_ROOT.fullmatch(root)
     if not inside or _leaves_repository(root):
@@ -257,12 +228,9 @@ def parse_package(
         repo=repository,
         ref=entry["ref"],
         licence=str(_licence(entry)).strip(),
-        toolchain=entry.get("toolchain"),
-        stars=entry.get("stars"),
-        trusted=entry.get("trusted", False),
         include=lists["include"],
         module_root=entry.get("module_root", "").strip("/"),
         module_prefixes=lists["module_prefixes"],
         depends_on=lists["depends_on"],
-        extra={k: v for k, v in entry.items() if k not in _KNOWN_FIELDS},
+        max_declarations=entry.get("max_declarations"),
     )

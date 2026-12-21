@@ -70,7 +70,16 @@ class PackageConfig:
     git_ref: str | None = None
     """Branch, tag or full commit hash to extract.
 
-    None leaves the choice to the version strategy.
+    None leaves the choice to the version strategy. Read for a package that
+    is extracted from its sources; a doc-gen4 workspace builds the revision
+    that its lakefile requires.
+    """
+
+    max_declarations: int | None = None
+    """Most declarations to take from the package; None for no cap of its own.
+
+    A package that a discovery tool found and that has no cap is held to the
+    default of ``lean_explore.extract.source.parse_worker.PARSE_SETTINGS``.
     """
 
     curated: bool = True

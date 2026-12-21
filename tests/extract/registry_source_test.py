@@ -13,7 +13,6 @@ from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.extract.packages.registry_file import install_registry_files
 from lean_explore.extract.packages.workspace import get_extraction_order
 from lean_explore.extract.source.fetch import (
-    FETCH_SETTINGS,
     fetch_package_sources,
     fetch_sources,
 )
@@ -113,10 +112,9 @@ async def test_two_packages_with_one_module_and_one_name(lean_root, tmp_path, ca
 
 
 @pytest.fixture
-def found_root(tmp_path, registry, previous_runs, monkeypatch):
+def found_root(tmp_path, registry, previous_runs):
     """A curated package and two that a discovery tool found, all fetched."""
     pytest.importorskip("lean_source_parser")
-    monkeypatch.setattr(FETCH_SETTINGS, "allow_file_urls", True)
     files = []
     sources = {
         "kept": "def Kept.a : Nat := 1\n",

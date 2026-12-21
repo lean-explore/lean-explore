@@ -172,25 +172,12 @@ PACKAGE_REGISTRY: dict[str, PackageConfig] = {
 BUILT_IN_PACKAGES: dict[str, PackageConfig] = dict(PACKAGE_REGISTRY)
 """The built-in list as it is in this file, whatever a run installs later."""
 
+REGISTRY_FILES: list[str] = []
+"""Registry files named for this run; empty while the built-in list is used."""
+
 UNREAD_REGISTRY_FILES: list[str] = []
-"""Registry files named for this run that were missing or could not be read.
+"""Those of them that were missing or could not be read in full.
 
 While there are any, the registry may lack packages that are still wanted,
 so nothing is removed on the evidence that a package is not in it.
 """
-
-
-def package_of_module(module_name: str) -> str | None:
-    """Find the registered package that a module belongs to.
-
-    Args:
-        module_name: Fully qualified module name (e.g., 'Mathlib.Data.List').
-
-    Returns:
-        Registry name of the first package that includes the module, or None
-        if no registered package does.
-    """
-    for name, configuration in PACKAGE_REGISTRY.items():
-        if configuration.should_include_module(module_name):
-            return name
-    return None

@@ -34,6 +34,7 @@ from lean_explore.extract.packages.config import (
 from lean_explore.extract.packages.registry import (
     BUILT_IN_PACKAGES,
     PACKAGE_REGISTRY,
+    REGISTRY_FILES,
     UNREAD_REGISTRY_FILES,
 )
 from lean_explore.extract.packages.registry_entry import (
@@ -166,7 +167,21 @@ def merge_packages(
             if package.curated:
                 curated_prefixes.update(package.module_prefixes)
             merged.append(package)
+    _warn_of_unknown_dependencies(merged)
     return merged
+
+
+def _warn_of_unknown_dependencies(packages: Sequence[RegistryPackage]) -> None:
+    """Log each dependency that no registry file lists, as a misspelt one."""
+    names = {package.name for package in packages}
+    for package in packages:
+        unknown = [name for name in package.depends_on if name not in names]
+        if unknown:
+            logger.warning(
+                "%s: depends_on names %s, which no registry file lists",
+                package.name,
+                ", ".join(unknown),
+            )
 
 
 def _replace_curated(package: RegistryPackage) -> RegistryPackage:
@@ -182,7 +197,9 @@ def _read_document(path: Path) -> Any:
     """
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, RecursionError) as error:
+        # Not only malformed JSON: a number too long to convert is a plain
+        # ``ValueError``, and lists nested too deeply end the recursion.
         raise RegistryError(f"{path}: cannot be read as JSON: {error}") from error
 
 
@@ -195,8 +212,8 @@ def load_registry(
 
     The first file is read strictly. A later file that is missing or is not
     a registry is logged and left out, and so is each of its entries that
-    is malformed; the files left out are noted in ``UNREAD_REGISTRY_FILES``,
-    because the merged list then says nothing about their packages.
+    is malformed. Such a file is noted in ``UNREAD_REGISTRY_FILES``, because
+    the merged list then says nothing about the packages left out.
 
     Args:
         paths: Registry files, highest priority first.
@@ -224,13 +241,16 @@ def load_registry(
         try:
             if not path.exists():
                 raise RegistryError(f"{path} does not exist")
+            document = _read_document(path)
             found = parse_document(
-                _read_document(path), str(path), allow_file_urls, allowed_hosts, False
+                document, str(path), allow_file_urls, allowed_hosts, strict=False
             )
-        except RegistryError as error:
+        except (RegistryError, RecursionError) as error:
             logger.error("Leaving out a registry file: %s", error)
             UNREAD_REGISTRY_FILES.append(str(path))
             continue
+        if len(found) < len(document["packages"]):
+            UNREAD_REGISTRY_FILES.append(str(path))
         groups.append(found)
     return merge_packages(groups)
 
@@ -264,6 +284,7 @@ def to_package_config(package: RegistryPackage) -> PackageConfig:
         source_subdirectory=package.module_root,
         include=include,
         git_ref=None if floating else pinned,
+        max_declarations=package.max_declarations,
         curated=package.curated,
     )
 
@@ -299,7 +320,7 @@ def install_registry_files(
 
     Args:
         paths: Registry files, highest priority first. With none, the
-            built-in package list stays in place.
+            built-in list takes the place of files installed earlier.
         allow_file_urls: Accept ``file://`` repositories; see
             ``parse_package``.
         allowed_hosts: The hosts a repository of a file after the first may
@@ -314,7 +335,13 @@ def install_registry_files(
             indexed.
     """
     if not paths:
+        if REGISTRY_FILES:
+            REGISTRY_FILES.clear()
+            UNREAD_REGISTRY_FILES.clear()
+            PACKAGE_REGISTRY.clear()
+            PACKAGE_REGISTRY.update(BUILT_IN_PACKAGES)
         return []
     packages = load_registry(paths, allow_file_urls, allowed_hosts)
     install_registry(packages)
+    REGISTRY_FILES[:] = map(str, paths)
     return packages

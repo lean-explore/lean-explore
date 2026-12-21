@@ -2,11 +2,9 @@
 
 import pytest
 
+from lean_explore.extract.ownership import package_by_prefix
 from lean_explore.extract.packages.config import PackageConfig
-from lean_explore.extract.packages.registry import (
-    PACKAGE_REGISTRY,
-    package_of_module,
-)
+from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 
 
 @pytest.mark.parametrize(
@@ -22,9 +20,9 @@ from lean_explore.extract.packages.registry import (
         ("Elsewhere", None),
     ],
 )
-def test_package_of_module(module, package):
+def test_package_by_prefix(module, package):
     """A module belongs to the package with one of its prefixes, if any."""
-    assert package_of_module(module) == package
+    assert package_by_prefix()(module) == package
 
 
 def test_riemann_hypothesis_modules_are_below_src():
