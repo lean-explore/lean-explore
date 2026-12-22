@@ -16,7 +16,7 @@ of the new text.
 
 import json
 import logging
-from collections.abc import AsyncIterator, Collection, Mapping
+from collections.abc import AsyncIterator, Collection, Container, Mapping
 from typing import Any, cast
 
 from sqlalchemy import Table, bindparam, delete, select, update
@@ -134,15 +134,32 @@ def _references(dependencies: str | None) -> list[str]:
     return json.loads(dependencies) if dependencies else []
 
 
-def keeps_references(before: str | None, after: str | None) -> bool:
-    """Whether no reference was replaced by another one or changed place.
+def keeps_references(
+    before: str | None,
+    after: str | None,
+    parsed: Container[str],
+    stored: Container[str],
+) -> bool:
+    """Whether a statement with the same text still refers to the same things.
 
-    The same text can gain a reference, when a declaration it names is indexed
-    now and was not before, or lose one. That does not change what it says.
+    It can gain a reference to a declaration that was not indexed before, and
+    lose one to a declaration that is gone; neither changes what it says. A
+    reference is replaced when a name is lost that is still declared, when one
+    is gained that was already there, or when the others change places.
+
+    Args:
+        before: The stored dependency list.
+        after: The parsed dependency list.
+        parsed: Names of the declarations that are declared now.
+        stored: Names of the declarations that were stored before.
     """
-    shorter, longer = sorted((_references(before), _references(after)), key=len)
-    remaining = iter(longer)
-    return all(name in remaining for name in shorter)
+    old, new = _references(before), _references(after)
+    if any(name in parsed for name in set(old) - set(new)):
+        return False
+    if any(name in stored for name in set(new) - set(old)):
+        return False
+    shared = set(old) & set(new)
+    return [n for n in old if n in shared] == [n for n in new if n in shared]
 
 
 async def _recorded(session: AsyncSession) -> dict[str, tuple[str, str | None]]:
@@ -200,11 +217,10 @@ async def digest_descriptions(session: AsyncSession) -> dict[str, bytes]:
     digests: dict[str, bytes] = {}
     async for page_row in pages(session, _DESCRIBED):
         row = tuple(page_row)
-        fingerprint, quoted = recorded.get(row[1], (None, None))
-        if quoted is None:
+        inputs = recorded.get(row[1])
+        if inputs is None or inputs[1] is None:
             continue
-        names = json.loads(quoted)
-        if fingerprint_with_terms(row, contexts, terms, names) == fingerprint:
+        if not check(row, inputs, contexts, terms)[0]:
             digests[row[1]] = substance_digest(row, contexts)
     return digests
 

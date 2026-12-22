@@ -18,10 +18,10 @@ parsed again and the stored rows are made to match, by declaration name.
 - The rows of a package that is no longer in the registry stay, unless the
   caller asks for them to be removed and the registry can be trusted to
   have lost it (see ``lean_explore.extract.prune``).
-- A description stays while the statement it was made from, the definitions
-  that were quoted for it and the declarations its statement refers to are
-  unchanged. Otherwise the description and its embedding are cleared, so the
-  following steps make them again.
+- A description stays while the code of its statement and the declarations
+  the statement refers to are the same (see
+  ``lean_explore.extract.staleness``). Otherwise the description and its
+  embedding are cleared, so the following steps make them again.
 - When declarations or descriptions came or went, the extraction's search
   indices no longer match the database and are removed.
 
@@ -224,7 +224,7 @@ async def _compare(
                 column is not DBDeclaration.source_link and value != old
                 for column, value, old in zip(EXTRACTED_COLUMNS, new, stored)
             )
-            if not keeps_references(stored[-1], values["dependencies"]):
+            if not keeps_references(stored[-1], values["dependencies"], parsed, owners):
                 changes.rebound.add(name)
     changes.added = [
         declaration for name, declaration in parsed.items() if name not in seen
@@ -308,15 +308,15 @@ async def _apply_without_parsing(
     """Check the stored descriptions, and prune, when no package has moved.
 
     Nothing is parsed: the declarations are at the commits they were read
-    at. What a description is made from has changed when the prompt version
-    is new, or when a declaration it quotes is pruned.
+    at. Descriptions are cleared when the prompt version is new.
     """
     owners = await load_owners(session)
     absent = absent_packages({*owners.values(), *clones}, state)
     pruning = await to_prune(session, owners, (), prune, absent, state)
+    digests = await digest_descriptions(session) if pruning.names else None
     await write_rows(session, [], pruning.names)
     await record_owners(session, owners, {}, pruning.names)
-    stale = await clear_stale_descriptions(session)
+    stale = await clear_stale_descriptions(session, digests=digests)
     kept = {NEXT_ID_KEY: state[NEXT_ID_KEY]} if NEXT_ID_KEY in state else {}
     bookkeeping = prune_state(absent, pruning.departed, state) | kept
     await record_state(session, versions | bookkeeping)

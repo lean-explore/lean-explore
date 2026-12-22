@@ -282,7 +282,7 @@ python -m lean_explore.extract --run-doc-gen4 --update \
     would go in one run, or more than half of those that the files after the
     first have contributed (a larger `--prune-max-fraction` raises this too).
 - A description stays while the code of its statement stays the same.
-  Comments, doc comments, spacing, `open` lines and the definitions that were
+  Comments, doc comments, attributes, spacing, `open` lines and the definitions that were
   quoted for it may change: it is then kept, and its fingerprint renewed. It
   is cleared when the statement's code or note changes, or when the statement
   refers to another declaration than before, as when a notation changes

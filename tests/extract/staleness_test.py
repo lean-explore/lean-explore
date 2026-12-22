@@ -2,15 +2,18 @@
 
 import json
 
+import pytest
 import sqlalchemy
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from lean_explore.extract.informalize.substance import code_of
 from lean_explore.extract.staleness import clear_stale_descriptions
 from lean_explore.extract.update import update_declarations
 from lean_explore.models import InformalizationInput
 from tests.extract.builders import create_database, describe, load_by_name
 from tests.extract.update_builders import (
+    VERSIONS,
     described_database,
     parsed,
     stored,
@@ -281,3 +284,59 @@ async def test_reference_that_is_indexed_now_keeps_the_description(
 
     assert (summary.added, summary.changed, summary.stale) == (1, 1, 0)
     await engine.dispose()
+
+
+async def test_replacement_by_a_declaration_that_was_there_clears(
+    tmp_path, previous_runs, sources
+):
+    """A notation can come to mean another declaration that is named already."""
+    rows = [stored("A"), stored("B"), stored("User", dependencies=["A", "B"])]
+    engine = await described_database(tmp_path, rows, previous_runs)
+    sources["declarations"] = [
+        parsed("A"),
+        parsed("B"),
+        parsed("User", dependencies=["A"]),
+    ]
+
+    summary = await update_declarations(engine)
+
+    assert summary.stale == 1
+    assert (await load_by_name(engine))["User"].informalization is None
+    await engine.dispose()
+
+
+async def test_replacement_in_two_updates_clears(tmp_path, previous_runs, sources):
+    """A reference that is added first and removed later was replaced too."""
+    rows = [stored("A"), stored("User", dependencies=["A"])]
+    engine = await described_database(tmp_path, rows, previous_runs)
+    cleared = []
+    for dependencies in (["A", "B"], ["B"]):
+        sources["versions"] = VERSIONS | {"mathlib": f"commit{len(cleared)}"}
+        sources["declarations"] = [
+            parsed("A"),
+            parsed("B"),
+            parsed("User", dependencies=dependencies),
+        ]
+        cleared.append((await update_declarations(engine)).stale)
+
+    assert cleared == [0, 1]
+    await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("@[simp] theorem a : x[0] = 1", "@[simp, grind =]\ntheorem a : x[0] = 1"),
+        ("theorem a : p", "@[to_additive (attr := simp) /-- [b] -/] theorem a : p"),
+        ("open Nat\ndef a := 1 -- one", "open Nat Int\n/-- One. -/\ndef a :=\n  1"),
+    ],
+)
+def test_what_does_not_change_a_statement_is_left_out(before, after):
+    """Attributes, comments, ``open`` lines and spacing are not its code."""
+    assert code_of(before) == code_of(after)
+
+
+@pytest.mark.parametrize("after", ["theorem a : x[1] = 1", 'def a := "-- no"'])
+def test_code_is_kept(after):
+    """An index is no attribute, and a string holds no comment."""
+    assert code_of(after) == after

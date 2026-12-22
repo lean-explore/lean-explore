@@ -9,6 +9,7 @@ code of its own statement, so that is what is digested here.
 
 import hashlib
 import json
+import re
 
 from lean_explore.extract.informalize.prompt import PROMPT_VERSION
 from lean_explore.extract.informalize.targets import (
@@ -18,17 +19,21 @@ from lean_explore.extract.informalize.targets import (
 )
 from lean_explore.extract.source.comments import blank_comments
 
+_ATTRIBUTES = re.compile(r"@\[(?:[^\[\]]|\[[^\[\]]*\])*\]")
+"""Attributes such as ``@[simp, grind =]``, which direct tactics."""
+
 
 def code_of(text: str) -> str:
-    """Return Lean source without comments, ``open`` lines and extra spacing.
+    """Return Lean source without what does not change what it states.
 
+    That is comments, attributes, ``open`` lines and extra spacing.
     An ``open`` line only says where names are looked up. What the names of a
     statement mean is recorded in the declaration's references.
     """
     if "--" in text or "/-" in text:
         text = blank_comments(text)
     lines = (line for line in text.splitlines() if not line.startswith("open "))
-    return " ".join(" ".join(lines).split())
+    return " ".join(_ATTRIBUTES.sub(" ", " ".join(lines)).split())
 
 
 def substance_digest(row: DeclarationRow, contexts: Contexts) -> bytes:
