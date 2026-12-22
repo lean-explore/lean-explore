@@ -281,15 +281,18 @@ python -m lean_explore.extract --run-doc-gen4 --update \
   - when more than `--prune-max-fraction` (0.05) of the stored declarations
     would go in one run, or more than half of those that the files after the
     first have contributed (a larger `--prune-max-fraction` raises this too).
-- A description stays while what it was made from still holds: the
-  statement, its note, the definitions that were quoted for it, and the
-  declarations the statement refers to, in order of first use. The names of
+- A description stays while the code of its statement stays the same.
+  Comments, doc comments, attributes, spacing, `open` lines and the definitions that were
+  quoted for it may change: it is then kept, and its fingerprint renewed. It
+  is cleared when the statement's code or note changes, or when the statement
+  refers to another declaration than before, as when a notation changes
+  meaning. The names of
   the quoted definitions
   are stored with the fingerprint (`informalization_inputs.terms`), because
   which definitions a new prompt would quote shifts as the database grows.
-  Otherwise the description and its embedding are cleared, and the following
-  stages make them again. That includes every description after
-  `PROMPT_VERSION` is raised, and any description that was stored without a
+  The embedding is cleared with the description, and the following
+  stages make both again. That happens to every description after
+  `PROMPT_VERSION` is raised, and to any description that was stored without a
   fingerprint. A fingerprint stored before the names were recorded is
   compared with a prompt made now, and gets the names recorded when it
   agrees.

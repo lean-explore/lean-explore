@@ -18,10 +18,10 @@ parsed again and the stored rows are made to match, by declaration name.
 - The rows of a package that is no longer in the registry stay, unless the
   caller asks for them to be removed and the registry can be trusted to
   have lost it (see ``lean_explore.extract.prune``).
-- A description stays while the statement it was made from, the definitions
-  that were quoted for it and the declarations its statement refers to are
-  unchanged. Otherwise the description and its embedding are cleared, so the
-  following steps make them again.
+- A description stays while the code of its statement and the declarations
+  the statement refers to are the same (see
+  ``lean_explore.extract.staleness``). Otherwise the description and its
+  embedding are cleared, so the following steps make them again.
 - When declarations or descriptions came or went, the extraction's search
   indices no longer match the database and are removed.
 
@@ -68,7 +68,12 @@ from lean_explore.extract.search_indices import (
     remove_search_indices,
     remove_text_index,
 )
-from lean_explore.extract.staleness import clear_stale_descriptions, pages
+from lean_explore.extract.staleness import (
+    clear_stale_descriptions,
+    digest_descriptions,
+    keeps_references,
+    pages,
+)
 from lean_explore.extract.types import Declaration
 from lean_explore.extract.update_rows import (
     EXTRACTED_COLUMNS,
@@ -180,16 +185,7 @@ class _Changes:
     """Changed rows that differ in more than their source link."""
     removed: list[str] = field(default_factory=list)
     rebound: set[str] = field(default_factory=set)
-    """Names whose statement now refers to other declarations than before."""
-
-
-def _references(dependencies: str | None) -> list[str]:
-    """Return the declarations a stored dependency list names, in its order.
-
-    The order is that of first use in the statement, so it tells two
-    notations that swapped meanings from two that did not.
-    """
-    return json.loads(dependencies) if dependencies else []
+    """Names whose statement replaced or reordered a reference."""
 
 
 async def _compare(
@@ -228,7 +224,7 @@ async def _compare(
                 column is not DBDeclaration.source_link and value != old
                 for column, value, old in zip(EXTRACTED_COLUMNS, new, stored)
             )
-            if _references(values["dependencies"]) != _references(stored[-1]):
+            if not keeps_references(stored[-1], values["dependencies"], parsed, owners):
                 changes.rebound.add(name)
     changes.added = [
         declaration for name, declaration in parsed.items() if name not in seen
@@ -275,6 +271,7 @@ async def _apply(
     parsed = choose_declarations(extraction.declarations, owners, present)
     first_unused = await next_id(session, state)
     changes = await _compare(session, parsed, present, owners)
+    digests = await digest_descriptions(session)
     absent = absent_packages({*recorded.values(), *clones}, state)
     pruning = await to_prune(session, recorded, parsed, prune, absent, state)
     removed = changes.removed + pruning.names
@@ -282,7 +279,7 @@ async def _apply(
     await insert_rows(session, changes.added, first_unused)
     await write_contexts(session, parsed)
     await record_owners(session, recorded, parsed, removed)
-    stale = await clear_stale_descriptions(session, changes.rebound)
+    stale = await clear_stale_descriptions(session, changes.rebound, digests)
     unused = {NEXT_ID_KEY: str(first_unused + len(changes.added))}
     bookkeeping = prune_state(absent, pruning.departed, state) | unused
     await record_state(session, versions | bookkeeping)
@@ -311,15 +308,15 @@ async def _apply_without_parsing(
     """Check the stored descriptions, and prune, when no package has moved.
 
     Nothing is parsed: the declarations are at the commits they were read
-    at. What a description is made from has changed when the prompt version
-    is new, or when a declaration it quotes is pruned.
+    at. Descriptions are cleared when the prompt version is new.
     """
     owners = await load_owners(session)
     absent = absent_packages({*owners.values(), *clones}, state)
     pruning = await to_prune(session, owners, (), prune, absent, state)
+    digests = await digest_descriptions(session) if pruning.names else None
     await write_rows(session, [], pruning.names)
     await record_owners(session, owners, {}, pruning.names)
-    stale = await clear_stale_descriptions(session)
+    stale = await clear_stale_descriptions(session, digests=digests)
     kept = {NEXT_ID_KEY: state[NEXT_ID_KEY]} if NEXT_ID_KEY in state else {}
     bookkeeping = prune_state(absent, pruning.departed, state) | kept
     await record_state(session, versions | bookkeeping)

@@ -4,6 +4,13 @@ Comments may quote code, and code may quote comment delimiters in a string,
 so neither can be found with a pattern: the text is read from the start.
 """
 
+import re
+
+_OPENING = re.compile(r'"|--|/-')
+"""What a string literal, a line comment and a block comment start with."""
+
+_BLOCK_DELIMITER = re.compile(r"/-|-/")
+
 
 def _string_end(text: str, position: int) -> int:
     """Find the index after the string literal that opens at a position."""
@@ -19,18 +26,10 @@ def _block_end(text: str, position: int) -> int:
     Block comments nest.
     """
     depth = 0
-    index = position
-    while index < len(text):
-        if text.startswith("/-", index):
-            depth += 1
-            index += 2
-        elif text.startswith("-/", index):
-            depth -= 1
-            index += 2
-            if depth == 0:
-                return index
-        else:
-            index += 1
+    for delimiter in _BLOCK_DELIMITER.finditer(text, position):
+        depth += 1 if delimiter.group() == "/-" else -1
+        if depth == 0:
+            return delimiter.end()
     return len(text)
 
 
@@ -48,20 +47,17 @@ def comment_spans(text: str) -> list[tuple[int, int]]:
     """
     spans = []
     index = 0
-    while index < len(text):
-        if text[index] == '"':
-            index = _string_end(text, index)
-        elif text.startswith("--", index):
-            end = text.find("\n", index)
-            end = len(text) if end < 0 else end
-            spans.append((index, end))
-            index = end
-        elif text.startswith("/-", index):
-            end = _block_end(text, index)
-            spans.append((index, end))
-            index = end
+    while opening := _OPENING.search(text, index):
+        start = opening.start()
+        if opening.group() == '"':
+            index = _string_end(text, start)
+            continue
+        if opening.group() == "--":
+            end = text.find("\n", start)
+            index = len(text) if end < 0 else end
         else:
-            index += 1
+            index = _block_end(text, start)
+        spans.append((start, index))
     return spans
 
 

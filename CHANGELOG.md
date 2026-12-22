@@ -150,6 +150,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configured address.
 
 ### Changed
+- An update keeps a description while the code of its statement is the same.
+  Edits to comments, doc comments, attributes, spacing, `open` lines or a definition the
+  description quoted no longer clear it.
 - Extraction with registry files goes on when a package cannot be fetched and
   has a checkout from an earlier run. Without them any failed fetch still
   fails the run, once the other packages have been fetched.

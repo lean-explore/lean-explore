@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from lean_explore.extract import update as update_module
 from lean_explore.extract.docgen.parser import Extraction
+from lean_explore.extract.informalize.pipeline import informalize_declarations
 from lean_explore.extract.ownership import package_by_prefix
 from lean_explore.extract.packages.registry import (
     REGISTRY_FILES,
@@ -29,7 +30,7 @@ from lean_explore.extract.update import (
 )
 from lean_explore.extract.versions import PROMPT_KEY
 from lean_explore.models import DeclarationPackage
-from tests.extract.builders import create_database, load_by_name
+from tests.extract.builders import FakeTextGenerator, create_database, load_by_name
 from tests.extract.source.fixtures import make_repository
 from tests.extract.update_builders import parsed, stored
 
@@ -384,6 +385,27 @@ async def test_pruning_happens_also_when_no_package_has_moved(removed, found):
     assert (
         await update_declarations(engine, prune=Prune(enabled=True, after_days=0))
     ).skipped
+    await engine.dispose()
+
+
+async def test_pruning_on_a_quiet_night_keeps_what_quoted_the_package(tmp_path, found):
+    """A description stays when a definition it quoted is pruned."""
+    engine = await _database(tmp_path)
+    user = declared("C.user", "curated").model_copy(update={"dependencies": ["One.a"]})
+    found["declarations"] = [user, declared("One.a", "one")]
+    await update_declarations(engine)
+    await informalize_declarations(engine, generator=FakeTextGenerator())
+    _install([_entry("curated")], [_entry("two")])
+    found["versions"] = _versions("curated", "two")
+    found["declarations"] = [user]
+    await update_declarations(engine)
+    parses = found["parses"]
+
+    prune = Prune(enabled=True, after_days=0, max_fraction=1.0)
+    summary = await update_declarations(engine, prune=prune)
+
+    assert (summary.pruned, summary.stale, found["parses"]) == (1, 0, parses)
+    assert (await load_by_name(engine))["C.user"].informalization is not None
     await engine.dispose()
 
 
