@@ -6,15 +6,23 @@ Which definitions a prompt quotes depends on how often each name is used in
 the whole database, so a prompt made today can quote others although
 nothing the description was made from has changed. The names that were
 quoted are therefore stored too, and a description is judged by them.
+
+Most changes to those inputs do not make a description wrong. An update
+therefore digests the code of each described statement before it writes. A
+description whose statement has the same code afterwards is kept, whatever
+became of comments, spacing and the quoted definitions, and gets the fingerprint
+of the new text.
 """
 
 import json
-from collections.abc import AsyncIterator, Collection
+import logging
+from collections.abc import AsyncIterator, Collection, Mapping
 from typing import Any, cast
 
 from sqlalchemy import Table, bindparam, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from lean_explore.extract.informalize.substance import substance_digest
 from lean_explore.extract.informalize.targets import (
     DECLARATION_COLUMNS,
     Contexts,
@@ -27,6 +35,8 @@ from lean_explore.extract.informalize.targets import (
 from lean_explore.extract.informalize.terms import TermIndex
 from lean_explore.extract.update_rows import execute_many
 from lean_explore.models import Declaration, InformalizationInput
+
+logger = logging.getLogger(__name__)
 
 _DECLARATIONS = cast(Table, Declaration.__table__)
 _FINGERPRINTS = cast(Table, InformalizationInput.__table__)
@@ -115,8 +125,94 @@ async def _clear(session: AsyncSession, stale: list[tuple[int, str]]) -> None:
     )
 
 
+def _references(dependencies: str | None) -> list[str]:
+    """Return the declarations a stored dependency list names, in its order.
+
+    The order is that of first use in the statement, so it tells two
+    notations that swapped meanings from two that did not.
+    """
+    return json.loads(dependencies) if dependencies else []
+
+
+def keeps_references(before: str | None, after: str | None) -> bool:
+    """Whether no reference was replaced by another one or changed place.
+
+    The same text can gain a reference, when a declaration it names is indexed
+    now and was not before, or lose one. That does not change what it says.
+    """
+    shorter, longer = sorted((_references(before), _references(after)), key=len)
+    remaining = iter(longer)
+    return all(name in remaining for name in shorter)
+
+
+async def _recorded(session: AsyncSession) -> dict[str, tuple[str, str | None]]:
+    """Load the fingerprint and quoted names of each description, by name."""
+    result = await session.execute(
+        select(
+            InformalizationInput.name,
+            InformalizationInput.fingerprint,
+            InformalizationInput.terms,
+        )
+    )
+    return {name: (fingerprint, quoted) for name, fingerprint, quoted in result}
+
+
+_DESCRIBED = select(*DECLARATION_COLUMNS).where(Declaration.informalization.isnot(None))
+
+
+async def _keep(
+    session: AsyncSession, adopted: list[dict[str, Any]], renewed: list[dict[str, Any]]
+) -> None:
+    """Record the inputs of descriptions that stay.
+
+    Args:
+        session: Async database session.
+        adopted: Descriptions that get the names they quoted recorded.
+        renewed: Descriptions that get the fingerprint of the new text and
+            the names of the quoted definitions that are still stored.
+    """
+    described = update(_FINGERPRINTS).where(
+        _FINGERPRINTS.c.name == bindparam("described")
+    )
+    await execute_many(session, described.values(terms=bindparam("quoted")), adopted)
+    await execute_many(
+        session,
+        described.values(fingerprint=bindparam("current"), terms=bindparam("quoted")),
+        renewed,
+    )
+    if renewed:
+        logger.info(
+            "Kept %d descriptions whose statement has the same code",
+            len(renewed),
+        )
+
+
+async def digest_descriptions(session: AsyncSession) -> dict[str, bytes]:
+    """Digest what each description depends on, before an update writes.
+
+    Returns:
+        The digest of every description that was made from the stored inputs
+        and has its quoted names recorded, by declaration name.
+    """
+    contexts = await load_statement_contexts(session)
+    terms = await load_term_index(session, contexts)
+    recorded = await _recorded(session)
+    digests: dict[str, bytes] = {}
+    async for page_row in pages(session, _DESCRIBED):
+        row = tuple(page_row)
+        fingerprint, quoted = recorded.get(row[1], (None, None))
+        if quoted is None:
+            continue
+        names = json.loads(quoted)
+        if fingerprint_with_terms(row, contexts, terms, names) == fingerprint:
+            digests[row[1]] = substance_digest(row, contexts)
+    return digests
+
+
 async def clear_stale_descriptions(
-    session: AsyncSession, rebound: Collection[str] = ()
+    session: AsyncSession,
+    rebound: Collection[str] = (),
+    digests: Mapping[str, bytes] | None = None,
 ) -> int:
     """Clear each description whose inputs are not the ones it was made from.
 
@@ -125,38 +221,36 @@ async def clear_stale_descriptions(
         rebound: Names of declarations whose statement now refers to other
             declarations than before. Their descriptions are stale whatever
             the text of the statement, as when a notation changes meaning.
+        digests: What ``digest_descriptions`` returned before the update
+            wrote. A description whose digest is still the same is kept.
 
     Returns:
         Number of descriptions cleared.
     """
     contexts = await load_statement_contexts(session)
     terms = await load_term_index(session, contexts)
-    result = await session.execute(
-        select(
-            InformalizationInput.name,
-            InformalizationInput.fingerprint,
-            InformalizationInput.terms,
-        )
-    )
-    recorded = {name: (fingerprint, quoted) for name, fingerprint, quoted in result}
-    described = select(*DECLARATION_COLUMNS).where(
-        Declaration.informalization.isnot(None)
-    )
+    recorded = await _recorded(session)
+    before = digests or {}
     stale: list[tuple[int, str]] = []
     adopted: list[dict[str, Any]] = []
-    async for row in pages(session, described):
+    renewed: list[dict[str, Any]] = []
+    async for page_row in pages(session, _DESCRIBED):
+        row = tuple(page_row)
         name = row[1]
-        is_stale, names = check(tuple(row), recorded.get(name), contexts, terms)
-        if is_stale or name in rebound:
+        is_stale, names = check(row, recorded.get(name), contexts, terms)
+        if name in rebound:
+            stale.append((row[0], name))
+        elif is_stale and before.get(name) == substance_digest(row, contexts):
+            quoted = json.loads(recorded[name][1] or "[]")
+            kept = [term for term in quoted if terms.define([term]) is not None]
+            current = fingerprint_with_terms(row, contexts, terms, kept)
+            renewed.append(
+                {"described": name, "current": current, "quoted": json.dumps(kept)}
+            )
+        elif is_stale:
             stale.append((row[0], name))
         elif names is not None:
             adopted.append({"described": name, "quoted": json.dumps(list(names))})
     await _clear(session, stale)
-    await execute_many(
-        session,
-        update(_FINGERPRINTS)
-        .where(_FINGERPRINTS.c.name == bindparam("described"))
-        .values(terms=bindparam("quoted")),
-        adopted,
-    )
+    await _keep(session, adopted, renewed)
     return len(stale)

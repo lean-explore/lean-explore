@@ -6,6 +6,7 @@ import sqlalchemy
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from lean_explore.extract.staleness import clear_stale_descriptions
 from lean_explore.extract.update import update_declarations
 from lean_explore.models import InformalizationInput
 from tests.extract.builders import create_database, describe, load_by_name
@@ -38,10 +39,10 @@ async def test_changed_statement_clears_description_and_embedding(
     await engine.dispose()
 
 
-async def test_changed_definition_clears_the_descriptions_that_quote_it(
+async def test_changed_definition_clears_its_own_description_only(
     tmp_path, previous_runs, sources
 ):
-    """A description made with a term's old definition is cleared."""
+    """A popular definition does not cost every description that quotes it."""
     rows = [stored("Base"), stored("User", dependencies=["Base"])]
     engine = await described_database(tmp_path, rows, previous_runs)
     sources["declarations"] = [
@@ -52,8 +53,11 @@ async def test_changed_definition_clears_the_descriptions_that_quote_it(
     summary = await update_declarations(engine)
 
     after = await load_by_name(engine)
-    assert summary.stale == 2
-    assert after["User"].informalization is None
+    assert summary.stale == 1
+    assert after["Base"].informalization is None
+    assert after["User"].informalization == describe("User")
+    async with AsyncSession(engine) as session, session.begin():
+        assert await clear_stale_descriptions(session) == 0
     await engine.dispose()
 
 
@@ -63,6 +67,14 @@ async def _quoted(engine) -> dict[str, str | None]:
             select(InformalizationInput.name, InformalizationInput.terms)
         )
         return {name: terms for name, terms in rows}
+
+
+async def _fingerprints(engine) -> dict[str, str]:
+    async with AsyncSession(engine) as session:
+        rows = await session.execute(
+            select(InformalizationInput.name, InformalizationInput.fingerprint)
+        )
+        return {name: fingerprint for name, fingerprint in rows}
 
 
 async def test_shift_in_which_terms_are_quoted_keeps_the_description(
@@ -96,18 +108,19 @@ async def test_shift_in_which_terms_are_quoted_keeps_the_description(
     await engine.dispose()
 
 
-async def test_removed_quoted_definition_clears_the_description(
+async def test_removed_quoted_definition_keeps_the_description(
     tmp_path, previous_runs, sources
 ):
-    """A description that quoted a definition that is gone is cleared."""
+    """The definition that is gone is no longer recorded as quoted."""
     rows = [stored("Base"), stored("User", dependencies=["Base"])]
     engine = await described_database(tmp_path, rows, previous_runs)
     sources["declarations"] = [parsed("User")]
 
     summary = await update_declarations(engine)
 
-    assert (summary.removed, summary.changed, summary.stale) == (1, 1, 1)
-    assert (await load_by_name(engine))["User"].informalization is None
+    assert (summary.removed, summary.changed, summary.stale) == (1, 1, 0)
+    assert (await load_by_name(engine))["User"].informalization == describe("User")
+    assert (await _quoted(engine))["User"] == "[]"
     await engine.dispose()
 
 
@@ -202,4 +215,69 @@ async def test_references_in_another_order_clear_the_description(
     summary = await update_declarations(engine)
 
     assert (summary.changed, summary.stale) == (1, 1)
+    await engine.dispose()
+
+
+async def test_comments_and_spacing_keep_the_descriptions(
+    tmp_path, previous_runs, sources
+):
+    """An edit that no description depends on costs none, now or later."""
+    rows = [
+        stored("Base", source_text="/-- Old words. -/\ndef Base := 0"),
+        stored("User", source_text="def User := Base", dependencies=["Base"]),
+    ]
+    engine = await described_database(tmp_path, rows, previous_runs)
+    before = await _fingerprints(engine)
+    sources["declarations"] = [
+        parsed("Base", source_text="/-- Old  words. -/\ndef Base :=\n  0 -- zero"),
+        parsed("User", source_text="def User :=\n  Base", dependencies=["Base"]),
+    ]
+
+    summary = await update_declarations(engine)
+
+    after = await load_by_name(engine)
+    assert (summary.changed, summary.stale) == (2, 0)
+    assert after["User"].informalization == describe("User")
+    assert after["User"].source_text == "def User :=\n  Base"
+    renewed = await _fingerprints(engine)
+    assert renewed["Base"] != before["Base"], "the new text is what is recorded"
+    async with AsyncSession(engine) as session, session.begin():
+        assert await clear_stale_descriptions(session) == 0
+    await engine.dispose()
+
+
+async def test_new_documentation_keeps_the_descriptions(
+    tmp_path, previous_runs, sources
+):
+    """New words in a doc comment, or another ``open`` line, change no code."""
+    old = "open Nat\n/-- - Old words. -/\ndef Base := 0"
+    rows = [stored("Base", source_text=old), stored("User", dependencies=["Base"])]
+    engine = await described_database(tmp_path, rows, previous_runs)
+    new = "open Nat Int\n/-- * New words. -/\ndef Base := 0"
+    sources["declarations"] = [
+        parsed("Base", source_text=new),
+        parsed("User", dependencies=["Base"]),
+    ]
+
+    summary = await update_declarations(engine)
+
+    assert (summary.changed, summary.stale) == (1, 0)
+    await engine.dispose()
+
+
+async def test_reference_that_is_indexed_now_keeps_the_description(
+    tmp_path, previous_runs, sources
+):
+    """The same statement gains a reference when its target is indexed."""
+    rows = [stored("A"), stored("User", dependencies=["A"])]
+    engine = await described_database(tmp_path, rows, previous_runs)
+    sources["declarations"] = [
+        parsed("A"),
+        parsed("B"),
+        parsed("User", dependencies=["B", "A"]),
+    ]
+
+    summary = await update_declarations(engine)
+
+    assert (summary.added, summary.changed, summary.stale) == (1, 1, 0)
     await engine.dispose()

@@ -91,7 +91,7 @@ def _statement(source_text: str, docstring: str | None) -> str:
     return statement
 
 
-def _shown(row: DeclarationRow, contexts: Contexts) -> PromptDeclaration:
+def shown_declaration(row: DeclarationRow, contexts: Contexts) -> PromptDeclaration:
     """Return the statement and note the model is shown for a declaration."""
     _, name, _, source_text, docstring, _ = row
     context, note = contexts.get(name, (None, None))
@@ -101,7 +101,7 @@ def _shown(row: DeclarationRow, contexts: Contexts) -> PromptDeclaration:
 def build_target(row: DeclarationRow, contexts: Contexts, terms: TermIndex) -> Target:
     """Build what the model is shown for one declaration."""
     identifier, name, module, _, _, dependencies = row
-    shown = _shown(row, contexts)
+    shown = shown_declaration(row, contexts)
     references = parse_dependencies(dependencies)
     quoted = tuple(terms.terms_for([references]))
     return Target(
@@ -141,7 +141,7 @@ def fingerprint_with_terms(
     quoted = terms.define(term_names)
     if quoted is None:
         return None
-    return input_fingerprint(_shown(row, contexts), quoted)
+    return input_fingerprint(shown_declaration(row, contexts), quoted)
 
 
 async def load_term_index(session: AsyncSession, contexts: Contexts) -> TermIndex:

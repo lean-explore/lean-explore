@@ -68,7 +68,12 @@ from lean_explore.extract.search_indices import (
     remove_search_indices,
     remove_text_index,
 )
-from lean_explore.extract.staleness import clear_stale_descriptions, pages
+from lean_explore.extract.staleness import (
+    clear_stale_descriptions,
+    digest_descriptions,
+    keeps_references,
+    pages,
+)
 from lean_explore.extract.types import Declaration
 from lean_explore.extract.update_rows import (
     EXTRACTED_COLUMNS,
@@ -180,16 +185,7 @@ class _Changes:
     """Changed rows that differ in more than their source link."""
     removed: list[str] = field(default_factory=list)
     rebound: set[str] = field(default_factory=set)
-    """Names whose statement now refers to other declarations than before."""
-
-
-def _references(dependencies: str | None) -> list[str]:
-    """Return the declarations a stored dependency list names, in its order.
-
-    The order is that of first use in the statement, so it tells two
-    notations that swapped meanings from two that did not.
-    """
-    return json.loads(dependencies) if dependencies else []
+    """Names whose statement replaced or reordered a reference."""
 
 
 async def _compare(
@@ -228,7 +224,7 @@ async def _compare(
                 column is not DBDeclaration.source_link and value != old
                 for column, value, old in zip(EXTRACTED_COLUMNS, new, stored)
             )
-            if _references(values["dependencies"]) != _references(stored[-1]):
+            if not keeps_references(stored[-1], values["dependencies"]):
                 changes.rebound.add(name)
     changes.added = [
         declaration for name, declaration in parsed.items() if name not in seen
@@ -275,6 +271,7 @@ async def _apply(
     parsed = choose_declarations(extraction.declarations, owners, present)
     first_unused = await next_id(session, state)
     changes = await _compare(session, parsed, present, owners)
+    digests = await digest_descriptions(session)
     absent = absent_packages({*recorded.values(), *clones}, state)
     pruning = await to_prune(session, recorded, parsed, prune, absent, state)
     removed = changes.removed + pruning.names
@@ -282,7 +279,7 @@ async def _apply(
     await insert_rows(session, changes.added, first_unused)
     await write_contexts(session, parsed)
     await record_owners(session, recorded, parsed, removed)
-    stale = await clear_stale_descriptions(session, changes.rebound)
+    stale = await clear_stale_descriptions(session, changes.rebound, digests)
     unused = {NEXT_ID_KEY: str(first_unused + len(changes.added))}
     bookkeeping = prune_state(absent, pruning.departed, state) | unused
     await record_state(session, versions | bookkeeping)
