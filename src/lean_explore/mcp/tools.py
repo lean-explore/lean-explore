@@ -8,17 +8,16 @@ from mcp.types import ToolAnnotations
 
 from lean_explore.mcp.app import AppContext, mcp_app
 from lean_explore.mcp.backend import SearchBackend
+from lean_explore.mcp.relevance import min_relevance_from_env, select_relevant
 from lean_explore.mcp.schemas import (
     DependenciesResultDict,
     DescriptionResultDict,
     DocstringResultDict,
     ModuleResultDict,
-    SearchResponseDict,
     SearchSummaryResponseDict,
     SourceCodeResultDict,
     SourceLinkResultDict,
 )
-from lean_explore.models import SearchResponse
 from lean_explore.models.search_types import (
     SearchResultSummary,
     SearchSummaryResponse,
@@ -26,6 +25,11 @@ from lean_explore.models.search_types import (
 )
 
 logger = logging.getLogger(__name__)
+
+NO_CONFIDENT_MATCH = (
+    "No confident match: these are only the closest results. Try rewording the "
+    "query; the index may not have this declaration."
+)
 
 READ_ONLY_TOOL_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True,
@@ -46,44 +50,6 @@ def _get_backend(ctx: MCPContext) -> SearchBackend:
     """
     app_context: AppContext = ctx.request_context.lifespan_context
     return app_context.backend_service
-
-
-async def _run_search(
-    ctx: MCPContext,
-    tool_name: str,
-    query: str,
-    limit: int,
-    rerank_top: int | None,
-    packages: list[str] | None,
-    ranking: str | None = None,
-) -> SearchResponse:
-    """Log a search tool call and run the search on the backend.
-
-    Args:
-        ctx: The MCP context, providing access to the backend service.
-        tool_name: Name of the calling tool, used for logging.
-        query: The search query string.
-        limit: Maximum number of results.
-        rerank_top: Number of candidates to rerank with the cross-encoder.
-        packages: Optional package filter.
-        ranking: Optional search style; None uses the backend's default.
-
-    Returns:
-        The search response from the backend.
-    """
-    logger.info("MCP search tool %s called; input omitted.", tool_name)
-    backend = _get_backend(ctx)
-    if ranking is None:
-        return await backend.search(
-            query=query, limit=limit, rerank_top=rerank_top, packages=packages
-        )
-    return await backend.search(
-        query=query,
-        limit=limit,
-        rerank_top=rerank_top,
-        packages=packages,
-        ranking=ranking,
-    )
 
 
 async def _fetch_field(
@@ -111,66 +77,6 @@ async def _fetch_field(
 
 
 @mcp_app.tool(
-    title="[Deprecated] Search with full results",
-    description=(
-        "DEPRECATED: Use search_summary, then fetch needed fields with the "
-        "per-field tools. This compatibility tool returns every field for every "
-        "match and may consume substantially more context."
-    ),
-    annotations=READ_ONLY_TOOL_ANNOTATIONS,
-    meta={"deprecated": True, "replacement": "search_summary"},
-)
-async def search(
-    ctx: MCPContext,
-    query: str,
-    limit: int = 10,
-    rerank_top: int | None = 50,
-    packages: list[str] | None = None,
-    ranking: str | None = None,
-) -> SearchResponseDict:
-    """Deprecated MCP compatibility tool returning full search results.
-
-    Use search_summary followed by the per-field tools for all new workflows.
-    This function remains available so existing MCP clients do not break.
-
-    Accepts two kinds of queries:
-      - By name: a full or partial Lean declaration name, e.g., "List.map",
-        "Nat.Prime", "CategoryTheory.Functor.map".
-      - By meaning: an informal natural language description, e.g.,
-        "continuous function on a compact set", "sum of a geometric series",
-        "a group homomorphism preserving multiplication".
-
-    The search engine handles both styles simultaneously via hybrid retrieval
-    (lexical name matching + semantic similarity), so you do not need to
-    specify which kind of query you are making.
-
-    Returns full results including source code, module, dependencies, and
-    informalization for every hit.
-
-    Args:
-        ctx: The MCP context, providing access to the backend service.
-        query: A Lean declaration name (e.g., "List.filter") or an informal
-            natural language description (e.g., "prime number divisibility").
-        limit: The maximum number of search results to return. Defaults to 10.
-        rerank_top: Number of candidates to rerank with cross-encoder. Set to 0 or
-            None to skip reranking. Defaults to 50. Only used with local backend.
-        packages: Filter results to specific packages (e.g., ["Mathlib", "Std"]).
-            Defaults to None (all packages).
-        ranking: Search style. "tree+jev" (a learned ranker, then a decision
-            model) is the most accurate where the server offers it; "tree",
-            "reranker" and "fusion" are faster. Defaults to None, the
-            server's choice.
-
-    Returns:
-        A dictionary containing the full search response with all fields.
-    """
-    response = await _run_search(
-        ctx, "search", query, limit, rerank_top, packages, ranking
-    )
-    return cast(SearchResponseDict, response.model_dump(exclude_none=True))
-
-
-@mcp_app.tool(
     title="Search Lean declaration summaries",
     annotations=READ_ONLY_TOOL_ANNOTATIONS,
 )
@@ -178,17 +84,15 @@ async def search_summary(
     ctx: MCPContext,
     query: str,
     limit: int = 10,
-    rerank_top: int | None = 50,
     packages: list[str] | None = None,
-    ranking: str | None = None,
+    include_weak_matches: bool = False,
 ) -> SearchSummaryResponseDict:
-    """Search Lean 4 declarations and return concise results (recommended first step).
+    """Search Lean 4 declarations and return concise results. Start here.
 
-    This is the preferred starting point for search. Returns only id, name,
-    and a short natural language description for each hit, keeping token
-    usage low. After reviewing these summaries, use the per-field tools
-    (get_source_code, get_docstring, get_description, get_module,
-    get_dependencies) for the entries you need details on.
+    Returns only id, name, and a short natural language description for each
+    hit, keeping token usage low. After reviewing these summaries, use the
+    per-field tools (get_source_code, get_docstring, get_description,
+    get_module, get_dependencies) for the entries you need details on.
 
     Accepts two kinds of queries:
       - By name: a full or partial Lean declaration name, e.g., "List.map",
@@ -197,30 +101,31 @@ async def search_summary(
         "continuous function on a compact set", "sum of a geometric series",
         "a group homomorphism preserving multiplication".
 
-    The search engine handles both styles simultaneously via hybrid retrieval
-    (lexical name matching + semantic similarity), so you do not need to
-    specify which kind of query you are making.
+    The search engine handles both styles simultaneously, so you do not need
+    to specify which kind of query you are making.
+
+    Results that probably do not fit the query are left out, so there may be
+    fewer than limit. A note says when none is a confident match.
 
     Args:
         ctx: The MCP context, providing access to the backend service.
         query: A Lean declaration name (e.g., "List.filter") or an informal
             natural language description (e.g., "prime number divisibility").
         limit: The maximum number of search results to return. Defaults to 10.
-        rerank_top: Number of candidates to rerank with cross-encoder. Set to 0 or
-            None to skip reranking. Defaults to 50. Only used with local backend.
         packages: Filter results to specific packages (e.g., ["Mathlib", "Std"]).
             Defaults to None (all packages).
-        ranking: Search style. "tree+jev" (a learned ranker, then a decision
-            model) is the most accurate where the server offers it; "tree",
-            "reranker" and "fusion" are faster. Defaults to None, the
-            server's choice.
+        include_weak_matches: Also return the results that would be left out,
+            e.g., to look for related declarations. Defaults to False.
 
     Returns:
         A dictionary containing slim search results with id, name, and description.
     """
-    response = await _run_search(
-        ctx, "search_summary", query, limit, rerank_top, packages, ranking
+    logger.info("MCP search tool search_summary called; input omitted.")
+    response = await _get_backend(ctx).search(
+        query=query, limit=limit, packages=packages
     )
+    cutoff = 0.0 if include_weak_matches else min_relevance_from_env()
+    selected = select_relevant(response.results, cutoff)
     summary_response = SearchSummaryResponse(
         query=response.query,
         results=[
@@ -229,9 +134,11 @@ async def search_summary(
                 name=result.name,
                 description=extract_bold_description(result.informalization),
             )
-            for result in response.results
+            for result in selected.results
         ],
-        count=response.count,
+        count=len(selected.results),
+        omitted_weak_matches=selected.omitted or None,
+        note=None if selected.confident else NO_CONFIDENT_MATCH,
         processing_time_ms=response.processing_time_ms,
         feedback_token=response.feedback_token,
     )

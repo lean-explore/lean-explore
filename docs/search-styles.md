@@ -20,7 +20,7 @@ response = await service.search("Finset.card_union_le", ranking="tree")
 ```
 
 The CLI takes `--ranking` (`lean-explore search "..." --ranking tree`), the API
-client a `ranking` argument, and both MCP search tools a `ranking` parameter.
+client a `ranking` argument. The MCP tools always use the default style.
 The remote API decides which styles it offers; asking for another one is an
 error that lists them.
 

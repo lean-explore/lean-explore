@@ -22,29 +22,8 @@ class SearchSummaryResponseDict(TypedDict, total=False):
     query: str
     results: list[SearchResultSummaryDict]
     count: int
-    processing_time_ms: int | None
-    feedback_token: str | None
-
-
-class SearchResultDict(TypedDict, total=False):
-    """Serialized SearchResult for verbose MCP tool responses."""
-
-    id: int
-    name: str
-    module: str
-    docstring: str | None
-    source_text: str
-    source_link: str
-    dependencies: str | None
-    informalization: str | None
-
-
-class SearchResponseDict(TypedDict, total=False):
-    """Serialized SearchResponse for verbose MCP tool responses."""
-
-    query: str
-    results: list[SearchResultDict]
-    count: int
+    omitted_weak_matches: int | None
+    note: str | None
     processing_time_ms: int | None
     feedback_token: str | None
 

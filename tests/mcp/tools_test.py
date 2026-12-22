@@ -2,7 +2,7 @@
 
 import pytest
 
-from tests.mcp.conftest import FakeBackend, connect
+from tests.mcp.conftest import FakeBackend, connect, make_result
 
 FIELD_TOOLS = {
     "get_source_code": "source_text",
@@ -18,12 +18,11 @@ class TestToolRegistration:
     """Tests for the tool list that clients discover."""
 
     async def test_all_tools_are_registered(self, backend: FakeBackend):
-        """Clients see the two search tools and all per-field tools."""
+        """Clients see one search tool and all per-field tools."""
         async with connect(backend) as client:
             tools = (await client.list_tools()).tools
 
             assert {tool.name for tool in tools} == {
-                "search",
                 "search_summary",
                 *FIELD_TOOLS,
             }
@@ -39,15 +38,17 @@ class TestToolRegistration:
                 assert tool.annotations.idempotentHint is True
                 assert tool.annotations.openWorldHint is False
 
-    async def test_search_is_advertised_as_deprecated(self, backend: FakeBackend):
-        """Direct MCP clients from the deprecated search tool to search_summary."""
+    async def test_search_summary_parameters(self, backend: FakeBackend):
+        """Clients choose what to search for, not how the server ranks it."""
         async with connect(backend) as client:
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            tool = tools["search"]
 
-            assert tool.title == "[Deprecated] Search with full results"
-            assert tool.description.startswith("DEPRECATED: Use search_summary")
-            assert tool.meta == {"deprecated": True, "replacement": "search_summary"}
+            assert set(tools["search_summary"].inputSchema["properties"]) == {
+                "query",
+                "limit",
+                "packages",
+                "include_weak_matches",
+            }
 
     async def test_tools_publish_output_schemas(self, backend: FakeBackend):
         """Every tool returns structured content described by a schema."""
@@ -65,41 +66,20 @@ class TestSearchSummaryTool:
             await client.call_tool("search_summary", {"query": "prime"})
 
             assert backend.search_calls == [
-                {"query": "prime", "limit": 10, "rerank_top": 50, "packages": None}
+                {"query": "prime", "limit": 10, "packages": None}
             ]
 
     async def test_forwards_explicit_arguments(self, backend: FakeBackend):
-        """Explicit limit, rerank_top, and packages reach the backend unchanged."""
+        """An explicit limit and packages reach the backend unchanged."""
         async with connect(backend) as client:
             await client.call_tool(
                 "search_summary",
-                {"query": "q", "limit": 3, "rerank_top": 0, "packages": ["Mathlib"]},
+                {"query": "q", "limit": 3, "packages": ["Mathlib"]},
             )
 
             assert backend.search_calls == [
-                {"query": "q", "limit": 3, "rerank_top": 0, "packages": ["Mathlib"]}
+                {"query": "q", "limit": 3, "packages": ["Mathlib"]}
             ]
-
-    async def test_forwards_search_style(self, backend: FakeBackend):
-        """A requested search style reaches the backend unchanged."""
-        async with connect(backend) as client:
-            await client.call_tool(
-                "search_summary", {"query": "q", "ranking": "tree+jev"}
-            )
-
-            assert backend.search_calls[0]["ranking"] == "tree+jev"
-
-    async def test_backend_without_styles_still_works(self, backend: FakeBackend):
-        """With no style requested, the backend is called without one."""
-
-        async def old_search(query, limit=20, rerank_top=50, packages=None):
-            return await FakeBackend.search(backend, query, limit, rerank_top, packages)
-
-        backend.search = old_search
-        async with connect(backend) as client:
-            result = await client.call_tool("search_summary", {"query": "q"})
-
-            assert not result.isError
 
     async def test_returns_slim_results(self, backend: FakeBackend):
         """Results carry only id, name, and the bold description."""
@@ -110,6 +90,8 @@ class TestSearchSummaryTool:
             assert result.structuredContent == {
                 "query": "q",
                 "count": 2,
+                "omitted_weak_matches": None,
+                "note": None,
                 "processing_time_ms": 7,
                 "feedback_token": None,
                 "results": [
@@ -119,35 +101,55 @@ class TestSearchSummaryTool:
             }
 
 
-class TestDeprecatedSearchTool:
-    """Tests for the deprecated full-result search tool."""
+class TestWeakMatches:
+    """Tests for leaving out results the decision model rated irrelevant."""
 
-    async def test_returns_all_fields(self, backend: FakeBackend):
-        """Full results include every non-null declaration field."""
+    @staticmethod
+    async def _search(scores: list[float | None], **arguments: object) -> dict:
+        """Search a backend whose results have these relevance scores."""
+        backend = FakeBackend(
+            [make_result(i, relevance=s) for i, s in enumerate(scores, start=1)]
+        )
         async with connect(backend) as client:
-            result = await client.call_tool("search", {"query": "q", "limit": 1})
-
+            result = await client.call_tool(
+                "search_summary", {"query": "q"} | arguments
+            )
             assert not result.isError
-            assert result.structuredContent["count"] == 1
-            assert result.structuredContent["results"] == [
-                {
-                    "id": 1,
-                    "name": "Test.decl1",
-                    "module": "Test.Module",
-                    "docstring": "A test docstring.",
-                    "source_text": "def decl1 := 1",
-                    "source_link": "https://example.com/decl1",
-                    "dependencies": '["Nat.add"]',
-                    "informalization": "**Test Title.** A test informalization.",
-                }
-            ]
+            return result.structuredContent
 
-    async def test_omits_null_fields(self, backend: FakeBackend):
-        """Null fields are dropped from full results to save context."""
-        async with connect(backend) as client:
-            result = await client.call_tool("search", {"query": "q"})
+    async def test_weak_matches_are_left_out_and_counted(self):
+        """Only results at or above the cutoff follow the first three."""
+        found = await self._search([0.9, 0.3, 0.05, 0.12, 0.11, 0.02])
 
-            assert "docstring" not in result.structuredContent["results"][1]
+        assert [r["id"] for r in found["results"]] == [1, 2, 3, 4]
+        assert found["count"] == 4 and found["omitted_weak_matches"] == 2
+        assert found["note"] is None
+        assert "relevance" not in found["results"][0]
+
+    async def test_weak_matches_can_be_requested(self):
+        """An agent can ask for the whole list."""
+        found = await self._search([0.9, 0.1, 0.1, 0.1], include_weak_matches=True)
+
+        assert found["count"] == 4 and found["omitted_weak_matches"] is None
+
+    async def test_no_confident_match_is_said(self):
+        """A search with only poor results says so and still shows the closest."""
+        found = await self._search([0.39, 0.1, 0.1, 0.1])
+
+        assert found["count"] == 3
+        assert found["note"].startswith("No confident match")
+
+    async def test_results_without_scores_are_all_kept(self):
+        """A failed decision model, or a style without one, hides nothing."""
+        found = await self._search([None] * 6)
+
+        assert found["count"] == 6
+        assert found["omitted_weak_matches"] is None and found["note"] is None
+
+    async def test_setting_changes_the_cutoff(self, monkeypatch):
+        """The cutoff is read from the environment."""
+        monkeypatch.setenv("LEAN_EXPLORE_MCP_MIN_RELEVANCE", "0.5")
+        assert (await self._search([0.9, 0.8, 0.7, 0.6, 0.4]))["count"] == 4
 
 
 class TestFieldTools:
@@ -203,11 +205,8 @@ class TestBackendFailures:
             assert "index unavailable" in result.content[0].text
 
 
-@pytest.mark.parametrize("tool", ["search", "search_summary"])
-async def test_hosted_feedback_token_survives_tool_serialization(
-    backend, monkeypatch, tool
-):
-    """Both MCP search formats preserve an optional hosted feedback capability."""
+async def test_hosted_feedback_token_survives_tool_serialization(backend, monkeypatch):
+    """Search summaries preserve an optional hosted feedback capability."""
     original = backend.search
 
     async def search(**kwargs):
@@ -217,6 +216,6 @@ async def test_hosted_feedback_token_survives_tool_serialization(
 
     monkeypatch.setattr(backend, "search", search)
     async with connect(backend) as client:
-        result = await client.call_tool(tool, {"query": "prime"})
+        result = await client.call_tool("search_summary", {"query": "prime"})
         assert not result.isError
         assert result.structuredContent["feedback_token"] == "a" * 43

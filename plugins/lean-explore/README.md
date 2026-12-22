@@ -8,8 +8,7 @@ search index.
 The MCP endpoint is `https://www.leanexplore.com/mcp`.
 
 Agents should use `search_summary` to find declarations, then retrieve only
-the fields they need. The older full-result `search` tool is deprecated and
-retained only for backwards compatibility.
+the fields they need. Results that probably do not fit the query are left out.
 
 All tools are read-only. They search or retrieve records from LeanExplore's
 indexed corpus and cannot modify Lean packages or external systems.

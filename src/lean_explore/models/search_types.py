@@ -2,7 +2,7 @@
 
 import re
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 def extract_bold_description(informalization: str | None) -> str | None:
@@ -54,6 +54,12 @@ class SearchSummaryResponse(BaseModel):
     count: int
     """Number of results returned."""
 
+    omitted_weak_matches: int | None = None
+    """Number of results left out as unlikely to fit the query, if any."""
+
+    note: str | None = None
+    """Advice for the caller, e.g., that no result is a confident match."""
+
     processing_time_ms: int | None = None
     """Processing time in milliseconds, if available."""
 
@@ -91,6 +97,10 @@ class SearchResult(BaseModel):
 
     informalization: str | None
     """Natural language description of the declaration."""
+
+    relevance: float | None = Field(default=None, exclude=True, repr=False)
+    """A decision model's estimate, from 0 to 1, that this is what the query is
+    looking for, or None if none scored it. Not part of the serialized result."""
 
     model_config = ConfigDict(from_attributes=True)
 
