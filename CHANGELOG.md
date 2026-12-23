@@ -161,6 +161,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configured address.
 
 ### Changed
+- Descriptions are asked to be brief: standard notions are named and not
+  defined, nothing is said twice, and every hypothesis is kept. Existing
+  descriptions are not redone for it.
 - An update keeps a description while the code of its statement is the same.
   Edits to comments, doc comments, attributes, spacing, `open` lines or a definition the
   description quoted no longer clear it.
