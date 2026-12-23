@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep both.
 
 ### Added
+- `LEAN_EXPLORE_OPENROUTER_MAX_COST` stops describing once the requests of a
+  run have cost that many dollars, `LEAN_EXPLORE_OPENROUTER_HOSTS` names the
+  hosts that may answer, and `OPENROUTER_TIMEOUT` sets how long one attempt
+  may take.
 - MCP `search_summary` leaves out results the decision model of `tree+jev`
   scores below 0.12 (`LEAN_EXPLORE_MCP_MIN_RELEVANCE`), always keeping the
   first three, says how many it left out, and says when there is no confident
