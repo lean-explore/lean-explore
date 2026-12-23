@@ -4,6 +4,7 @@ The embedding fixtures import the embeddings module only when used: it needs
 sentence-transformers, which a run of the parser tests alone may not have.
 """
 
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -18,7 +19,9 @@ from lean_explore.extract.packages.registry import (
     REGISTRY_FILES,
     UNREAD_REGISTRY_FILES,
 )
+from lean_explore.extract.source import parse_worker
 from tests.extract.builders import FakeEmbeddingClient
+from tests.extract.source.fixtures import FAILING_WORKER
 from tests.extract.update_builders import VERSIONS
 
 
@@ -129,3 +132,10 @@ def no_embedder(monkeypatch):
         raise AssertionError("EmbeddingClient should not be created")
 
     monkeypatch.setattr(embeddings, "EmbeddingClient", fail)
+
+
+@pytest.fixture
+def parser_that_can_fail(monkeypatch):
+    """Make the parser fail on packages with an ``UNREADABLE`` file."""
+    command = [sys.executable, "-c", FAILING_WORKER]
+    monkeypatch.setattr(parse_worker, "default_worker_command", lambda: command)

@@ -42,3 +42,24 @@ def commit_files(directory: Path, files: dict[str, str], message: str) -> str:
     git(directory, "add", "-A")
     git(directory, "commit", "-q", "-m", message)
     return git(directory, "rev-parse", "HEAD")
+
+
+UNREADABLE = "-- The parser fails on this file.\n"
+"""Source that ``FAILING_WORKER`` fails on."""
+
+FAILING_WORKER = f"""
+import sys
+from lean_explore.extract.source import parse_worker
+
+read = parse_worker.extract_source_package
+
+def fail_on_marked_files(lean_root, package, known_names):
+    for path in (lean_root / package.name).rglob("*.lean"):
+        if path.read_text(encoding="utf-8") == {UNREADABLE!r}:
+            raise RecursionError("source is nested too deeply")
+    return read(lean_root, package, known_names)
+
+parse_worker.extract_source_package = fail_on_marked_files
+sys.exit(parse_worker.main())
+"""
+"""A parse worker that fails on some source, as a bug in the parser would make it."""

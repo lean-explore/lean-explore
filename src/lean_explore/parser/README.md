@@ -69,6 +69,8 @@ What stays missing is what only elaboration knows: instances, coercions, implici
 
 On Mathlib at 2ee37b8 (8,734 files, 258,108 stored declarations, 96 threads) with the toolchain and dependencies as context (3,393 files), 98.8% of the 1.70 million references are constants of the declaration's elaborated type as Lean reports it, and they are 36.8% of those constants; the rest are mostly instances and implicit arguments. Against the constants that doc-gen4 links in the rendered type, which leave out binders, the references written after the colon have 86.0% recall and 90.3% precision. Resolution adds about 0.8 s to parsing: 0.7 s for the package alone, and 0.15 s more with the context files.
 
+With `statements=True` every declaration dict has `statement`, what the declaration states with the scope it relies on, and `namespace`. A statement holds the namespace, the opened namespaces, a `variable` line with exactly the section variables the declaration uses, comments that point out assumptions and local notation it may rely on without naming them, and the declaration up to its proof (`crates/lean-source/src/statement/`).
+
 Rust:
 
 ```rust

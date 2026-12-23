@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from lean_explore.extract.source.comments import blank_comments
-from lean_explore.extract.source.scope import ScopeSnapshot
 
 _ALIAS_TARGET = re.compile(
     r"\balias\s+(?:⟨[^⟩]*⟩|\S+)\s*:=\s*(?P<root>_root_\.)?"
@@ -30,7 +29,7 @@ class Written:
     """A declaration the source states itself, with where it stands."""
 
     declaration: dict[str, Any]
-    scope: ScopeSnapshot
+    namespace: str
     statement: str
     note: str | None = None
     """For a generated constant, which stands here with its parent's
@@ -111,7 +110,7 @@ def _resolve(written: Written, lookup: Lookup) -> Written | None:
         entry = lookup(written.file, reference) if whole else None
         if entry is not None:
             return entry
-    namespace = written.scope.namespace
+    namespace = written.namespace
     parts = namespace.split(".") if namespace and not rooted else []
     for depth in range(len(parts), -1, -1):
         entry = lookup(written.file, ".".join([*parts[:depth], target]))

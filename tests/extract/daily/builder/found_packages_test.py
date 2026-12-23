@@ -17,10 +17,7 @@ from lean_explore.extract.daily.settings import InformalizeOptions
 from lean_explore.extract.daily.versions import read_manifest
 from tests.extract.builders import FakeTextGenerator
 from tests.extract.daily.builder.building import build, rows
-from tests.extract.source.fixtures import commit_files, make_repository
-
-TOO_DEEP = "def Broken.a : Nat := " + "(" * 3000 + "1" + ")" * 3000 + "\n"
-"""Source that ends the recursion of whatever reads it."""
+from tests.extract.source.fixtures import UNREADABLE, commit_files, make_repository
 
 
 def definitions(prefix: str, count: int) -> str:
@@ -62,7 +59,7 @@ def notified(settings, tmp_path) -> list[str]:
 
 
 def test_found_package_that_fails_is_left_out_and_reported(
-    build_settings, package, found, tmp_path
+    build_settings, package, found, tmp_path, parser_that_can_fail
 ):
     """The night goes on, its rows stay, and a person hears of it once."""
     settings = dataclasses.replace(
@@ -73,7 +70,7 @@ def test_found_package_that_fails_is_left_out_and_reported(
     before = rows(database)
     assert first.problems == {} and len(before) == 11
 
-    commit_files(found["broken"], {"Main.lean": TOO_DEEP}, "Break")
+    commit_files(found["broken"], {"Main.lean": UNREADABLE}, "Break")
     commit_files(found["large"], {"Main.lean": definitions("Large", 8)}, "Grow")
     commit_files(package, {"More.lean": "def more : Nat := 1\n"}, "Add")
     model = FakeTextGenerator()

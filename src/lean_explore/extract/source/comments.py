@@ -20,10 +20,10 @@ def _string_end(text: str, position: int) -> int:
     return min(index + 1, len(text))
 
 
-def _block_end(text: str, position: int) -> int:
+def block_comment_end(text: str, position: int) -> int:
     """Find the index after the block comment that opens at a position.
 
-    Block comments nest.
+    Block comments nest. One that is never closed ends with the text.
     """
     depth = 0
     for delimiter in _BLOCK_DELIMITER.finditer(text, position):
@@ -56,7 +56,7 @@ def comment_spans(text: str) -> list[tuple[int, int]]:
             end = text.find("\n", start)
             index = len(text) if end < 0 else end
         else:
-            index = _block_end(text, start)
+            index = block_comment_end(text, start)
         spans.append((start, index))
     return spans
 

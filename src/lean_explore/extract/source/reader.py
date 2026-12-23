@@ -251,8 +251,9 @@ def _read_rows(
         references=True,
         known_names=list(known_names),
         include_approximate=include_approximate,
+        statements=True,
     )
-    contexts = statement_contexts(parser, paths, parsed)
+    contexts = statement_contexts(parsed)
     rows: dict[str, tuple[Declaration, list[str]]] = {}
     for path, file_declarations, file_contexts in zip(
         paths, parsed, contexts, strict=True

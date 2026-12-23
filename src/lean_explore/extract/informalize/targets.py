@@ -22,7 +22,7 @@ from lean_explore.extract.informalize.statement import statement_text
 from lean_explore.extract.informalize.terms import TermIndex, parse_dependencies
 from lean_explore.extract.ownership import is_found, load_owners
 from lean_explore.extract.source.comments import blank_comments, comment_spans
-from lean_explore.extract.source.scope import mask_strings
+from lean_explore.extract.source.lean_text import mask_strings
 from lean_explore.models import Declaration, StatementContext
 
 _INNERMOST_BRACKETS = re.compile(r"\[[^\[\]]*\]")

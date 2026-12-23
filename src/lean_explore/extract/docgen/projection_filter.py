@@ -6,7 +6,13 @@ the structure itself. These duplicates are detected by comparing source text
 with comments stripped.
 """
 
+import re
+from collections import Counter
+
+from lean_explore.extract.source.comments import block_comment_end
 from lean_explore.extract.types import Declaration
+
+_COMMENT_OPENING = re.compile(r"/-|--")
 
 
 def strip_lean_comments(source_text: str) -> str:
@@ -24,40 +30,19 @@ def strip_lean_comments(source_text: str) -> str:
         The text without comments and with whitespace collapsed to single
         spaces, for reliable comparison.
     """
-    result = []
-    i = 0
-    length = len(source_text)
-
-    while i < length:
-        # Check for block comment (includes doc comments /-- ... -/)
-        if i < length - 1 and source_text[i : i + 2] == "/-":
-            # Skip the opening /-
-            i += 2
-            nesting_level = 1
-            while i < length and nesting_level > 0:
-                if i < length - 1 and source_text[i : i + 2] == "/-":
-                    nesting_level += 1
-                    i += 2
-                elif i < length - 1 and source_text[i : i + 2] == "-/":
-                    nesting_level -= 1
-                    i += 2
-                else:
-                    i += 1
-            continue
-
-        # Check for line comment
-        if i < length - 1 and source_text[i : i + 2] == "--":
-            # Skip to end of line
-            while i < length and source_text[i] != "\n":
-                i += 1
-            continue
-
-        result.append(source_text[i])
-        i += 1
-
-    # Normalize whitespace: collapse multiple spaces/newlines into single space
-    text = "".join(result)
-    return " ".join(text.split())
+    if "--" not in source_text and "/-" not in source_text:
+        return " ".join(source_text.split())
+    kept = []
+    position = 0
+    while opening := _COMMENT_OPENING.search(source_text, position):
+        kept.append(source_text[position : opening.start()])
+        if opening[0] == "--":
+            end = source_text.find("\n", opening.end())
+            position = len(source_text) if end < 0 else end
+        else:
+            position = block_comment_end(source_text, opening.start())
+    kept.append(source_text[position:])
+    return " ".join("".join(kept).split())
 
 
 def filter_auto_generated_projections(
@@ -78,18 +63,14 @@ def filter_auto_generated_projections(
     Returns:
         Tuple of (filtered declarations, count of removed projections).
     """
-    # Build a map of stripped source text -> list of declaration names
-    source_to_names: dict[str, list[str]] = {}
-    for declaration in declarations:
-        stripped = strip_lean_comments(declaration.source_text)
-        if stripped not in source_to_names:
-            source_to_names[stripped] = []
-        source_to_names[stripped].append(declaration.name)
+    # Count the declarations that share each stripped source text
+    stripped_sources = [strip_lean_comments(row.source_text) for row in declarations]
+    declared_with = Counter(stripped_sources)
 
     filtered = []
     removed_count = 0
 
-    for declaration in declarations:
+    for declaration, stripped in zip(declarations, stripped_sources, strict=True):
         short_name = declaration.name.rsplit(".", 1)[-1]
 
         # Check if this looks like a 'toFoo' projection (to + uppercase letter)
@@ -100,11 +81,8 @@ def filter_auto_generated_projections(
         )
 
         if is_to_projection:
-            stripped = strip_lean_comments(declaration.source_text)
-            declarations_with_same_source = source_to_names.get(stripped, [])
-
             # If other declarations share this source text, this is auto-generated
-            if len(declarations_with_same_source) > 1:
+            if declared_with[stripped] > 1:
                 removed_count += 1
                 continue
 
