@@ -1,7 +1,7 @@
 //! Replays the scope commands of a file: `variable`, `open`, `include`, `omit`, sections,
 //! namespaces and local notation.
 
-use super::binders::{Binder, binder_groups, merge_binders, parse_binders, split_binder};
+use super::binders::{Binder, binder_groups, declare, parse_binders, split_binder};
 use super::hints::BinderFacts;
 use super::text::{blank_comments, mask_strings, mentioned_names, normalize, strip, words};
 use super::type_key::type_key;
@@ -22,7 +22,8 @@ struct Change {
 /// What one section or namespace adds to the scope.
 #[derive(Default)]
 struct Frame {
-    binders: Vec<Binder>,
+    /// All binders in force, those of the enclosing scopes included.
+    binders: Rc<Vec<Binder>>,
     opens: Vec<String>,
     changes: Vec<Change>,
     notations: Vec<String>,
@@ -32,7 +33,7 @@ struct Frame {
 #[derive(Default)]
 pub struct Scope {
     pub opens: Vec<String>,
-    pub binders: Vec<Binder>,
+    pub binders: Rc<Vec<Binder>>,
     /// The names the binders declare.
     pub variables: Variables,
     /// What each binder mentions, by its position.
@@ -63,6 +64,14 @@ struct Tracker {
 }
 
 impl Tracker {
+    fn push(&mut self) {
+        let binders = Rc::clone(self.binders());
+        self.frames.push(Frame {
+            binders,
+            ..Frame::default()
+        });
+    }
+
     fn pop(&mut self) {
         if self.frames.len() > 1 {
             self.frames.pop();
@@ -75,8 +84,12 @@ impl Tracker {
         self.frames.last_mut().expect("the file's own frame stays")
     }
 
-    fn binders(&self) -> Vec<Binder> {
-        merge_binders(self.frames.iter().flat_map(|frame| &frame.binders))
+    fn binders(&self) -> &Rc<Vec<Binder>> {
+        &self
+            .frames
+            .last()
+            .expect("the file's own frame stays")
+            .binders
     }
 
     fn apply(&mut self, kind: Kind, text: &str) {
@@ -87,7 +100,10 @@ impl Tracker {
         match kind {
             Kind::Variable => {
                 let binders = parse_binders(body, &mut self.next_key);
-                self.frame().binders.extend(binders);
+                let merged = Rc::make_mut(&mut self.frame().binders);
+                for binder in binders {
+                    declare(merged, binder);
+                }
             }
             Kind::Open => self.frame().opens.push(normalize(text)),
             Kind::Include | Kind::Omit => {
@@ -106,8 +122,7 @@ impl Tracker {
         for (_, inner) in binder_groups(body).into_iter().filter(|(b, _)| *b == '[') {
             let (selected, type_) = split_binder(inner);
             let wanted = type_key(type_);
-            let binders = self.binders();
-            let instances = binders.iter().filter(|binder| binder.is_instance());
+            let instances = self.binders().iter().filter(|binder| binder.is_instance());
             // `omit [i : Fintype α]` names one instance, and `omit [Fintype α]` selects by
             // type among the instances declared so far.
             let matching = instances.filter(|binder| match selected.is_empty() {
@@ -135,7 +150,7 @@ impl Tracker {
     }
 
     fn snapshot(&self) -> Scope {
-        let binders = self.binders();
+        let binders = Rc::clone(self.binders());
         let named: HashMap<&str, u32> = binders
             .iter()
             .flat_map(|binder| binder.names.iter().map(|name| (name.as_str(), binder.key)))
@@ -195,7 +210,7 @@ impl Tracker {
         if pending.is_empty() {
             return self.scope();
         }
-        self.frames.push(Frame::default());
+        self.push();
         for (kind, text) in pending {
             self.apply(*kind, text);
         }
@@ -266,19 +281,19 @@ pub struct ScopeAt<'p> {
     pub scope: Rc<Scope>,
 }
 
-/// Finds the scope in force at each declaration of a file, in file order.
+/// Visits the scope in force at each declaration of a file, in file order. One at a time is
+/// kept: a file can change its scope before every declaration.
 ///
 /// A scope command ending in `in` applies to the command it wraps only: the next
 /// declaration, or all of the `mutual` block that follows. Other commands ending in `in`,
 /// such as `set_option … in`, wrap the same declaration and are passed over, and a scope
 /// command wrapped by any of them ends with its wrapper and changes nothing.
-pub fn scopes<'p>(source: &[u8], parsed: &'p Parsed) -> Vec<ScopeAt<'p>> {
+pub fn visit_scopes<'p>(source: &[u8], parsed: &'p Parsed, mut visit: impl FnMut(ScopeAt<'p>)) {
     let mut tracker = Tracker {
         frames: vec![Frame::default()],
         next_key: 0,
         current: None,
     };
-    let mut found = Vec::new();
     let mut pending: Vec<(Kind, String)> = Vec::new();
     let mut wrapped = false;
     for command in &parsed.commands {
@@ -296,7 +311,7 @@ pub fn scopes<'p>(source: &[u8], parsed: &'p Parsed) -> Vec<ScopeAt<'p>> {
         match (command.kind, scoped) {
             (CommandKind::Namespace | CommandKind::Section | CommandKind::Mutual, _) => {
                 for _ in 0..depth(text) {
-                    tracker.frames.push(Frame::default());
+                    tracker.push();
                 }
                 if command.kind == CommandKind::Mutual {
                     for (kind, text) in &pending {
@@ -326,7 +341,7 @@ pub fn scopes<'p>(source: &[u8], parsed: &'p Parsed) -> Vec<ScopeAt<'p>> {
                 continue;
             }
             _ => {
-                found.push(ScopeAt {
+                visit(ScopeAt {
                     start: command.range.start,
                     namespace: &parsed.namespaces[command.namespace as usize],
                     scope: tracker.scope_with(&pending),
@@ -341,7 +356,6 @@ pub fn scopes<'p>(source: &[u8], parsed: &'p Parsed) -> Vec<ScopeAt<'p>> {
         pending.clear();
         wrapped = false;
     }
-    found
 }
 
 /// The names a text mentions that are variables.

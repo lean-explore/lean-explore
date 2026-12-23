@@ -99,11 +99,11 @@ fn tokens(notation: &str) -> Vec<&str> {
     let mut from = 0;
     while let Some(open) = left[from..].find('"').map(|at| from + at) {
         match super::text::ordinary_end(left.as_bytes(), open) {
-            Some(end) => {
+            Ok(end) => {
                 tokens.push(strip(&left[open + 1..end - 1]));
                 from = end;
             }
-            None => from = open + 1,
+            Err(at) => from = at,
         }
     }
     tokens.retain(|token| !token.is_empty());

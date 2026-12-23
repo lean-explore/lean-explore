@@ -48,6 +48,9 @@ fn without_atom_parentheses(text: &str) -> String {
     out
 }
 
+/// A longer type is compared as written.
+const MAX_TYPE_BYTES: usize = 10_000;
+
 /// Finds the `(` of a parenthesised group that ends the text.
 fn trailing_group(text: &str) -> Option<usize> {
     let mut depth = 0;
@@ -72,6 +75,9 @@ fn starts_binder_notation(text: &str, at: usize) -> bool {
 pub fn type_key(text: &str) -> String {
     // String literals are put aside, as brackets in them are not brackets.
     let normalized = normalize(text);
+    if normalized.len() > MAX_TYPE_BYTES || normalized.contains('\0') {
+        return normalized;
+    }
     let (mut key, mut shelf) = (String::new(), Vec::new());
     let mut from = 0;
     for (start, end) in super::text::literals(&normalized) {

@@ -119,28 +119,24 @@ pub fn parse_binders(text: &str, next_key: &mut u32) -> Vec<Binder> {
     binders
 }
 
-/// Resolves redeclarations. A name declared again with a type replaces its earlier
+/// Adds a binder to those in force. A name declared again with a type replaces its earlier
 /// declaration; one listed again without a type keeps its type and place and takes the new
 /// bracket.
-pub fn merge_binders<'b>(declared: impl Iterator<Item = &'b Binder>) -> Vec<Binder> {
-    let mut merged: Vec<Binder> = Vec::new();
-    for binder in declared {
-        if !binder.is_instance() && binder.type_.is_empty() {
-            rebracket(&mut merged, binder);
-            continue;
-        }
-        if !binder.is_instance() {
-            merged.retain_mut(|existing| {
-                if existing.is_instance() {
-                    return true;
-                }
-                existing.names.retain(|name| !binder.names.contains(name));
-                !existing.names.is_empty()
-            });
-        }
-        merged.push(binder.clone());
+pub fn declare(merged: &mut Vec<Binder>, binder: Binder) {
+    if binder.is_instance() {
+        return merged.push(binder);
     }
-    merged
+    if binder.type_.is_empty() {
+        return rebracket(merged, &binder);
+    }
+    merged.retain_mut(|existing| {
+        if existing.is_instance() {
+            return true;
+        }
+        existing.names.retain(|name| !binder.names.contains(name));
+        !existing.names.is_empty()
+    });
+    merged.push(binder);
 }
 
 /// Applies a group without a type: changes brackets, or adds new variables.

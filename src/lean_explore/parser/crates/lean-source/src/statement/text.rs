@@ -28,25 +28,30 @@ pub fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(is_space).filter(|word| !word.is_empty())
 }
 
-/// Finds the end of an ordinary string literal that opens at `open`.
-pub fn ordinary_end(bytes: &[u8], open: usize) -> Option<usize> {
+/// Finds the end of an ordinary string literal that opens at `open`. If it is never closed
+/// the error is the offset where that shows; no literal starts before it.
+pub fn ordinary_end(bytes: &[u8], open: usize) -> Result<usize, usize> {
     let mut at = open + 1;
     loop {
-        match bytes.get(at)? {
-            b'"' => return Some(at + 1),
-            b'\\' => {
+        match bytes.get(at) {
+            None => return Err(bytes.len()),
+            Some(b'"') => return Ok(at + 1),
+            Some(b'\\') => {
                 if matches!(bytes.get(at + 1), None | Some(b'\n')) {
-                    return None;
+                    return Err(at);
                 }
                 at += 2;
             }
-            _ => at += 1,
+            Some(_) => at += 1,
         }
     }
 }
 
 /// Finds the first string literal at or after `from`, ordinary or raw (`r#"…"#`).
-fn next_literal(text: &str, mut from: usize) -> Option<(usize, usize)> {
+///
+/// `unclosed` is the least number of hashes that is known not to close a raw string in the
+/// rest of the text, so that it is searched for once.
+fn next_literal(text: &str, mut from: usize, unclosed: &mut usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     loop {
         let quote = from + memchr(b'"', bytes.get(from..)?)?;
@@ -56,51 +61,48 @@ fn next_literal(text: &str, mut from: usize) -> Option<(usize, usize)> {
             .take_while(|byte| **byte == b'#')
             .count();
         let before = quote - hashes;
-        if before > from && bytes[before - 1] == b'r' {
+        if before > from && bytes[before - 1] == b'r' && hashes < *unclosed {
             let closing = format!("\"{}", "#".repeat(hashes));
             if let Some(end) = memmem::find(&bytes[quote + 1..], closing.as_bytes()) {
                 return Some((before - 1, quote + 1 + end + closing.len()));
             }
+            *unclosed = hashes;
         }
-        if let Some(end) = ordinary_end(bytes, quote) {
-            return Some((quote, end));
+        match ordinary_end(bytes, quote) {
+            Ok(end) => return Some((quote, end)),
+            Err(at) => from = at,
         }
-        from = quote + 1;
     }
 }
 
 /// The string literals of a text, in order.
 pub fn literals(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
     let mut from = 0;
+    let mut unclosed = usize::MAX;
     std::iter::from_fn(move || {
-        let found = next_literal(text, from)?;
+        let found = next_literal(text, from, &mut unclosed)?;
         from = found.1;
         Some(found)
     })
 }
 
-/// Overwrites parts of a text with spaces, each between two copies of `edge` if given.
-fn blank(text: &str, spans: &[(usize, usize)], edge: Option<u8>) -> String {
-    let mut bytes = text.as_bytes().to_vec();
-    for &(start, end) in spans {
-        bytes[start..end].fill(b' ');
-        if let Some(edge) = edge {
-            bytes[start] = edge;
-            bytes[end - 1] = edge;
-        }
-    }
-    // Whole characters were replaced, so this copies nothing.
-    String::from_utf8(bytes).unwrap_or_else(|bad| String::from_utf8_lossy(bad.as_bytes()).into())
-}
-
 /// Blanks out the contents of string literals, so that a bracket or a colon in a string is
-/// not taken for syntax.
+/// not taken for syntax. Byte offsets stay the same.
 pub fn mask_strings(text: &str) -> Cow<'_, str> {
-    let spans: Vec<_> = literals(text).collect();
-    if spans.is_empty() {
+    let mut bytes = Vec::new();
+    for (start, end) in literals(text) {
+        if bytes.is_empty() {
+            bytes = text.as_bytes().to_vec();
+        }
+        bytes[start..end].fill(b' ');
+        bytes[start] = b'"';
+        bytes[end - 1] = b'"';
+    }
+    if bytes.is_empty() {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(blank(text, &spans, Some(b'"')))
+    // Whole characters were replaced, so the bytes are still valid.
+    Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn string_end(bytes: &[u8], open: usize) -> usize {
@@ -131,7 +133,7 @@ fn block_end(bytes: &[u8], open: usize) -> usize {
     bytes.len()
 }
 
-/// Replaces every comment with spaces. Delimiters in strings start nothing.
+/// Replaces every comment with a space per character. Delimiters in strings start nothing.
 pub fn blank_comments(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
@@ -156,7 +158,14 @@ pub fn blank_comments(text: &str) -> Cow<'_, str> {
     if spans.is_empty() {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(blank(text, &spans, None))
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for (start, end) in spans {
+        out.push_str(&text[from..start]);
+        out.extend(text[start..end].chars().map(|_| ' '));
+        from = end;
+    }
+    Cow::Owned(out + &text[from..])
 }
 
 fn collapse_into(text: &str, out: &mut String) {
@@ -242,9 +251,19 @@ mod tests {
     }
 
     #[test]
+    fn unclosed_strings_are_read_in_linear_time() {
+        // Quadratic scanning would take minutes on these.
+        let raw = format!("{}\"a(\"", "r#\"x ".repeat(400_001));
+        assert!(mask_strings(&raw).ends_with("a(\""));
+        let escaped = format!("\"{}\\\n \"(\"", "\\\"".repeat(1_000_000));
+        assert!(mask_strings(&escaped).ends_with("\n \" \""));
+    }
+
+    #[test]
     fn comments_nest_and_strings_hold_none() {
         let blanked = format!("a {}  e {}\ng", " ".repeat(16), " ".repeat(4));
         assert_eq!(blank_comments("a /- b /- c -/ d -/ e -- f\ng"), blanked);
+        assert_eq!(blank_comments("a /-é-/ b"), "a       b");
         assert_eq!(blank_comments("\"-- a\" /-- b"), "\"-- a\"      ");
     }
 

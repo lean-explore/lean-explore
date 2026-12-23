@@ -24,7 +24,7 @@ mod variables;
 use crate::{Decl, DeclKind, Parsed, Span};
 use binders::{Binder, binder_groups, split_binder, split_signature};
 use free_names::free_names;
-use scope::{Scope, ScopeAt, scopes};
+use scope::{Scope, ScopeAt, visit_scopes};
 use std::rc::Rc;
 use text::strip;
 
@@ -42,25 +42,34 @@ pub struct Statement {
 /// Writes the statement context of every declaration that a file states itself; those that
 /// Lean or an attribute generates have none.
 pub fn statements(source: &[u8], parsed: &Parsed) -> Vec<Option<Statement>> {
-    let scopes = scopes(source, parsed);
-    let nowhere = ScopeAt {
+    let mut stated = vec![None; parsed.decls.len()];
+    let mut waiting: Vec<usize> = (0..parsed.decls.len())
+        .filter(|index| !parsed.decls[*index].generated)
+        .collect();
+    waiting.sort_by_key(|index| parsed.decls[*index].range.start);
+    let mut waiting = waiting.into_iter().peekable();
+    // Each scope holds for the declarations up to the next one.
+    let mut state_until = |end: Option<u32>, at: &ScopeAt| {
+        let is_before =
+            |index: &usize| end.is_none_or(|end| parsed.decls[*index].range.start < end);
+        while let Some(index) = waiting.next_if(is_before) {
+            stated[index] = Some(Statement {
+                text: statement(source, &parsed.decls[index], at),
+                namespace: at.namespace.to_owned(),
+            });
+        }
+    };
+    let mut current = ScopeAt {
         start: 0,
         namespace: "",
         scope: Rc::default(),
     };
-    let state = |declaration: &Decl| {
-        let start = declaration.range.start;
-        let after = scopes.partition_point(|scope| scope.start <= start);
-        let at = after
-            .checked_sub(1)
-            .map_or(&nowhere, |index| &scopes[index]);
-        Statement {
-            text: statement(source, declaration, at),
-            namespace: at.namespace.to_owned(),
-        }
-    };
-    let stated = |declaration: &Decl| (!declaration.generated).then(|| state(declaration));
-    parsed.decls.iter().map(stated).collect()
+    visit_scopes(source, parsed, |next| {
+        state_until(Some(next.start), &current);
+        current = next;
+    });
+    state_until(None, &current);
+    stated
 }
 
 fn slice(source: &[u8], span: Span) -> &str {

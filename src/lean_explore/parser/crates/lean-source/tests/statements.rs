@@ -341,3 +341,18 @@ fn malformed_source_ends_quietly() {
     );
     statements(deep.as_bytes(), &parse(deep.as_bytes()));
 }
+
+#[test]
+fn many_scopes_in_one_file() {
+    // Each declaration has a scope of its own. They are not kept.
+    let lines = (0..500).map(|i| format!("variable (x{i} : Nat)\ndef f{i} := x{i}\n"));
+    let source: String = lines.collect();
+    assert_eq!(last(&source), "variable (x499 : Nat)\ndef f499 := x499");
+}
+
+#[test]
+fn a_very_long_type_is_compared_as_written() {
+    let nested = format!("[C {}Nat{}]", "(".repeat(50_000), ")".repeat(50_000));
+    let scope = format!("variable {nested}\nomit {nested}\n");
+    assert_eq!(used_after(&scope, "theorem t : True"), "");
+}
