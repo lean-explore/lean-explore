@@ -5,6 +5,7 @@ OpenRouter API using OpenAI SDK types.
 """
 
 import asyncio
+import logging
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -197,9 +198,10 @@ class TestRejections:
         assert create.await_count == attempts
 
     @pytest.mark.parametrize(("status", "requests"), [(503, 8), (418, 3), (401, 1)])
-    async def test_requests_on_the_wire(self, status, requests, monkeypatch):
+    async def test_requests_on_the_wire(self, status, requests, monkeypatch, caplog):
         """Each attempt is one HTTP request: the SDK adds none of its own."""
         monkeypatch.setattr(OpenRouterClient.generate.retry, "sleep", AsyncMock())
+        caplog.set_level(logging.WARNING, logger="lean_explore.util.openrouter_client")
         seen = []
 
         def answer(request: httpx.Request) -> httpx.Response:
@@ -216,6 +218,8 @@ class TestRejections:
             await client.generate(model="m", messages=[])
 
         assert len(seen) == requests
+        resends = [r for r in caplog.records if "Retrying" in r.getMessage()]
+        assert len(resends) == requests - 1, "each resend is logged"
 
     async def test_attempt_that_never_finishes_is_given_up(self, monkeypatch):
         """An attempt is cut off at the time limit, however it is stalling."""
