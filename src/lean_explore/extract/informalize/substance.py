@@ -18,6 +18,7 @@ from lean_explore.extract.informalize.targets import (
     shown_declaration,
 )
 from lean_explore.extract.source.comments import blank_comments
+from lean_explore.extract.source.scope_hints import without_hints
 
 _ATTRIBUTES = re.compile(r"@\[(?:[^\[\]]|\[[^\[\]]*\])*\]")
 """Attributes such as ``@[simp, grind =]``, which direct tactics."""
@@ -48,6 +49,7 @@ def substance_digest(row: DeclarationRow, contexts: Contexts) -> bytes:
         of the statement.
     """
     shown = shown_declaration(row, contexts)
-    substance = [PROMPT_VERSION, shown.note, code_of(shown.statement)]
+    code = code_of(without_hints(shown.statement))
+    substance = [PROMPT_VERSION, shown.note, code]
     encoded = json.dumps(substance, ensure_ascii=False).encode("utf-8")
     return hashlib.blake2b(encoded, digest_size=16).digest()

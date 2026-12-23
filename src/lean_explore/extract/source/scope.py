@@ -381,7 +381,8 @@ def scopes_at_declarations(
         wrapped by any of them, as ``open Nat`` in ``include n in open Nat``
         or ``set_option … in open Nat``, ends with its wrapper and changes
         nothing. ``namespace A.B`` opens two scopes and ``end A.B`` closes
-        two.
+        two. A ``local notation`` is in force after its command, until its
+        section ends.
     """
     tracker = ScopeTracker()
     scopes: dict[int, ScopeSnapshot] = {}
@@ -415,7 +416,8 @@ def scopes_at_declarations(
             wrapped = True
         else:
             scopes[start] = _snapshot_with(tracker, pending, command["namespace"])
-            if not wrapped and _LOCAL_NOTATION.match(text):
+            # Wrapped by `set_option … in` it still holds afterwards.
+            if _LOCAL_NOTATION.match(blank_comments(text).lstrip()):
                 tracker.apply("notation", text)
             pending, wrapped = [], False
     return scopes

@@ -7,12 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- The model that describes a declaration is told of assumptions in scope that
-  the statement relies on without naming, such as `[SupHomClass F α β]` for
-  `f : F`, and what `local notation` stands for. Both were left out, and the
-  model had to guess. Existing descriptions are not redone for it.
-
 ### Added
 - Registry files: `python -m lean_explore.extract --registry FILE`
   (repeatable, or `LEAN_EXPLORE_REGISTRY`) reads the packages to extract from
@@ -210,6 +204,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   least 1. `RemoteEmbeddingClient` no longer blocks the event loop while it
   waits for the server.
 - `python -m lean_explore.extract.discovery` finds Lean 4 repositories on GitHub, filters them, classifies the rest with a language model and writes the selected ones as a package registry for the index build. Repositories are treated as untrusted: git runs with an isolated configuration and size and time limits, the parser runs in a child process, and repository text is validated and fenced in prompts. Failures are retried with backoff and never cached as results, outages and local errors are not held against repositories, and classification stops after a few invalid answers in a row. A verdict applies only to the commit it judged. The registry carries a declaration cap per package, grows by a bounded amount per report, keeps the entry of a published package until a new commit has been judged, and is not replaced by a degraded run.
+
+### Fixed
+- The model that describes a declaration is told of assumptions in scope that
+  the statement relies on without naming, such as `[SupHomClass F α β]` for
+  `f : F`, and what `local notation` stands for. Both were left out, and the
+  model had to guess. Existing descriptions are not redone for it.
 
 ## [1.3.0] - 2026-08-02
 

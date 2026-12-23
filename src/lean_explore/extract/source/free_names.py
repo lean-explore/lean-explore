@@ -10,12 +10,8 @@ Lean code commonly uses.
 import re
 from dataclasses import dataclass, field
 
-from lean_explore.extract.source.scope import (
-    CLOSING,
-    OPENING,
-    mask_strings,
-    split_binder,
-)
+from lean_explore.extract.source.lean_text import mask_strings
+from lean_explore.extract.source.scope import CLOSING, OPENING, split_binder
 
 _IDENTIFIER = re.compile(r"[^\W\d][\w'!?.]*")
 

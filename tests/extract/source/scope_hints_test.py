@@ -1,6 +1,8 @@
 """Tests for pointing out what a statement relies on without naming it."""
 
-from lean_explore.extract.informalize.substance import code_of
+import pytest
+
+from lean_explore.extract.informalize.substance import code_of, substance_digest
 from lean_explore.extract.informalize.terms import TermIndex
 from lean_explore.extract.source.scope import (
     ScopeSnapshot,
@@ -105,6 +107,14 @@ class TestAttachedAssumptions:
 
         assert hint.count("[AddTorsor V P]") == 1
 
+    def test_assumptions_on_a_shadowed_variable_are_not_listed(self):
+        """`[NormedSpace 𝕜 E]` is about the first `E`, not the second."""
+        assert not _hints(
+            "{𝕜 E : Type*} [NormedField 𝕜] [AddCommGroup E] [NormedSpace 𝕜 E] "
+            "{E : Type*} [SeminormedAddCommGroup E]",
+            "theorem t (x : E) : x = x",
+        )
+
     def test_number_of_binders_is_limited(self):
         """A section with very many structures cannot flood the prompt."""
         many = " ".join(
@@ -134,6 +144,36 @@ class TestLocalNotation:
     def test_a_letter_inside_a_name_is_not_the_notation(self):
         """`max`, `a'` and `x.m` do not use the notations `m` and `a`."""
         assert not used_notations(self.NOTATIONS, "theorem t : max a' x.m = 0")
+
+    def test_comments_do_not_use_notation(self):
+        """The word `a` in a docstring is not the notation `a`."""
+        text = "/-- This is a lemma. -/\ntheorem t : 1 = 1 -- m"
+
+        assert not used_notations(self.NOTATIONS, text)
+
+    def test_parameters_of_a_notation_are_not_variables(self):
+        """The `x` of `"⟪" x ", " y "⟫"` is not the section variable `x`."""
+        hints = _hints(
+            "{𝕜 E G : Type*} [AddCommGroup E] [Group G] {x : G}",
+            "theorem t (v w : E) : ⟪v, w⟫ = 0",
+            notations=self.NOTATIONS,
+        )
+
+        assert hints[-1] == f"{ALSO_IN_SCOPE} {{𝕜 : Type*}}"
+
+    @pytest.mark.parametrize("prefix", ["/-- The size. -/ ", "@[inherit_doc] "])
+    def test_documented_notation_is_recorded(self, prefix):
+        """A doc comment or an attribute can stand before `local`."""
+        source = f'{prefix}local notation "m" => 1\n'
+        theorem = "theorem b : m = m := rfl"
+        size, end = len(source.encode()), len((source + theorem).encode())
+        ranges = [(0, 0, 0, size - 1), (size, 0, 0, end)]
+        commands = [
+            {"kind": "declaration", "range": place, "namespace": ""} for place in ranges
+        ]
+        scopes = scopes_at_declarations(commands, (source + theorem).encode())
+
+        assert used_notations(scopes[size].notations, theorem)
 
     def test_variables_of_the_notation_are_listed(self):
         """`⟪x, y⟫` hides the field and the inner product space."""
@@ -197,6 +237,27 @@ class TestHintsAreComments:
         assert statement.endswith(self.DECLARATION["signature_text"])
         assert code_of(statement) == code_of(without_hints(statement))
         assert without_hints(statement).count("\n") == statement.count("\n") - 2
+
+    @pytest.mark.parametrize(
+        "variables",
+        [
+            "{F α β : Type*} [FunLike F α β] (c : Char) (h : c = '\"')",
+            '{F α β : Type*} [Tag β "x\ny" F]',
+        ],
+    )
+    def test_strings_do_not_let_a_hint_out_of_its_comment(self, variables):
+        """A quote character or a line break in a string is no exception."""
+        scope = ScopeSnapshot(
+            "", [], parse_binders(variables), frozenset({"h"}), frozenset()
+        )
+        statement = resolved_statement(self.DECLARATION, scope)
+        plain = without_hints(statement)
+
+        def digest(text: str) -> bytes:
+            return substance_digest((1, "t", "M", "", None, None), {"t": (text, None)})
+
+        assert plain.count("\n") == statement.count("\n") - 1
+        assert digest(statement) == digest(plain)
 
     def test_quoted_definitions_have_no_hints(self):
         """A definition quoted for another declaration keeps its space."""

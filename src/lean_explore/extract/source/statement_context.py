@@ -37,13 +37,13 @@ from lean_explore.extract.source.aliases import (
 )
 from lean_explore.extract.source.free_names import free_names, mentioned_names
 from lean_explore.extract.source.generated_notes import generated_note
+from lean_explore.extract.source.lean_text import mask_strings
 from lean_explore.extract.source.scope import (
     CLOSING,
     OPENING,
     Binder,
     ScopeSnapshot,
     binder_groups,
-    mask_strings,
     scopes_at_declarations,
     split_binder,
 )

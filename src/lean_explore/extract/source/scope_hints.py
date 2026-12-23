@@ -19,14 +19,14 @@ or changing a hint does not make existing descriptions stale.
 
 import re
 
-from lean_explore.extract.source.free_names import mentioned_names
+from lean_explore.extract.source.comments import blank_comments
+from lean_explore.extract.source.free_names import free_names, mentioned_names
+from lean_explore.extract.source.lean_text import mask_strings, normalize
 from lean_explore.extract.source.scope import (
     CLOSING,
     OPENING,
     Binder,
     ScopeSnapshot,
-    mask_strings,
-    normalize,
 )
 
 ALSO_IN_SCOPE = "-- Also in scope, applies only where the statement needs it:"
@@ -35,8 +35,9 @@ ALSO_IN_SCOPE = "-- Also in scope, applies only where the statement needs it:"
 SHORTHAND = "-- Shorthand in this file:"
 """Starts each line that gives a local notation the declaration uses."""
 
-MAX_HINTED_BINDERS = 16
-"""At most this many binders are listed, the most closely attached first."""
+MAX_HINTED_BINDERS = 32
+"""At most this many binders are listed: those found first, starting from the
+variables that the declaration uses."""
 
 _FIRST_ARGUMENT_CLASS = re.compile(r"(Like|HomClass|EquivClass|MemClass)$")
 """Classes about their first argument, as ``FunLike F α β`` is about ``F``.
@@ -97,7 +98,7 @@ def used_notations(notations: list[str], text: str) -> list[str]:
         Those whose tokens occur in the statement, or in what another used
         one stands for, in source order.
     """
-    text = mask_strings(text)
+    text = mask_strings(blank_comments(text))
     used: set[int] = set()
     changed = True
     while changed:
@@ -108,6 +109,22 @@ def used_notations(notations: list[str], text: str) -> list[str]:
                 text += "\n" + mask_strings(notation.split("=>", 1)[-1])
                 changed = True
     return [notations[position] for position in sorted(used)]
+
+
+def _notation_names(notation: str) -> set[str]:
+    """Find what a notation refers to, its own parameters left out."""
+    left, _, right = notation.partition("=>")
+    return free_names(right, frozenset(mentioned_names(left)))
+
+
+def _about_shadowed(binder: Binder, declared: dict[str, int]) -> bool:
+    """Whether an instance is about a variable that was declared again since.
+
+    Keys grow in the order of declaration, so such an instance is older than
+    the variable that now has the name.
+    """
+    names = mentioned_names(binder.type)
+    return any(declared.get(name, binder.key) > binder.key for name in names)
 
 
 def attached_binders(
@@ -123,10 +140,12 @@ def attached_binders(
     Returns:
         The instances about a used variable that also involve an unused one,
         the variables they bring in, and the assumptions on those, in source
-        order. What ``omit`` removes is left out.
+        order. What ``omit`` removes is left out, and so are assumptions on
+        an earlier variable of the same name.
     """
     binders = scope.binders
     variables = {name for binder in binders for name in binder.names}
+    declared = {name: binder.key for binder in binders for name in binder.names}
     known = {name for binder in selected for name in binder.names}
     chosen_keys = {binder.key for binder in selected if binder.is_instance}
     reached = known | (mentioned & variables)
@@ -139,8 +158,10 @@ def attached_binders(
                 continue
             needs = mentioned_names(binder.type) & variables
             if binder.is_instance:
-                if position in scope.omitted_positions or (
-                    set(binder.names) & scope.omitted
+                if (
+                    position in scope.omitted_positions
+                    or set(binder.names) & scope.omitted
+                    or _about_shadowed(binder, declared)
                 ):
                     continue
                 subject = _subject(binder.type, variables)
@@ -186,16 +207,17 @@ def scope_hints(scope: ScopeSnapshot, selected: list[Binder], shown: str) -> lis
     notations = used_notations(scope.notations, shown)
     mentioned: set[str] = set()
     for notation in notations:
-        mentioned |= mentioned_names(notation.split("=>", 1)[-1])
+        mentioned |= _notation_names(notation)
     lines = [f"{SHORTHAND} {normalize(notation)}" for notation in notations]
     attached = attached_binders(scope, selected, mentioned)
     if attached:
-        # A variable declared again brings its assumptions again; the later count.
+        # An assumption can be declared twice; it is listed once.
         rendered = [normalize(binder.render()) for binder in attached]
         latest = {text: position for position, text in enumerate(rendered)}
         listed = " ".join(sorted(latest, key=lambda text: latest[text]))
         lines.append(f"{ALSO_IN_SCOPE} {listed}")
-    return lines
+    # A line break inside a string literal would end the comment.
+    return [" ".join(line.splitlines()) for line in lines]
 
 
 def without_hints(statement: str) -> str:
