@@ -2,6 +2,7 @@
 
 use super::binders::Binder;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 /// A set of variables of one scope. Sets of different scopes do not mix.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -40,7 +41,7 @@ impl NameSet {
 pub struct Variables(HashMap<String, usize>);
 
 impl Variables {
-    pub fn of(binders: &[Binder]) -> Self {
+    pub fn of(binders: &[Rc<Binder>]) -> Self {
         let mut indices = HashMap::new();
         for name in binders.iter().flat_map(|binder| &binder.names) {
             let next = indices.len();

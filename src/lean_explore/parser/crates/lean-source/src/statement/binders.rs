@@ -122,9 +122,9 @@ pub fn parse_binders(text: &str, next_key: &mut u32) -> Vec<Binder> {
 /// Adds a binder to those in force. A name declared again with a type replaces its earlier
 /// declaration; one listed again without a type keeps its type and place and takes the new
 /// bracket.
-pub fn declare(merged: &mut Vec<Binder>, binder: Binder) {
+pub fn declare(merged: &mut Vec<Rc<Binder>>, binder: Binder) {
     if binder.is_instance() {
-        return merged.push(binder);
+        return merged.push(Rc::new(binder));
     }
     if binder.type_.is_empty() {
         return rebracket(merged, &binder);
@@ -133,31 +133,36 @@ pub fn declare(merged: &mut Vec<Binder>, binder: Binder) {
         if existing.is_instance() {
             return true;
         }
-        existing.names.retain(|name| !binder.names.contains(name));
+        if existing
+            .names
+            .iter()
+            .any(|name| binder.names.contains(name))
+        {
+            let existing = Rc::make_mut(existing);
+            existing.names.retain(|name| !binder.names.contains(name));
+        }
         !existing.names.is_empty()
     });
-    merged.push(binder);
+    merged.push(Rc::new(binder));
 }
 
 /// Applies a group without a type: changes brackets, or adds new variables.
-fn rebracket(merged: &mut Vec<Binder>, update: &Binder) {
+fn rebracket(merged: &mut Vec<Rc<Binder>>, update: &Binder) {
     let mut fresh = update.names.clone();
     let mut at = 0;
     while at < merged.len() {
-        let existing = &mut merged[at];
+        let shared = &mut merged[at];
         at += 1;
-        if existing.is_instance() {
+        if shared.is_instance() || !shared.names.iter().any(|name| update.names.contains(name)) {
             continue;
         }
+        let existing = Rc::make_mut(shared);
         fresh.retain(|name| !existing.names.contains(name));
         let (moved, kept): (Vec<String>, Vec<String>) = existing
             .names
             .iter()
             .cloned()
             .partition(|name| update.names.contains(name));
-        if moved.is_empty() {
-            continue;
-        }
         if kept.is_empty() {
             existing.bracket = update.bracket;
             continue;
@@ -169,13 +174,13 @@ fn rebracket(merged: &mut Vec<Binder>, update: &Binder) {
             bracket: update.bracket,
             key: existing.key,
         };
-        merged.insert(at, split);
+        merged.insert(at, Rc::new(split));
         at += 1;
     }
     if !fresh.is_empty() {
-        merged.push(Binder {
+        merged.push(Rc::new(Binder {
             names: fresh,
             ..update.clone()
-        });
+        }));
     }
 }

@@ -162,7 +162,7 @@ fn used_binders(scope: &Scope, signature: &str, body: &str) -> Vec<Binder> {
     let used = used.without(&scope.omitted);
     let mut selected = Vec::new();
     for (at, binder) in scope.binders.iter().enumerate() {
-        let mut binder = binder.clone();
+        let mut binder = Binder::clone(binder);
         if !binder.is_instance() {
             binder.names.retain(|name| scope.variables.has(name, &used));
         }

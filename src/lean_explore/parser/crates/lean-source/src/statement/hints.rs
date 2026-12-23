@@ -11,6 +11,7 @@ use super::text::{blank_comments, mask_strings, mentioned_names, normalize, stri
 use super::unicode::{is_alnum, is_word};
 use super::variables::{NameSet, Variables};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 /// Starts the line that lists assumptions the declaration does not name.
 pub const ALSO_IN_SCOPE: &str = "-- Also in scope, applies only where the statement needs it:";
@@ -39,7 +40,7 @@ pub struct BinderFacts {
 impl BinderFacts {
     /// Describes every binder of a scope. `declared` gives the key of each name.
     pub fn of(
-        binders: &[Binder],
+        binders: &[Rc<Binder>],
         variables: &Variables,
         declared: &HashMap<&str, u32>,
     ) -> Vec<Self> {
@@ -56,7 +57,7 @@ impl BinderFacts {
                 shadowed,
             }
         };
-        binders.iter().map(facts).collect()
+        binders.iter().map(|binder| facts(binder)).collect()
     }
 }
 
@@ -218,7 +219,7 @@ fn attached_binders(scope: &Scope, selected: &[Binder], mentioned: &NameSet) -> 
     hinted.sort_unstable();
     let unnamed = reached.without(&known);
     let shown = |at: usize| {
-        let mut binder = scope.binders[at].clone();
+        let mut binder = Binder::clone(&scope.binders[at]);
         if !binder.is_instance() {
             binder
                 .names

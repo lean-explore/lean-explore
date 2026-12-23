@@ -23,7 +23,7 @@ struct Change {
 #[derive(Default)]
 struct Frame {
     /// All binders in force, those of the enclosing scopes included.
-    binders: Rc<Vec<Binder>>,
+    binders: Rc<Vec<Rc<Binder>>>,
     opens: Vec<String>,
     changes: Vec<Change>,
     notations: Vec<String>,
@@ -33,7 +33,7 @@ struct Frame {
 #[derive(Default)]
 pub struct Scope {
     pub opens: Vec<String>,
-    pub binders: Rc<Vec<Binder>>,
+    pub binders: Rc<Vec<Rc<Binder>>>,
     /// The names the binders declare.
     pub variables: Variables,
     /// What each binder mentions, by its position.
@@ -84,7 +84,7 @@ impl Tracker {
         self.frames.last_mut().expect("the file's own frame stays")
     }
 
-    fn binders(&self) -> &Rc<Vec<Binder>> {
+    fn binders(&self) -> &Rc<Vec<Rc<Binder>>> {
         &self
             .frames
             .last()
