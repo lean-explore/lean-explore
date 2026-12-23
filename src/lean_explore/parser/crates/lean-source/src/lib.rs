@@ -12,6 +12,7 @@ pub mod lexer;
 pub mod pos;
 pub mod refs;
 pub mod scan;
+pub mod statement;
 pub mod translate;
 mod translate_tables;
 

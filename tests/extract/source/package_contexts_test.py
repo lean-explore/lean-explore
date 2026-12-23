@@ -8,18 +8,6 @@ from lean_explore.extract.source.statement_context import (
 )
 
 
-class FakeParser:
-    """Stands in for the bindings with a fixed command list per file."""
-
-    def __init__(self, commands: dict[str, list[dict]]):
-        """Remember the commands of each source text."""
-        self._commands = commands
-
-    def commands(self, source: str) -> list[dict]:
-        """Return the commands of a source text."""
-        return self._commands[source]
-
-
 def _declaration(index, name, kind, text, start, **fields):
     written = text.find((name or "").split(".")[-1])
     own_name = start + len(text[: max(written, 0)].encode("utf-8"))
@@ -40,96 +28,33 @@ def _declaration(index, name, kind, text, start, **fields):
     }
 
 
-def _file(tmp_path, name, declarations, *, namespace="Ns", scope_commands=()):
-    """Write a file and build its command list: scope commands, then declarations."""
-    source = f"-- {name}\n" + "\n".join(d["text"] for d in declarations)
-    path = tmp_path / name
-    path.write_text(source, encoding="utf-8")
-    commands = [
-        {
-            "kind": kind,
-            "range": [0, 0, 0, 0, 0, 0],
-            "namespace": namespace,
-            "text": text,
-        }
-        for kind, text in scope_commands
-    ]
-    commands += [
-        {"kind": "declaration", "range": d["range"], "namespace": namespace}
-        for d in declarations
-        if not d["generated"]
-    ]
-    return path, source, commands
-
-
-class ScopedFakeParser(FakeParser):
-    """A fake whose scope commands carry their text instead of a source range."""
-
-
-def _contexts(tmp_path, files, monkeypatch):
-    """Statement contexts of several files, each (name, declarations, options)."""
-    from lean_explore.extract.source import statement_context
-
-    paths, commands, parsed = [], {}, []
-    texts = {}
-    for name, declarations, options in files:
-        path, source, file_commands = _file(tmp_path, name, declarations, **options)
-        paths.append(path)
-        commands[source] = file_commands
-        parsed.append(declarations)
-        texts.update({id(c): c.pop("text") for c in file_commands if "text" in c})
-
-    original = statement_context.scopes_at_declarations
-
-    def scopes(file_commands, source):
-        # Scope commands are given as text; splice it in for the replay.
-        patched, extra = [], b""
-        for command in file_commands:
-            if id(command) in texts:
-                start = len(source) + len(extra)
-                extra += texts[id(command)].encode("utf-8") + b"\n"
-                command = {
-                    **command,
-                    "range": [
-                        start,
-                        0,
-                        0,
-                        start + len(texts[id(command)].encode("utf-8")),
-                        0,
-                        0,
-                    ],
-                }
-            patched.append(command)
-        return original(patched, source + extra)
-
-    monkeypatch.setattr(statement_context, "scopes_at_declarations", scopes)
-    return statement_contexts(FakeParser(commands), paths, parsed)
+def _contexts(*files, namespaces=("Ns", "Ns")):
+    """Statement contexts of files, each a list of declarations."""
+    for declarations, namespace in zip(files, namespaces, strict=False):
+        for declaration in declarations:
+            if declaration["generated"]:
+                declaration.update(statement=None, namespace=None)
+                continue
+            proved = declaration["kind"] == "theorem"
+            stated = declaration["signature_text" if proved else "text"]
+            declaration.update(
+                statement=f"namespace {namespace}\n{stated}", namespace=namespace
+            )
+    return statement_contexts(list(files))
 
 
 class TestStatementContexts:
-    """Tests for the contexts of a whole package, with a fake parser."""
+    """Tests for the contexts of a whole package, from hand-written declarations."""
 
-    def test_plain_declaration(self, tmp_path, monkeypatch):
+    def test_plain_declaration(self):
         """A written declaration gets its statement and no note."""
         declaration = _declaration(0, "Ns.t", "theorem", "theorem t : a = a := rfl", 10)
 
-        [contexts] = _contexts(
-            tmp_path,
-            [
-                (
-                    "A.lean",
-                    [declaration],
-                    {"scope_commands": [("variable", "variable (a : Nat)")]},
-                )
-            ],
-            monkeypatch,
-        )
+        [contexts] = _contexts([declaration])
 
-        assert contexts == {
-            0: StatementContext("namespace Ns\nvariable (a : Nat)\ntheorem t : a = a")
-        }
+        assert contexts == {0: StatementContext("namespace Ns\ntheorem t : a = a")}
 
-    def test_generated_declaration_shows_its_parent(self, tmp_path, monkeypatch):
+    def test_generated_declaration_shows_its_parent(self):
         """A generated constant gets the parent's statement and a note."""
         parent = _declaration(
             0, "Ns.mul", "theorem", "theorem mul : True := trivial", 10
@@ -148,15 +73,13 @@ class TestStatementContexts:
             2, "Ns.lost", "theorem", "x", 12, generated=True, parent=9
         )
 
-        [contexts] = _contexts(
-            tmp_path, [("A.lean", [parent, additive, orphan], {})], monkeypatch
-        )
+        [contexts] = _contexts([parent, additive, orphan])
 
         assert contexts[1].statement == contexts[0].statement
         assert "generated from `Ns.mul`, the declaration shown" in contexts[1].note
         assert 2 not in contexts
 
-    def test_generated_from_an_unnamed_instance(self, tmp_path, monkeypatch):
+    def test_generated_from_an_unnamed_instance(self):
         """A named constant generated from an anonymous instance has a context."""
         instance = _declaration(
             0, None, "instance", "instance : Mul Nat := ⟨Nat.mul⟩", 10
@@ -172,15 +95,13 @@ class TestStatementContexts:
             parent=0,
         )
 
-        [contexts] = _contexts(
-            tmp_path, [("A.lean", [instance, additive], {})], monkeypatch
-        )
+        [contexts] = _contexts([instance, additive])
 
         assert set(contexts) == {1}
         assert contexts[1].statement == "namespace Ns\ninstance : Mul Nat := ⟨Nat.mul⟩"
         assert "generated from the declaration shown, by" in contexts[1].note
 
-    def test_alias_shows_its_target(self, tmp_path, monkeypatch):
+    def test_alias_shows_its_target(self):
         """An alias gets the statement of what the parser resolved it to."""
         target = _declaration(0, "Ns.t", "theorem", "theorem t : True := trivial", 10)
         alias = _declaration(
@@ -199,11 +120,7 @@ class TestStatementContexts:
             5, "Ns.x", "alias", "alias x := y", 120, references=["Other.y"]
         )
 
-        [contexts] = _contexts(
-            tmp_path,
-            [("A.lean", [target, alias, chained, dangling, itself, unknown], {})],
-            monkeypatch,
-        )
+        [contexts] = _contexts([target, alias, chained, dangling, itself, unknown])
 
         assert contexts[1] == StatementContext(
             contexts[0].statement,
@@ -217,15 +134,15 @@ class TestStatementContexts:
         assert contexts[4].note is None
         assert contexts[5].note is None
 
-    def test_alias_without_a_target_keeps_its_own_source(self, tmp_path, monkeypatch):
+    def test_alias_without_a_target_keeps_its_own_source(self):
         """An alias the parser reports no target for, and that names none."""
         bare = _declaration(0, "Ns.x", "alias", "alias x", 10, references=[])
 
-        [contexts] = _contexts(tmp_path, [("A.lean", [bare], {})], monkeypatch)
+        [contexts] = _contexts([bare])
 
         assert contexts[0].note is None
 
-    def test_paired_alias_states_its_direction(self, tmp_path, monkeypatch):
+    def test_paired_alias_states_its_direction(self):
         """Each name of `alias ⟨a, b⟩` is told which implication it is."""
         target = _declaration(0, "Ns.t", "theorem", "theorem t : p ↔ q := h", 10)
         pair = "alias ⟨N.fwd, N.rev⟩ := t"
@@ -238,11 +155,7 @@ class TestStatementContexts:
             4, "Ns.w", "alias", "alias w := N.rev", 100, references=["Ns.N.rev"]
         )
 
-        [contexts] = _contexts(
-            tmp_path,
-            [("A.lean", [target, forward, reverse, only_reverse, through], {})],
-            monkeypatch,
-        )
+        [contexts] = _contexts([target, forward, reverse, only_reverse, through])
 
         assert "the forward implication, from its left-hand side" in contexts[1].note
         assert "the reverse implication, from its right-hand side" in contexts[2].note
@@ -254,25 +167,16 @@ class TestStatementContexts:
             "left-hand side.",
         )
 
-    def test_alias_target_in_another_file(self, tmp_path, monkeypatch):
+    def test_alias_target_in_another_file(self):
         """A target declared in another file of the package is found."""
         target = _declaration(0, "A.t", "theorem", "theorem t : True := trivial", 10)
         alias = _declaration(0, "B.u", "alias", "alias u := t", 10, references=["A.t"])
 
-        _, contexts = _contexts(
-            tmp_path,
-            [
-                ("A.lean", [target], {"namespace": "A"}),
-                ("B.lean", [alias], {"namespace": "B"}),
-            ],
-            monkeypatch,
-        )
+        _, contexts = _contexts([target], [alias], namespaces=("A", "B"))
 
         assert "another name for `A.t`" in contexts[0].note
 
-    def test_two_declarations_of_one_name_keep_their_own_statements(
-        self, tmp_path, monkeypatch
-    ):
+    def test_two_declarations_of_one_name_keep_their_own_statements(self):
         """A private declaration does not lend its statement to a public one."""
         private = _declaration(
             0,
@@ -289,29 +193,11 @@ class TestStatementContexts:
             1, "N.same", "alias", "alias same := dup", 60, references=["N.dup"]
         )
 
-        first, second = _contexts(
-            tmp_path,
-            [
-                ("A.lean", [private], {"namespace": "N"}),
-                ("B.lean", [public, alias], {"namespace": "N"}),
-            ],
-            monkeypatch,
-        )
+        first, second = _contexts([private], [public, alias], namespaces=("N", "N"))
 
         assert first[0].statement == "namespace N\ntheorem dup : True"
         assert second[0].statement == "namespace N\ntheorem dup : False → False"
         assert second[1].statement == second[0].statement
-
-    def test_declaration_before_any_command_has_an_empty_scope(self, tmp_path):
-        """A declaration the command list does not cover still gets a statement."""
-        declaration = _declaration(0, "t", "def", "def t := 1", 0)
-        path = tmp_path / "A.lean"
-        path.write_text("def t := 1", encoding="utf-8")
-        parser = FakeParser({"def t := 1": []})
-
-        assert statement_contexts(parser, [path], [[declaration]]) == [
-            {0: StatementContext("def t := 1")}
-        ]
 
 
 SOURCE = """namespace Demo
@@ -401,10 +287,10 @@ def test_real_parser_resolves_aliases(tmp_path):
     path = tmp_path / "Aliases.lean"
     path.write_text(ALIASES, encoding="utf-8")
     parsed = parser.parse_files(
-        [str(path)], root=str(tmp_path), text=True, references=True
+        [str(path)], root=str(tmp_path), text=True, references=True, statements=True
     )
 
-    [contexts] = statement_contexts(parser, [path], parsed)
+    [contexts] = statement_contexts(parsed)
     by_name = {
         d["name"]: contexts[d["index"]] for d in parsed[0] if d["index"] in contexts
     }
@@ -455,10 +341,10 @@ def test_real_parser_resolves_scope(tmp_path):
     path = tmp_path / "Demo.lean"
     path.write_text(SOURCE, encoding="utf-8")
     parsed = parser.parse_files(
-        [str(path)], root=str(tmp_path), text=True, references=True
+        [str(path)], root=str(tmp_path), text=True, references=True, statements=True
     )
 
-    [contexts] = statement_contexts(parser, [path], parsed)
+    [contexts] = statement_contexts(parsed)
     by_name = {
         d["name"]: contexts[d["index"]] for d in parsed[0] if d["index"] in contexts
     }

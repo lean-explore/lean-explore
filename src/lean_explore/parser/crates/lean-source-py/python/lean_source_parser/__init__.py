@@ -21,6 +21,12 @@ arguments are missing. Names that only shadow others, such as private declaratio
 and structure fields, are included, and so can be the declaration's own name; a
 caller keeps the ones it stores. `include_approximate=True` lets names derived by a
 naming rule be referred to as well.
+
+`parse_files(paths, statements=True)` adds `"statement"`, what the declaration states
+with the scope it relies on: its namespace, the opened namespaces, a `variable` line with
+the section variables it uses, comments on what else it may rely on, and its source up to
+the proof. `"namespace"` is where it is declared. Both are None for a declaration that
+the source does not write itself.
 """
 
 from ._native import commands, parse, parse_files

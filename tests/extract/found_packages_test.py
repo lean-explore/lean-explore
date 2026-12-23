@@ -22,7 +22,12 @@ from lean_explore.extract.source.fetch import fetch_sources
 from lean_explore.extract.source.parse_worker import PARSE_SETTINGS
 from lean_explore.extract.update import UpdateSummary, update_declarations
 from tests.extract.builders import FakeTextGenerator, create_database, load_by_name
-from tests.extract.source.fixtures import commit_files, git, make_repository
+from tests.extract.source.fixtures import (
+    UNREADABLE,
+    commit_files,
+    git,
+    make_repository,
+)
 
 BASE = """structure Base where
   n : Nat
@@ -35,9 +40,6 @@ def Other.toBase (o : Other) : Base := ⟨o.m⟩
 theorem Base.eq (b : Base) : b.n = b.n := rfl
 """
 """A curated file with a definition that looks generated beside its copy."""
-
-TOO_DEEP = "def Deep.a : Nat := " + "(" * 3000 + "1" + ")" * 3000 + "\n"
-"""Source that ends the recursion of whatever reads it."""
 
 
 class Index:
@@ -217,10 +219,12 @@ async def _refused_beside_an_update(index: Index, found: str) -> str:
     return summary.refused[0][1]
 
 
-async def test_package_the_parser_fails_on_is_left_out_alone(index):
+async def test_package_the_parser_fails_on_is_left_out_alone(
+    index, parser_that_can_fail
+):
     """Its rows stay, the others are updated, and the reason is reported."""
-    reason = await _refused_beside_an_update(index, TOO_DEEP)
-    assert "RecursionError" in reason or "signal" in reason
+    reason = await _refused_beside_an_update(index, UNREADABLE)
+    assert "RecursionError" in reason
 
 
 @pytest.mark.parametrize(
@@ -243,9 +247,11 @@ async def test_package_past_a_limit_is_left_out_alone(
     assert "Cur.b" in await index.rows() and not await index.rows("Found")
 
 
-async def test_package_that_needs_one_left_out_is_left_out_too(index):
+async def test_package_that_needs_one_left_out_is_left_out_too(
+    index, parser_that_can_fail
+):
     """Its references could not be resolved; one that needs neither is read."""
-    index.write("bad", {"Bad.lean": TOO_DEEP})
+    index.write("bad", {"Bad.lean": UNREADABLE})
     index.write("user", {"User.lean": "import Bad\ndef User.a : Nat := 1\n"})
     index.write("other", {"Main.lean": "def Lone.a : Nat := 1\n"})
     index.register(

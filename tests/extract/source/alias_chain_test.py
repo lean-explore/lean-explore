@@ -20,10 +20,14 @@ def test_each_step_of_a_chain_is_resolved_in_its_own_file(tmp_path):
     )
     paths = [first, second]
     parsed = parser.parse_files(
-        [str(path) for path in paths], root=str(tmp_path), text=True, references=True
+        [str(path) for path in paths],
+        root=str(tmp_path),
+        text=True,
+        references=True,
+        statements=True,
     )
 
-    contexts = statement_contexts(parser, paths, parsed)
+    contexts = statement_contexts(parsed)
     outer = next(d for d in parsed[1] if d["name"] == "outer")
 
     assert contexts[1][outer["index"]].statement == "theorem helper : True"

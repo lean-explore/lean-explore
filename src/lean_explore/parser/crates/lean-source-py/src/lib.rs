@@ -3,6 +3,7 @@
 use lean_source::keywords::Modifier;
 use lean_source::pos::LineIndex;
 use lean_source::refs::{Project, References, SourceFile};
+use lean_source::statement::Statement;
 use lean_source::{Parsed, Span};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -24,6 +25,7 @@ fn slice(src: &[u8], s: Span) -> &str {
     std::str::from_utf8(&src[s.start as usize..s.end as usize]).unwrap_or("")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decls_to_py<'py>(
     py: Python<'py>,
     src: &[u8],
@@ -32,6 +34,7 @@ fn decls_to_py<'py>(
     module: &str,
     text: bool,
     references: Option<&[References<'_>]>,
+    stated: Option<&[Option<Statement>]>,
 ) -> PyResult<Bound<'py, PyList>> {
     let idx = LineIndex::new(src);
     let out = PyList::empty(py);
@@ -77,6 +80,11 @@ fn decls_to_py<'py>(
                 .map(|(name, _)| *name);
             o.set_item("type_references", PyList::new(py, names)?)?;
         }
+        if let Some(statement) = stated.and_then(|all| all.get(i)) {
+            let statement = statement.as_ref();
+            o.set_item("statement", statement.map(|stated| &stated.text))?;
+            o.set_item("namespace", statement.map(|stated| &stated.namespace))?;
+        }
         out.append(o)?;
     }
     Ok(out)
@@ -97,7 +105,16 @@ fn parse<'py>(
     text: bool,
 ) -> PyResult<Bound<'py, PyList>> {
     let parsed = py.detach(|| lean_source::parse(source.as_bytes()));
-    decls_to_py(py, source.as_bytes(), &parsed, file, module, text, None)
+    decls_to_py(
+        py,
+        source.as_bytes(),
+        &parsed,
+        file,
+        module,
+        text,
+        None,
+        None,
+    )
 }
 
 /// File name and module name of `path` relative to `root`: `Mathlib/Data/Nat.lean` gives
@@ -134,6 +151,10 @@ fn module_of(path: &std::path::Path, root: Option<&std::path::Path>) -> (String,
 /// only shadow others, such as private declarations and structure fields, and can include
 /// the declaration's own name. `include_approximate` lets names that a naming rule derived
 /// be referred to as well.
+///
+/// With `statements=True` each declaration dict also has `"statement"`, what it states with
+/// the section scope it relies on (see `lean_source::statement`), and `"namespace"`, where
+/// it is declared. Both are None for a declaration that the source does not write.
 #[pyfunction]
 #[pyo3(signature = (
     paths,
@@ -143,6 +164,7 @@ fn module_of(path: &std::path::Path, root: Option<&std::path::Path>) -> (String,
     references = false,
     known_names = None,
     include_approximate = false,
+    statements = false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn parse_files<'py>(
@@ -154,6 +176,7 @@ fn parse_files<'py>(
     references: bool,
     known_names: Option<Vec<String>>,
     include_approximate: bool,
+    statements: bool,
 ) -> PyResult<Bound<'py, PyList>> {
     let context_paths = context_paths.unwrap_or_default();
     let (results, context) = py
@@ -245,10 +268,21 @@ fn parse_files<'py>(
                 .detailed_references()
         })
     });
+    let stated: Option<Vec<_>> = statements.then(|| {
+        py.detach(|| {
+            files
+                .par_iter()
+                .map(|(_, _, src, parsed)| lean_source::statement::statements(src, parsed))
+                .collect()
+        })
+    });
     let out = PyList::empty(py);
     for (index, (file, module, src, parsed)) in files.iter().enumerate() {
         let names = resolved.as_ref().map(|all| all[index].as_slice());
-        out.append(decls_to_py(py, src, parsed, file, module, text, names)?)?;
+        let stated = stated.as_ref().map(|all| all[index].as_slice());
+        out.append(decls_to_py(
+            py, src, parsed, file, module, text, names, stated,
+        )?)?;
     }
     Ok(out)
 }

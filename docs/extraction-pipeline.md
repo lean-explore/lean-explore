@@ -94,7 +94,8 @@ in the file. A model shown only `theorem foo : a * b = b * a` has to guess what
 - **The statement with its scope.** Source extraction records, for every
   declaration, the namespace, the opened namespaces, a `variable` line with
   exactly the section variables the declaration uses, and the declaration up
-  to its proof (`extract/source/statement_context.py`). An alias or a
+  to its proof. The parser writes it (`lean-source/src/statement/`), and
+  `extract/source/statement_context.py` adds the notes: an alias or a
   constant that an attribute generates (`to_additive`, `to_dual`, `reassoc`,
   `simps` and so on) gets the statement it comes from and a sentence saying
   how it differs. Declarations extracted through doc-gen4 have no recorded
