@@ -2,7 +2,7 @@
 
 import pytest
 
-from lean_explore.extract.source import scope
+from lean_explore.extract.source.lean_text import type_key
 from lean_explore.extract.source.scope import (
     Binder,
     ScopeTracker,
@@ -184,16 +184,15 @@ class TestScopeTracker:
 
     def test_type_with_a_stray_parenthesis_is_left_as_written(self):
         """An unbalanced type is compared as it stands."""
-        assert scope._type_key("Tag  x)") == "Tag x)"
-        assert scope._type_key("P (fun x ↦ (q) x)") == "P fun x ↦ q x"
+        assert type_key("Tag  x)") == "Tag x)"
+        assert type_key("P (fun x ↦ (q) x)") == "P fun x ↦ q x"
 
     def test_which_parentheses_group_nothing(self):
         """Around the whole type or one name; not an expression or a string."""
-        key = scope._type_key
-        assert key("(Inhabited α)") == key("Inhabited α")
-        assert key('TokenParser "(ident)"') != key('TokenParser "ident"')
-        assert key("NodeCount (1+(2*3))") != key("NodeCount ((1+2)*3)")
-        assert key("Foo (a) (b.c)") == "Foo a b.c"
+        assert type_key("(Inhabited α)") == type_key("Inhabited α")
+        assert type_key('TokenParser "(ident)"') != type_key('TokenParser "ident"')
+        assert type_key("NodeCount (1+(2*3))") != type_key("NodeCount ((1+2)*3)")
+        assert type_key("Foo (a) (b.c)") == "Foo a b.c"
 
     def test_omit_by_type_undoes_include_by_name(self):
         """`include i` then `omit [C]` leaves `i` neither included nor kept."""

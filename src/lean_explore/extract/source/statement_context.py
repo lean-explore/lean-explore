@@ -18,7 +18,8 @@ rule: a variable is used when the statement mentions it, when a used variable
 mentions it, when ``include`` names it, or when it is an instance all of whose
 variables are used; ``omit`` removes it. For a definition the body counts as
 part of the statement. Assumptions that Lean adds only after resolving
-instances cannot be seen without elaborating and are left out. A name bound
+instances cannot be seen without elaborating; those it may add are pointed out
+in a comment, as is local notation (see ``scope_hints``). A name bound
 inside the statement (``∀ i``, ``fun i ↦``, ``∑ i ∈ s``) is not a mention of
 the section variable of the same name within the region that binds it.
 """
@@ -36,16 +37,17 @@ from lean_explore.extract.source.aliases import (
 )
 from lean_explore.extract.source.free_names import free_names, mentioned_names
 from lean_explore.extract.source.generated_notes import generated_note
+from lean_explore.extract.source.lean_text import mask_strings
 from lean_explore.extract.source.scope import (
     CLOSING,
     OPENING,
     Binder,
     ScopeSnapshot,
     binder_groups,
-    mask_strings,
     scopes_at_declarations,
     split_binder,
 )
+from lean_explore.extract.source.scope_hints import scope_hints
 
 _PROVED_KINDS = frozenset({"theorem", "lemma"})
 """Declaration kinds whose body is a proof and not part of the statement."""
@@ -209,8 +211,8 @@ def resolved_statement(declaration: dict[str, Any], scope: ScopeSnapshot) -> str
 
     Returns:
         The namespace, the opened namespaces, a ``variable`` line with the
-        section variables the declaration uses, and the declaration up to its
-        proof.
+        section variables the declaration uses, comments that point out what
+        else it may rely on, and the declaration up to its proof.
     """
     is_proved = declaration["kind"] in _PROVED_KINDS
     text = declaration.get("text") or ""
@@ -222,6 +224,7 @@ def resolved_statement(declaration: dict[str, Any], scope: ScopeSnapshot) -> str
     lines.extend(scope.opens)
     if variables:
         lines.append("variable " + " ".join(binder.render() for binder in variables))
+    lines.extend(scope_hints(scope, variables, signature if is_proved else text))
     lines.append(_shown_source(declaration, is_proved))
     return "\n".join(lines)
 
