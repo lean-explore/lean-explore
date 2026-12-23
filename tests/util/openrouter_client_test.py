@@ -5,6 +5,7 @@ OpenRouter API using OpenAI SDK types.
 """
 
 import asyncio
+import logging
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -200,6 +201,7 @@ class TestRejections:
     async def test_requests_on_the_wire(self, status, requests, monkeypatch, caplog):
         """Each attempt is one HTTP request: the SDK adds none of its own."""
         monkeypatch.setattr(OpenRouterClient.generate.retry, "sleep", AsyncMock())
+        caplog.set_level(logging.WARNING, logger="lean_explore.util.openrouter_client")
         seen = []
 
         def answer(request: httpx.Request) -> httpx.Response:
