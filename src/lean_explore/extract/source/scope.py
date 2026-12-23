@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from lean_explore.extract.source.comments import blank_comments
+from lean_explore.extract.source.lean_text import mask_strings, normalize, type_key
 
 OPENING = "([{⦃"
 CLOSING = ")]}⦄"
@@ -31,25 +32,10 @@ _FRAME_COMMANDS = ("namespace", "section", "mutual")
 _TRAILING_IN = re.compile(r"\sin$")
 """``include h in`` applies to the next declaration only."""
 
-_STRING_LITERAL = re.compile(
-    r'''r(?P<hashes>#*)"(?s:.*?)"(?P=hashes)|"(?:\\.|[^"\\])*"'''
+_LOCAL_NOTATION = re.compile(
+    r"(?:@\[[^\]]*\]\s*)*local\s+(?:notation3?|infix[lr]?|prefix|postfix)\b"
 )
-"""A string literal, ordinary or raw (``r"…"``, ``r#"…"#``)."""
-
-
-def mask_strings(text: str) -> str:
-    """Blank out string literals, keeping every offset.
-
-    Args:
-        text: Lean source.
-
-    Returns:
-        The text with the contents of each string literal replaced by spaces,
-        so that a bracket or colon inside a string is not taken for syntax.
-    """
-    return _STRING_LITERAL.sub(
-        lambda match: '"' + " " * (len(match[0]) - 2) + '"', text
-    )
+"""A notation that holds in its section only, so no other file explains it."""
 
 
 @dataclass
@@ -154,66 +140,6 @@ def parse_binders(text: str) -> list[Binder]:
     return binders
 
 
-def normalize(text: str) -> str:
-    """Collapse runs of whitespace, to compare two ways of writing a type.
-
-    Whitespace inside a string literal is part of the type and is kept.
-    """
-    pieces = []
-    position = 0
-    for literal in _STRING_LITERAL.finditer(text):
-        pieces.append(re.sub(r"\s+", " ", text[position : literal.start()]))
-        pieces.append(literal[0])
-        position = literal.end()
-    pieces.append(re.sub(r"\s+", " ", text[position:]))
-    return "".join(pieces).strip()
-
-
-_ATOM_IN_PARENTHESES = re.compile(r"\(\s*((?:«[^»]*»|[\w.'])+)\s*\)")
-"""A single name in parentheses, which group nothing."""
-
-_BINDER_NOTATION_START = re.compile(r"\s*(?:fun\b|λ|∀|∃)")
-
-
-def _trailing_group(text: str) -> int | None:
-    """Find the ``(`` of a parenthesised group that ends the text."""
-    depth = 0
-    for index in range(len(text) - 1, -1, -1):
-        depth += (text[index] == ")") - (text[index] == "(")
-        if depth == 0:
-            return index
-    return None
-
-
-def _type_key(text: str) -> str:
-    """Reduce a type to what two spellings of it share.
-
-    Parentheses that group nothing are dropped: around the whole type, around
-    a single name, as in ``Inhabited (α)``, and around a final argument that
-    binder notation opens, as in ``DecidablePred (fun x ↦ p x)``, which Lean
-    also reads without them. Other parentheses are part of the type, and so
-    is everything inside a string literal.
-    """
-    literals: list[str] = []
-
-    def shelve(literal: re.Match[str]) -> str:
-        literals.append(literal[0])
-        return f"\x00{len(literals) - 1}\x00"
-
-    key = _STRING_LITERAL.sub(shelve, normalize(text))
-    previous = None
-    while key != previous:
-        previous = key
-        key = _ATOM_IN_PARENTHESES.sub(r"\1", key).strip()
-        opening = _trailing_group(key) if key.endswith(")") else None
-        if opening is not None and (
-            opening == 0 or _BINDER_NOTATION_START.match(key, opening + 1)
-        ):
-            key = f"{key[:opening]}{key[opening + 1 : -1]}"
-    key = re.sub(r"\s+", " ", key).strip()
-    return re.sub(r"\x00(\d+)\x00", lambda mark: literals[int(mark[1])], key)
-
-
 @dataclass
 class ScopeFrame:
     """What one ``section``, ``namespace`` or ``mutual`` adds to the scope."""
@@ -224,6 +150,7 @@ class ScopeFrame:
     """``include`` and ``omit`` commands in source order: the command, the
     variable names it lists, and the keys of the instances that an ``omit``
     selects by type among the binders in force at that command."""
+    notations: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -242,6 +169,9 @@ class ScopeSnapshot:
     omitted_positions: frozenset[int] = frozenset()
     """Positions in ``binders`` of the instances that ``omit [...]`` removes
     by their type."""
+
+    notations: list[str] = field(default_factory=list)
+    """The ``local notation`` commands in force, as written."""
 
 
 def merge_binders(declared: list[Binder]) -> list[Binder]:
@@ -332,7 +262,8 @@ class ScopeTracker:
         """Apply one scope command to the innermost frame.
 
         Args:
-            kind: ``variable``, ``open``, ``include`` or ``omit``.
+            kind: ``variable``, ``open``, ``include``, ``omit`` or
+                ``notation``.
             text: The command as written, keyword included.
         """
         frame = self._frames[-1]
@@ -341,6 +272,8 @@ class ScopeTracker:
             frame.binders.extend(parse_binders(body))
         elif kind == "open":
             frame.opens.append(normalize(text))
+        elif kind == "notation":
+            frame.notations.append(blank_comments(text).strip())
         elif kind in ("include", "omit"):
             names = re.sub(r"\[[^\]]*\]", " ", mask_strings(body)).split()
             keys: set[int] = set()
@@ -363,7 +296,7 @@ class ScopeTracker:
                         binder.key
                         for binder in self._binders()
                         if binder.is_instance
-                        and _type_key(binder.type) == _type_key(selector_type)
+                        and type_key(binder.type) == type_key(selector_type)
                     )
             frame.changes.append((kind, names, keys))
 
@@ -405,6 +338,7 @@ class ScopeTracker:
                 for position, binder in enumerate(binders)
                 if binder.key in omitted_keys
             ),
+            notations=[text for frame in frames for text in frame.notations],
         )
 
 
@@ -481,6 +415,8 @@ def scopes_at_declarations(
             wrapped = True
         else:
             scopes[start] = _snapshot_with(tracker, pending, command["namespace"])
+            if not wrapped and _LOCAL_NOTATION.match(text):
+                tracker.apply("notation", text)
             pending, wrapped = [], False
     return scopes
 

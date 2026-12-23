@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The model that describes a declaration is told of assumptions in scope that
+  the statement relies on without naming, such as `[SupHomClass F α β]` for
+  `f : F`, and what `local notation` stands for. Both were left out, and the
+  model had to guess. Existing descriptions are not redone for it.
+
 ### Added
 - Registry files: `python -m lean_explore.extract --registry FILE`
   (repeatable, or `LEAN_EXPLORE_REGISTRY`) reads the packages to extract from

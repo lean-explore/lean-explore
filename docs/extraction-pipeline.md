@@ -109,9 +109,14 @@ in the file. A model shown only `theorem foo : a * b = b * a` has to guess what
 Which section variables a declaration uses is decided on the text, following
 Lean's rule: a variable is used when the statement mentions it, when a used
 variable mentions it, when `include` names it, or when it is an instance all
-of whose variables are used; `omit` removes it. Assumptions that Lean adds
-only after resolving instances cannot be seen without building the package
-and are left out.
+of whose variables are used; `omit` removes it. Lean adds some assumptions
+only after resolving instances, which cannot be seen without building the
+package: `f : F` with `[SupHomClass F α β]` brings in `β`, which the statement
+may never name. Assumptions attached to a used variable in this way are listed
+in a comment, `-- Also in scope, …`, and the model decides which apply. A
+`local notation` that the statement uses is given in a comment as well. Being
+comments, these hints do not make existing descriptions stale, and they are
+left out where the statement is quoted as a definition for another one.
 
 Statement contexts are stored in the `statement_contexts` table of the
 extraction database. Search does not read it.

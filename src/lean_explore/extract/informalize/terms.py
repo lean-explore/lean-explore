@@ -21,6 +21,7 @@ from functools import cache
 from pathlib import Path
 
 from lean_explore.extract.informalize.statement import statement_text
+from lean_explore.extract.source.scope_hints import without_hints
 
 COMMON_DEPENDENCIES_PATH = Path(__file__).parent / "common_dependencies.txt"
 """File listing dependencies that every prompt leaves out."""
@@ -128,7 +129,13 @@ class TermIndex:
         """Return a term's definition, cut to the length limit."""
         if name not in self._definitions:
             context, note = self._contexts.get(name, (None, None))
-            text = context or statement_text(self._sources[name])
+            # Hints are for describing the term itself; here they would push the
+            # definition past the length limit.
+            text = (
+                without_hints(context)
+                if context
+                else statement_text(self._sources[name])
+            )
             # A generated constant's context is the source it comes from.
             text = f"-- {note}\n{text.strip()}" if note else text.strip()
             if len(text) > MAX_TERM_CHARACTERS:
