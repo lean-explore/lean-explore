@@ -5,6 +5,7 @@ types for easy integration.
 """
 
 import asyncio
+import logging
 import os
 import re
 
@@ -13,11 +14,14 @@ from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 from tenacity import (
     RetryCallState,
+    before_sleep_log,
     retry,
     retry_if_exception,
     wait_exponential,
     wait_random_exponential,
 )
+
+logger = logging.getLogger(__name__)
 
 _REJECTED_STATUSES = frozenset({400, 401, 402, 403, 404})
 """Responses that the same request will get again: a malformed request, a
@@ -221,6 +225,8 @@ class OpenRouterClient:
         stop=_give_up,
         wait=_wait,
         retry=retry_if_exception(lambda error: not is_rejection(error)),
+        # A provider may charge for the lost attempt, so it must not go unseen.
+        before_sleep=before_sleep_log(logger, logging.WARNING),
     )
     async def generate(
         self,
