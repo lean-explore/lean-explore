@@ -18,11 +18,10 @@ class SearchBackend(Protocol):
         self,
         query: str,
         limit: int = 20,
-        rerank_top: int | None = 50,
+        *,
         packages: list[str] | None = None,
-        ranking: str | None = None,
     ) -> SearchResponse:
-        """Search for Lean declarations in a search style (None: the default)."""
+        """Search for Lean declarations in the backend's default search style."""
         ...
 
     async def get_by_id(self, declaration_id: int) -> SearchResult | None:

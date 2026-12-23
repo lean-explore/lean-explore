@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+- The deprecated MCP `search` tool, which returned every field of every
+  result. Use `search_summary` and the per-field tools.
+- The `rerank_top` and `ranking` parameters of the MCP `search_summary` tool.
+  The server's default search style is used. The Python and REST interfaces
+  keep both.
+
 ### Added
+- MCP `search_summary` leaves out results the decision model of `tree+jev`
+  scores below 0.12 (`LEAN_EXPLORE_MCP_MIN_RELEVANCE`), always keeping the
+  first three, says how many it left out, and says when there is no confident
+  match. `include_weak_matches` returns them all. `SearchResult.relevance`
+  holds the score; it is not serialized.
 - Registry files: `python -m lean_explore.extract --registry FILE`
   (repeatable, or `LEAN_EXPLORE_REGISTRY`) reads the packages to extract from
   JSON files in place of the built-in list, merging a curated file with one a
@@ -76,8 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   import, so a running process stays on the version it started with.
 - Search styles: `fusion`, `reranker` (the default, unchanged), `tree`,
   `tree+reranker` and `tree+jev`, chosen per search with a `ranking` argument
-  on `SearchEngine.search`, `Service.search`, the MCP search tools, the API
-  client and the CLI (`--ranking`), or by default with `LEAN_EXPLORE_RANKING`.
+  on `SearchEngine.search`, `Service.search`, the API client and the CLI (`--ranking`), or by default with `LEAN_EXPLORE_RANKING`.
   A requested style that cannot run is an error; a default that cannot run
   falls back with a warning. See `docs/search-styles.md`.
 - The tree styles rank every candidate of three retrieval channels (name BM25,

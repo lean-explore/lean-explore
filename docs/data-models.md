@@ -73,6 +73,8 @@ Envelope for slim results.
 | `query` | `str` | The original query string. |
 | `results` | `list[SearchResultSummary]` | Slim hits, ordered best-first. |
 | `count` | `int` | `len(results)`. |
+| `omitted_weak_matches` | `int \| None` | Results left out as unlikely to fit the query. |
+| `note` | `str \| None` | Advice for the caller, e.g. that there is no confident match. |
 | `processing_time_ms` | `int \| None` | Latency in milliseconds. |
 
 ## `extract_bold_description`

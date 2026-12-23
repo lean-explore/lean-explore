@@ -54,6 +54,7 @@ See [Search Styles](./search-styles.md).
 | `LEAN_EXPLORE_JEV_ENDPOINT` | `https://openrouter.ai/api/v1/systemone` | Its endpoint. |
 | `LEAN_EXPLORE_JEV_TIMEOUT` | `2` | Seconds allowed for the decision, retry included. |
 | `LEAN_EXPLORE_JEV_TOP_N` | `20` | Results the decision model reorders. |
+| `LEAN_EXPLORE_MCP_MIN_RELEVANCE` | `0.12` | MCP summaries leave out results the decision model scores below this; `0` keeps all. |
 
 ### Extraction pipeline (only for contributors rebuilding the index)
 

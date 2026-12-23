@@ -390,6 +390,22 @@ class TestDeciderStage:
         finally:
             await engine.close()
 
+    async def test_results_carry_the_scores_of_the_decider(
+        self, search_data, tree_files
+    ):
+        """Results the decider read have its score as relevance; others none."""
+        engine = _engine(
+            search_data, tree_files, FakeDecider(top_n=3, scores=[0.2, 0.9, 0.4])
+        )
+        try:
+            results = await engine.search("Nat", ranking="tree+jev", limit=5)
+            plain = await engine.search("Nat", ranking="tree", limit=5)
+        finally:
+            await engine.close()
+        assert [r.relevance for r in results] == [0.9, 0.4, 0.2, None, None]
+        assert all(r.relevance is None for r in plain)
+        assert "relevance" not in results[0].model_dump()
+
     async def test_decider_sees_top_n_even_with_small_limit(
         self, search_data, tree_files
     ):

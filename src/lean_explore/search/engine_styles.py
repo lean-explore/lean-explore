@@ -146,11 +146,17 @@ class StyleResolution(TreeFiles):
                 return await self._in_worker(self._resolve_and_load, ranking)
         return self.resolve_style(ranking)
 
-    async def _decide(self, decider: Decider, query: str, ranked: Ranked) -> Ranked:
+    async def _decide(
+        self, decider: Decider, query: str, ranked: Ranked
+    ) -> tuple[Ranked, dict[int, float]]:
         """Let the decider reorder the first results; keep the order otherwise.
 
         A decider must not fail a search: whatever it raises or returns, short
         of cancellation, the search keeps the order it had.
+
+        Returns:
+            The results in their new order, and the decider's scores by
+            declaration id: empty when it gave no usable answer.
         """
         head, tail = ranked[: decider.top_n], ranked[decider.top_n :]
         trace = current_search_trace()
@@ -175,6 +181,7 @@ class StyleResolution(TreeFiles):
         if trace is not None:
             trace.decision_status = status
         if scores is None:
-            return ranked
+            return ranked, {}
         order = sorted(range(len(head)), key=lambda i: (-scores[i], i))
-        return [head[i] for i in order] + tail
+        relevance = {d.id: score for (d, _), score in zip(head, scores)}
+        return [head[i] for i in order] + tail, relevance

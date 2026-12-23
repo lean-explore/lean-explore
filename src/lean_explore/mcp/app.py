@@ -31,10 +31,7 @@ SERVER_INSTRUCTIONS = (
     "   - get_docstring: documentation string\n"
     "   - get_description: natural language description\n"
     "   - get_module: module path in the package\n"
-    "   - get_dependencies: declarations this depends on\n"
-    "The legacy search tool is deprecated and retained only for backwards "
-    "compatibility. Do not use it in new workflows; use search_summary "
-    "followed by the per-field tools instead."
+    "   - get_dependencies: declarations this depends on"
 )
 
 

@@ -119,9 +119,8 @@ Any client that accepts a command + args will work. Point it at the
 
 ## The tools
 
-The server registers seven current tools: `search_summary` and six per-field
-getters. It also retains the legacy full-result `search` tool as a deprecated
-compatibility alias. IDs returned from `search_summary` can be passed to the
+The server registers seven tools: `search_summary` and six per-field getters.
+IDs returned from `search_summary` can be passed to the
 per-field getters to fetch exactly the field you need, which keeps token usage
 low.
 
@@ -140,9 +139,8 @@ then fetch details for the handful of entries you care about.
 |---|---|---|---|
 | `query` | string | *required* | Declaration name or natural-language text. |
 | `limit` | int | `10` | Maximum results to return. |
-| `rerank_top` | int or null | `50` | Candidates to rerank with the cross-encoder. Set `0` or `null` to skip. Only used by the local backend. |
-| `ranking` | string or null | `null` | [Search style](./search-styles.md), e.g. `"tree+jev"`. `null` uses the server's default. |
 | `packages` | list of strings | `null` | Filter by package name (e.g., `["Mathlib", "Std"]`). |
+| `include_weak_matches` | bool | `false` | Also return the results that would be left out as unlikely to fit. |
 
 **Returns**
 
@@ -157,12 +155,18 @@ then fetch details for the handful of entries you care about.
 }
 ```
 
-### `search`: deprecated compatibility tool
+**Weak matches.** When the search style has a decision model
+([`tree+jev`](./search-styles.md), as on the hosted server), each of the first
+results has a score from 0 to 1 for whether it is what the query is looking
+for. Results below 0.12 are left out, except that the first three are always
+shown, and `omitted_weak_matches` says how many were left out. When the best
+score is below 0.4, `note` says that there is no confident match. If the model
+fails or times out, or the style has none, every result is returned. Set
+`LEAN_EXPLORE_MCP_MIN_RELEVANCE` on the server to change the cutoff; `0` keeps
+everything. Scores do not travel through the REST API, so a server started
+with `--backend api` returns every result.
 
-Do not use this tool in new integrations. It remains registered so existing
-MCP clients do not break. It has the same parameters as `search_summary`, but
-returns every field for every result and can consume substantially more
-context. Use `search_summary` followed by the per-field getters instead.
+The search style is the server's choice: set `LEAN_EXPLORE_RANKING` to change it.
 
 ### Per-field getters
 
@@ -186,9 +190,6 @@ The server's built-in instructions ask models to follow this pattern:
 2. **Fetch only what you need** with the per-field getters (`get_source_code`,
    `get_docstring`, `get_description`, `get_module`, `get_dependencies`,
    `get_source_link`).
-
-The deprecated `search` tool is excluded from this workflow and exists only
-for backwards compatibility.
 
 This keeps context short while still giving the model access to full source
 code and dependency chains when it matters.

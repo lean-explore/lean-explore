@@ -343,13 +343,19 @@ class SearchEngine(StyleResolution):
             pending: What ``retrieve`` returned.
 
         Returns:
-            List of SearchResult objects, best first.
+            List of SearchResult objects, best first. Those the decision model
+            read carry its score as their ``relevance``.
         """
         trace = current_search_trace()
         visible = pending.candidates
+        relevance: dict[int, float] = {}
         if pending.decider is not None and visible:
-            visible = await self._decide(pending.decider, pending.query, visible)
+            visible, relevance = await self._decide(
+                pending.decider, pending.query, visible
+            )
         results = [_to_search_result(d) for d, _ in visible[: pending.limit]]
+        for result in results:
+            result.relevance = relevance.get(result.id)
         if trace is not None:
             if visible:
                 scores_by_id = {d.id: float(score) for d, score in visible}
