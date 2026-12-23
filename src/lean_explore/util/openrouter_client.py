@@ -178,7 +178,8 @@ def _wait(state: RetryCallState) -> float:
 
 
 _REQUEST_TIMEOUT_SECONDS = 300.0
-"""Longest one attempt may take from start to finish.
+"""Longest one attempt may take from start to finish, unless
+``OPENROUTER_TIMEOUT`` says otherwise.
 
 A service that stalls is asked again. The limit is on the whole attempt: an
 answer that keeps arriving in pieces would otherwise never run out of time.
@@ -197,15 +198,20 @@ class OpenRouterClient:
         Reads the API key from the ``OPENROUTER_API_KEY`` environment
         variable. ``OPENROUTER_BASE_URL`` names another service that speaks
         the same OpenAI-compatible API, with its own key and model names.
+        ``OPENROUTER_TIMEOUT`` is the time in seconds that one attempt may
+        take, for a model that reasons at length.
         """
         api_key = os.getenv("OPENROUTER_API_KEY")
         if not api_key:
             raise ValueError("OPENROUTER_API_KEY environment variable not set")
 
+        self.timeout = float(
+            os.getenv("OPENROUTER_TIMEOUT") or _REQUEST_TIMEOUT_SECONDS
+        )
         self.client = AsyncOpenAI(
             base_url=os.getenv("OPENROUTER_BASE_URL") or DEFAULT_BASE_URL,
             api_key=api_key,
-            timeout=_REQUEST_TIMEOUT_SECONDS,
+            timeout=self.timeout,
             # ``generate`` asks again itself; the SDK doing so as well would
             # multiply the attempts.
             max_retries=0,
@@ -244,5 +250,5 @@ class OpenRouterClient:
                 max_tokens=max_tokens,
                 **kwargs,
             ),
-            _REQUEST_TIMEOUT_SECONDS,
+            self.timeout,
         )

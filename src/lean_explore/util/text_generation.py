@@ -39,6 +39,11 @@ from lean_explore.util.openrouter_client import (
     is_rejection,
     rejects_every_request,
 )
+from lean_explore.util.openrouter_spending import (
+    Spending,
+    SpendingLimitReached,
+    request_body,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +185,7 @@ class OpenRouterGenerator:
         self.reasoning_effort = reasoning_effort
         self.temperature = temperature
         self.client = client or OpenRouterClient()
+        self.spending = Spending()
 
     async def generate(self, prompt: str) -> str | None:
         """Answer a prompt with one chat completion.
@@ -190,18 +196,21 @@ class OpenRouterGenerator:
 
         Raises:
             ProviderConfigurationError: If OpenRouter rejects the credential,
-                the account's credits or the model.
+                the account's credits or the model, or the spending limit
+                is reached.
         """
-        options: dict[str, Any] = {}
-        if self.reasoning_effort is not None:
-            options["extra_body"] = {"reasoning": {"effort": self.reasoning_effort}}
+        body = request_body(self.reasoning_effort)
+        options: dict[str, Any] = {"extra_body": body} if body else {}
         try:
+            self.spending.check()
             response = await self.client.generate(
                 model=self.model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=self.temperature,
                 **options,
             )
+        except SpendingLimitReached as error:
+            raise ProviderConfigurationError(str(error)) from error
         except Exception as error:
             cause = (
                 error.last_attempt.exception()
@@ -216,6 +225,7 @@ class OpenRouterGenerator:
                 logger.warning("OpenRouter refused one request: %s", cause)
                 return None
             raise
+        self.spending.add(response)
         if response.choices and response.choices[0].message.content:
             return response.choices[0].message.content.strip()
         return None

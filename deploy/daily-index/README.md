@@ -37,7 +37,7 @@ Three settings bound what the model is asked, and a fourth what is shipped witho
 - `max_attempts`: how many runs may ask for one declaration's description. Only a declaration that was sent is counted, and a run in which the provider answered fewer than half of the requests counts the requests that it answered. The others may be the provider's fault or their own, so up to 20 of their declarations are asked for again, one at a time, and one counts only if the provider answers a test question right after failing on it: an outage gives nothing up. These repeated requests come on top of the limits above. After that many runs without an answer the declaration is left out of later runs, until its source changes or `build --retry-descriptions` is given, and is counted under `given_up`.
 - `max_undescribed_fraction`: the largest share of declarations that may lack a description in a version (step 8).
 
-The limits count declarations, not requests, tokens or money: what a declaration costs depends on the model. Both limits are checked before the first request, on what the update leaves to describe, and before the update is committed, so a night over the limit clears no description and can be repeated with a higher limit. `build --max-generated N` replaces both limits for one run.
+The limits count declarations, not requests, tokens or money: what a declaration costs depends on the model. With the `openrouter` provider, `LEAN_EXPLORE_OPENROUTER_MAX_COST` in the environment file also limits the dollars one run spends; a run that reaches it keeps what it described. Both limits are checked before the first request, on what the update leaves to describe, and before the update is committed, so a night over the limit clears no description and can be repeated with a higher limit. `build --max-generated N` replaces both limits for one run.
 
 With `informalize.enabled` set to `false` nothing can be described again, so an update that would clear a description fails and changes nothing. Declarations that are new are added without one, up to `max_undescribed_fraction`.
 
@@ -376,7 +376,7 @@ Do these in order, by hand, before enabling either timer.
 - The build run cannot be previewed in full: the update changes the working database. `build --max-generated 0` shows what would be sent without changing it; use a copy of the work directory to try anything else.
 - The serving server needs room for `keep_versions` versions, the received copies and the staging copy, beside `min_free_gigabytes`. The check before staging estimates the new version's size from the live one.
 - A working database started from a published one carries its embeddings. Each version's copy drops them again, which costs time, not correctness.
-- The limits count declarations. They do not know prices.
+- The limits in the settings count declarations. Only `LEAN_EXPLORE_OPENROUTER_MAX_COST` knows prices, and it counts one run, not a week.
 - Whether the backend can rank with a carried-forward tree model is not checked by the publish run, only that the file is the one the live version has.
 - An interrupted publication is finished only if the backend names the new version in every answer. One that was killed while two workers ran is given up, although nothing is wrong with the version; `publish --retry` publishes it.
 - A publish run that is killed alone, outside its unit, leaves its switch command running. systemd stops both.
