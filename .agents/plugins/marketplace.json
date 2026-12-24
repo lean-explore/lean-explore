@@ -1,7 +1,7 @@
 {
   "name": "lean-explore",
   "interface": {
-    "displayName": "Lean Explore"
+    "displayName": "LeanExplore"
   },
   "plugins": [
     {
