@@ -226,6 +226,13 @@ class TestOpenRouterDeciderEdges:
         )
         assert informal == "d" * 600
 
+    def test_decision_document_keeps_the_statement_after_an_attribute(self):
+        """A ``:=`` inside an attribute does not end the statement."""
+        source = "@[to_additive (attr := simp)] theorem a : 1 = 1"
+        declaration = Declaration(id=1, name="a", source_text=source + " := rfl")
+
+        assert decision_document(declaration) == f"a\n{source}\n"
+
 
 class TestCircuitBreaker:
     """The circuit breaker's states."""

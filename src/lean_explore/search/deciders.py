@@ -26,6 +26,7 @@ from lean_explore.search.decider_http import (  # noqa: F401  (re-exported)
     DeciderClosed,
     _HttpLoop,
 )
+from lean_explore.search.statements import statement_text
 
 logger = logging.getLogger(__name__)
 
@@ -84,9 +85,7 @@ class Decider(Protocol):
 
 def decision_document(declaration: Declaration) -> str:
     """Text a decider sees for a declaration: name, statement, description."""
-    source = declaration.source_text or ""
-    cut = source.find(":=")
-    statement = (source if cut < 0 else source[:cut]).strip()[:800]
+    statement = statement_text(declaration.source_text)[:800]
     informal = (declaration.informalization or "")[:600]
     return f"{declaration.name}\n{statement}\n{informal}"
 
