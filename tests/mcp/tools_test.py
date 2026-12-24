@@ -1,5 +1,7 @@
 """Tests for the MCP tools, exercised through a real in-memory MCP session."""
 
+import json
+
 import pytest
 
 from tests.mcp.conftest import FakeBackend, connect, make_result
@@ -13,17 +15,20 @@ FIELD_TOOLS = {
     "get_dependencies": "dependencies",
 }
 
+BROWSE_TOOLS = ("search_packages", "list_files", "get_file_contents")
+
 
 class TestToolRegistration:
     """Tests for the tool list that clients discover."""
 
     async def test_all_tools_are_registered(self, backend: FakeBackend):
-        """Clients see one search tool and all per-field tools."""
+        """Clients see search, the browsing tools, and all per-field tools."""
         async with connect(backend) as client:
             tools = (await client.list_tools()).tools
 
             assert {tool.name for tool in tools} == {
-                "search_summary",
+                "search",
+                *BROWSE_TOOLS,
                 *FIELD_TOOLS,
             }
 
@@ -38,12 +43,12 @@ class TestToolRegistration:
                 assert tool.annotations.idempotentHint is True
                 assert tool.annotations.openWorldHint is False
 
-    async def test_search_summary_parameters(self, backend: FakeBackend):
+    async def test_search_parameters(self, backend: FakeBackend):
         """Clients choose what to search for, not how the server ranks it."""
         async with connect(backend) as client:
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
 
-            assert set(tools["search_summary"].inputSchema["properties"]) == {
+            assert set(tools["search"].inputSchema["properties"]) == {
                 "query",
                 "limit",
                 "packages",
@@ -57,13 +62,13 @@ class TestToolRegistration:
                 assert tool.outputSchema is not None, tool.name
 
 
-class TestSearchSummaryTool:
-    """Tests for the recommended search_summary tool."""
+class TestSearchTool:
+    """Tests for the search tool."""
 
     async def test_forwards_default_arguments(self, backend: FakeBackend):
         """Omitted arguments use the documented defaults."""
         async with connect(backend) as client:
-            await client.call_tool("search_summary", {"query": "prime"})
+            await client.call_tool("search", {"query": "prime"})
 
             assert backend.search_calls == [
                 {"query": "prime", "limit": 10, "packages": None}
@@ -73,7 +78,7 @@ class TestSearchSummaryTool:
         """An explicit limit and packages reach the backend unchanged."""
         async with connect(backend) as client:
             await client.call_tool(
-                "search_summary",
+                "search",
                 {"query": "q", "limit": 3, "packages": ["Mathlib"]},
             )
 
@@ -84,7 +89,7 @@ class TestSearchSummaryTool:
     async def test_returns_slim_results(self, backend: FakeBackend):
         """Results carry only id, name, and the bold description."""
         async with connect(backend) as client:
-            result = await client.call_tool("search_summary", {"query": "q"})
+            result = await client.call_tool("search", {"query": "q"})
 
             assert not result.isError
             assert result.structuredContent == {
@@ -92,7 +97,6 @@ class TestSearchSummaryTool:
                 "count": 2,
                 "omitted_weak_matches": None,
                 "note": None,
-                "processing_time_ms": 7,
                 "feedback_token": None,
                 "results": [
                     {"id": 1, "name": "Test.decl1", "description": "Test Title."},
@@ -111,9 +115,7 @@ class TestWeakMatches:
             [make_result(i, relevance=s) for i, s in enumerate(scores, start=1)]
         )
         async with connect(backend) as client:
-            result = await client.call_tool(
-                "search_summary", {"query": "q"} | arguments
-            )
+            result = await client.call_tool("search", {"query": "q"} | arguments)
             assert not result.isError
             return result.structuredContent
 
@@ -152,40 +154,149 @@ class TestWeakMatches:
         assert (await self._search([0.9, 0.8, 0.7, 0.6, 0.4]))["count"] == 4
 
 
+class TestPackageFilter:
+    """Tests for the packages argument of the search tool."""
+
+    async def test_package_names_become_their_libraries(self, backend: FakeBackend):
+        """The names that search_packages gives work as a filter."""
+        async with connect(backend) as client:
+            await client.call_tool(
+                "search", {"query": "q", "packages": ["Lean core", "Mathlib"]}
+            )
+
+        assert backend.search_calls[0]["packages"] == ["Init", "Std", "Lean", "Mathlib"]
+
+    async def test_nothing_in_the_packages_is_explained(self):
+        """An empty filtered search says how to check the names."""
+        async with connect(FakeBackend([])) as client:
+            result = await client.call_tool("search", {"query": "q", "packages": ["X"]})
+
+        assert "search_packages" in result.structuredContent["note"]
+
+
+class TestBrowseTools:
+    """Tests for the tools that browse packages, folders, and files."""
+
+    async def test_search_packages(self, backend: FakeBackend):
+        """Packages come with their sizes and without empty fields."""
+        async with connect(backend) as client:
+            result = await client.call_tool("search_packages", {})
+
+        assert not result.isError
+        assert backend.browse_calls == [{"query": None, "limit": 20}]
+        assert json.loads(result.content[0].text) == {
+            "packages": [
+                {"name": "Test", "libraries": ["Test"], "files": 1, "declarations": 2}
+            ],
+            "total": 1,
+        }
+
+    async def test_no_package_is_explained(self, backend: FakeBackend):
+        """A query that fits no package says what to do instead."""
+        async with connect(backend) as client:
+            result = await client.call_tool("search_packages", {"query": "nothing"})
+
+        assert result.structuredContent["packages"] == []
+        assert result.structuredContent["note"].startswith("No package matches")
+
+    async def test_list_files(self, backend: FakeBackend):
+        """A folder lists its folders and files with their sizes."""
+        async with connect(backend) as client:
+            result = await client.call_tool("list_files", {"path": "Test"})
+
+        assert backend.browse_calls == [{"path": "Test", "limit": 200, "offset": 0}]
+        assert json.loads(result.content[0].text) == {
+            "path": "Test",
+            "folders": [{"name": "Inner", "files": 3}],
+            "files": [{"name": "Module", "declarations": 2}],
+            "total": 2,
+        }
+
+    async def test_unknown_path_is_a_tool_error_with_suggestions(
+        self, backend: FakeBackend
+    ):
+        """The model reads what the path may have meant."""
+        async with connect(backend) as client:
+            result = await client.call_tool("list_files", {"path": "Tset"})
+
+        assert result.isError
+        assert "Did you mean: Test?" in result.content[0].text
+
+    async def test_get_file_contents(self, backend: FakeBackend):
+        """A file lists search-like entries and says where it goes on."""
+        async with connect(backend) as client:
+            result = await client.call_tool(
+                "get_file_contents", {"path": "Test/Module", "limit": 1}
+            )
+
+        assert backend.browse_calls == [
+            {"path": "Test/Module", "limit": 1, "offset": 0}
+        ]
+        assert json.loads(result.content[0].text) == {
+            "path": "Test/Module",
+            "module": "Test.Module",
+            "results": [{"id": 1, "name": "Test.decl1", "kind": "theorem"}],
+            "total": 2,
+            "next_offset": 1,
+        }
+
+
 class TestFieldTools:
     """Tests for the per-field retrieval tools."""
 
     @pytest.mark.parametrize(("tool_name", "field"), FIELD_TOOLS.items())
-    async def test_returns_id_name_and_field(
+    async def test_returns_id_name_and_field_of_each(
         self, backend: FakeBackend, tool_name: str, field: str
     ):
-        """Each tool returns the declaration id, name, and its one field."""
+        """Each tool returns the id, name, and its one field, in order."""
         async with connect(backend) as client:
-            result = await client.call_tool(tool_name, {"declaration_id": 1})
+            result = await client.call_tool(tool_name, {"declaration_ids": [2, 1]})
 
             assert not result.isError
-            content = result.structuredContent["result"]
-            assert set(content) == {"id", "name", field}
-            assert content["id"] == 1
-            assert content["name"] == "Test.decl1"
+            results = result.structuredContent["results"]
+            assert [found["id"] for found in results] == [2, 1]
+            assert set(results[0]) == {"id", "name", field}
+            assert "not_found" not in json.loads(result.content[0].text)
 
     async def test_null_field_is_returned_as_null(self, backend: FakeBackend):
         """A missing docstring is reported explicitly rather than omitted."""
         async with connect(backend) as client:
-            result = await client.call_tool("get_docstring", {"declaration_id": 2})
+            result = await client.call_tool("get_docstring", {"declaration_ids": [2]})
 
-            assert result.structuredContent == {
-                "result": {"id": 2, "name": "Test.decl2", "docstring": None}
-            }
+            assert result.structuredContent["results"] == [
+                {"id": 2, "name": "Test.decl2", "docstring": None}
+            ]
+
+    async def test_dependencies_are_a_list(self):
+        """Dependencies are names, not a JSON string; none is an empty list."""
+        backend = FakeBackend([make_result(1), make_result(2, dependencies=None)])
+        async with connect(backend) as client:
+            result = await client.call_tool(
+                "get_dependencies", {"declaration_ids": [1, 2]}
+            )
+
+        found = [r["dependencies"] for r in result.structuredContent["results"]]
+        assert found == [["Nat.add"], []]
 
     @pytest.mark.parametrize("tool_name", FIELD_TOOLS)
-    async def test_unknown_id_returns_null(self, backend: FakeBackend, tool_name):
-        """An id that does not exist yields a null result, not an error."""
+    async def test_unknown_ids_are_named(self, backend: FakeBackend, tool_name):
+        """Ids that do not exist are listed beside the results of the others."""
         async with connect(backend) as client:
-            result = await client.call_tool(tool_name, {"declaration_id": 999})
+            result = await client.call_tool(
+                tool_name, {"declaration_ids": [999, 1, 999]}
+            )
 
             assert not result.isError
-            assert result.structuredContent == {"result": None}
+            assert [r["id"] for r in result.structuredContent["results"]] == [1]
+            assert result.structuredContent["not_found"] == [999]
+
+    @pytest.mark.parametrize("ids", [[], list(range(21))])
+    async def test_number_of_ids_is_limited(self, backend: FakeBackend, ids):
+        """A call names at least one id and at most twenty."""
+        async with connect(backend) as client:
+            result = await client.call_tool("get_module", {"declaration_ids": ids})
+
+            assert result.isError
 
 
 class TestBackendFailures:
@@ -199,7 +310,7 @@ class TestBackendFailures:
                 raise RuntimeError("index unavailable")
 
             backend.search = failing_search
-            result = await client.call_tool("search_summary", {"query": "q"})
+            result = await client.call_tool("search", {"query": "q"})
 
             assert result.isError
             assert "index unavailable" in result.content[0].text
@@ -216,6 +327,6 @@ async def test_hosted_feedback_token_survives_tool_serialization(backend, monkey
 
     monkeypatch.setattr(backend, "search", search)
     async with connect(backend) as client:
-        result = await client.call_tool("search_summary", {"query": "prime"})
+        result = await client.call_tool("search", {"query": "prime"})
         assert not result.isError
         assert result.structuredContent["feedback_token"] == "a" * 43

@@ -1,9 +1,18 @@
 """Client for interacting with the remote Lean Explore API."""
 
+from typing import Any
+
 import httpx
 
 from lean_explore.config import Config
-from lean_explore.models import SearchResponse, SearchResult
+from lean_explore.library.paths import PathNotFoundError
+from lean_explore.models import (
+    FileContents,
+    FileListing,
+    PackageList,
+    SearchResponse,
+    SearchResult,
+)
 
 
 class ApiClient:
@@ -98,3 +107,99 @@ class ApiClient:
 
             response.raise_for_status()
             return SearchResult(**response.json())
+
+    async def _get(self, path: str, params: dict[str, Any]) -> Any:
+        """Ask the API for something other than a search.
+
+        Raises:
+            PathNotFoundError: If the API says that a folder or file does not
+                exist; the message is the server's.
+            ValueError: If the API refuses the request as invalid.
+            httpx.HTTPStatusError: If the API returns another error status.
+            httpx.RequestError: For network-related issues.
+        """
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            response = await client.get(
+                f"{self.base_url}{path}", params=params, headers=self._headers
+            )
+        if response.status_code in (400, 404):
+            try:
+                message = response.json().get("error")
+            except (ValueError, AttributeError):
+                message = None  # Not an answer of the API itself.
+            if message and response.status_code == 404:
+                raise PathNotFoundError(message)
+            if message:
+                raise ValueError(message)
+        response.raise_for_status()
+        return response.json()
+
+    async def get_by_ids(self, declaration_ids: list[int]) -> list[SearchResult]:
+        """Retrieve several declarations via the API.
+
+        Args:
+            declaration_ids: Their ids, at most 50.
+
+        Returns:
+            Those that exist, in the order asked for, without repeats.
+        """
+        if not declaration_ids:
+            return []
+        ids = ",".join(map(str, declaration_ids))
+        data = await self._get("/declarations", {"ids": ids})
+        return [SearchResult(**item) for item in data["results"]]
+
+    async def search_packages(
+        self, query: str | None = None, limit: int = 20
+    ) -> PackageList:
+        """Find packages by name or topic via the API.
+
+        Args:
+            query: Words of a name or a topic, or None for every package.
+            limit: The most packages to return.
+
+        Returns:
+            The packages that fit, best first.
+        """
+        params: dict[str, Any] = {"limit": limit}
+        if query:
+            params["q"] = query
+        return PackageList(**await self._get("/packages", params))
+
+    async def list_files(
+        self, path: str, limit: int = 200, offset: int = 0
+    ) -> FileListing:
+        """List what sits directly in a package or a folder via the API.
+
+        Args:
+            path: The name of a package, or a path or module name.
+            limit: The most folders and files to list.
+            offset: How many to pass over first.
+
+        Returns:
+            The folders, then the files, each in alphabetical order.
+
+        Raises:
+            PathNotFoundError: If the path names no folder.
+        """
+        params = {"path": path, "limit": limit, "offset": offset}
+        return FileListing(**await self._get("/files", params))
+
+    async def get_file_contents(
+        self, path: str, limit: int = 100, offset: int = 0
+    ) -> FileContents:
+        """List the declarations of a file via the API.
+
+        Args:
+            path: The path or module name of the file.
+            limit: The most declarations to list.
+            offset: How many to pass over first.
+
+        Returns:
+            The declarations, in the order the file states them.
+
+        Raises:
+            PathNotFoundError: If the path names no file.
+        """
+        params = {"path": path, "limit": limit, "offset": offset}
+        return FileContents(**await self._get("/files/contents", params))

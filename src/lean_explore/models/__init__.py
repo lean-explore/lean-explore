@@ -3,6 +3,15 @@
 This package contains database models and type definitions for search results.
 """
 
+from lean_explore.models.library_types import (
+    FileContents,
+    FileDeclaration,
+    FileEntry,
+    FileListing,
+    FolderEntry,
+    PackageList,
+    PackageSummary,
+)
 from lean_explore.models.search_db import (
     Base,
     Declaration,
@@ -27,7 +36,14 @@ __all__ = [
     "Declaration",
     "DeclarationPackage",
     "ExtractionState",
+    "FileContents",
+    "FileDeclaration",
+    "FileEntry",
+    "FileListing",
+    "FolderEntry",
     "InformalizationInput",
+    "PackageList",
+    "PackageSummary",
     "SearchResult",
     "SearchResponse",
     "SearchResultSummary",

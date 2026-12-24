@@ -7,19 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The MCP `search_summary` tool is now called `search`. Its `packages`
+  argument also accepts the names of packages, e.g. "Lean core", and it no
+  longer returns `processing_time_ms`.
+- The per-field MCP tools take `declaration_ids`, a list of up to 20 ids, in
+  place of `declaration_id`, and return `results` and `not_found`.
+  `get_dependencies` returns a list of names instead of a JSON string.
+
 ### Removed
-- The deprecated MCP `search` tool, which returned every field of every
-  result. Use `search_summary` and the per-field tools.
-- The `rerank_top` and `ranking` parameters of the MCP `search_summary` tool.
+- The deprecated MCP `search` tool that returned every field of every result.
+  The tool that now has this name returns ids, names, and short descriptions.
+- The `rerank_top` and `ranking` parameters of the MCP search tool.
   The server's default search style is used. The Python and REST interfaces
   keep both.
 
 ### Added
+- MCP tools to browse the index: `search_packages` finds packages by name or
+  topic, `list_files` lists one level of a package or folder, and
+  `get_file_contents` lists the declarations of a file in order. `Service` and
+  `ApiClient` have the same methods, and `get_by_ids`. The new
+  `lean_explore.library` package holds the catalog of packages and reads the
+  search database without the search indices.
 - `LEAN_EXPLORE_OPENROUTER_MAX_COST` stops describing once the requests of a
   run have cost that many dollars, `LEAN_EXPLORE_OPENROUTER_HOSTS` names the
   hosts that may answer, and `OPENROUTER_TIMEOUT` sets how long one attempt
   may take.
-- MCP `search_summary` leaves out results the decision model of `tree+jev`
+- The MCP search tool leaves out results the decision model of `tree+jev`
   scores below 0.12 (`LEAN_EXPLORE_MCP_MIN_RELEVANCE`), always keeping the
   first three, says how many it left out, and says when there is no confident
   match. `include_weak_matches` returns them all. `SearchResult.relevance`

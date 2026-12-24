@@ -9,6 +9,7 @@ import pytest
 
 from lean_explore.api.client import ApiClient
 from lean_explore.config import Config
+from lean_explore.library import PathNotFoundError
 from lean_explore.models import SearchResponse, SearchResult
 
 
@@ -174,3 +175,80 @@ class TestApiClientGetById:
         api["handler"] = lambda request: httpx.Response(503)
         with pytest.raises(httpx.HTTPStatusError):
             await ApiClient().get_by_id(42)
+
+
+class TestBrowsing:
+    """Tests for packages, folders, files, and several declarations."""
+
+    async def test_get_by_ids(self, api):
+        """The ids go in one request."""
+        api["handler"] = lambda request: httpx.Response(
+            200, json={"results": [declaration(3, "a"), declaration(1, "b")]}
+        )
+
+        found = await ApiClient().get_by_ids([3, 1])
+
+        assert [result.id for result in found] == [3, 1]
+        assert api["requests"][0].url.path.endswith("/declarations")
+        assert dict(api["requests"][0].url.params) == {"ids": "3,1"}
+
+    async def test_get_by_no_ids_asks_nothing(self, api):
+        """Nothing is requested for an empty list."""
+        assert await ApiClient().get_by_ids([]) == []
+        assert api["requests"] == []
+
+    async def test_search_packages(self, api):
+        """The query is sent only when there is one."""
+        package = {"name": "A", "libraries": ["A"], "files": 1, "declarations": 2}
+        api["handler"] = lambda request: httpx.Response(
+            200, json={"packages": [package], "total": 1}
+        )
+
+        found = await ApiClient().search_packages("a", limit=5)
+        await ApiClient().search_packages()
+
+        assert found.packages[0].name == "A"
+        sent = [dict(request.url.params) for request in api["requests"]]
+        assert sent == [{"limit": "5", "q": "a"}, {"limit": "20"}]
+
+    async def test_list_files_and_get_file_contents(self, api):
+        """Each asks its own endpoint for a page of a path."""
+        listing = {"path": "A", "folders": [], "files": [], "total": 0}
+        contents = {"path": "A/B", "module": "A.B", "results": [], "total": 0}
+        api["handler"] = lambda request: httpx.Response(
+            200, json=contents if request.url.path.endswith("contents") else listing
+        )
+
+        assert (await ApiClient().list_files("A", limit=2, offset=4)).path == "A"
+        assert (await ApiClient().get_file_contents("A/B")).module == "A.B"
+
+        first, second = api["requests"]
+        assert first.url.path.endswith("/files")
+        assert dict(first.url.params) == {"path": "A", "limit": "2", "offset": "4"}
+        assert second.url.path.endswith("/files/contents")
+
+    @pytest.mark.parametrize(
+        ("status", "body", "error"),
+        [
+            (404, {"error": "Did you mean: B?"}, PathNotFoundError),
+            (400, {"error": "Did you mean: B?"}, ValueError),
+            (404, {"msg": "other"}, httpx.HTTPStatusError),
+            (404, ["other"], httpx.HTTPStatusError),
+            (500, {"error": "no"}, httpx.HTTPStatusError),
+        ],
+    )
+    async def test_errors(self, api, status, body, error):
+        """The server's own message reaches the caller."""
+        api["handler"] = lambda request: httpx.Response(status, json=body)
+
+        with pytest.raises(error) as raised:
+            await ApiClient().list_files("A")
+        if error is not httpx.HTTPStatusError:
+            assert str(raised.value) == "Did you mean: B?"
+
+    async def test_an_answer_that_is_not_json(self, api):
+        """A web page in place of an answer is an HTTP error."""
+        api["handler"] = lambda request: httpx.Response(404, text="<html>")
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await ApiClient().list_files("A")

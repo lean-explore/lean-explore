@@ -22,6 +22,8 @@ tags:
     description: Endpoints for searching Lean declarations.
   - name: Declarations
     description: Endpoints for retrieving specific declarations by ID.
+  - name: Browsing
+    description: Endpoints for browsing the index by package, folder, and file.
 
 servers:
   - url: https://www.leanexplore.com/api/v2
@@ -102,6 +104,125 @@ components:
           nullable: true
           description: Server-side processing time in milliseconds.
           example: 45
+
+    PackageSummary:
+      type: object
+      description: One package of the index.
+      required: [name, libraries, files, declarations]
+      properties:
+        name:
+          type: string
+          example: "Lean core"
+        summary:
+          type: string
+          nullable: true
+          example: "The language and its standard library"
+        libraries:
+          type: array
+          items:
+            type: string
+          description: The top folders its files are in.
+          example: ["Init", "Std", "Lean"]
+        repository:
+          type: string
+          nullable: true
+          example: "leanprover/lean4"
+        files:
+          type: integer
+        declarations:
+          type: integer
+
+    PackageList:
+      type: object
+      required: [packages, total]
+      properties:
+        packages:
+          type: array
+          items:
+            $ref: '#/components/schemas/PackageSummary'
+        total:
+          type: integer
+          description: How many fit, including any past the limit.
+
+    FileListing:
+      type: object
+      description: What sits directly in one folder.
+      required: [path, folders, files, total]
+      properties:
+        path:
+          type: string
+          example: "Mathlib/Topology"
+        folders:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              files:
+                type: integer
+                description: Files anywhere below the folder.
+        files:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              declarations:
+                type: integer
+        total:
+          type: integer
+        next_offset:
+          type: integer
+          nullable: true
+          description: Where the listing goes on, or null at its end.
+        note:
+          type: string
+          nullable: true
+
+    FileContents:
+      type: object
+      description: The declarations of one file, in the order it states them.
+      required: [path, module, results, total]
+      properties:
+        path:
+          type: string
+          example: "Mathlib/Topology/Basic"
+        module:
+          type: string
+          example: "Mathlib.Topology.Basic"
+        results:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: integer
+                format: int64
+              name:
+                type: string
+              kind:
+                type: string
+                nullable: true
+                example: "theorem"
+              description:
+                type: string
+                nullable: true
+        total:
+          type: integer
+        next_offset:
+          type: integer
+          nullable: true
+
+    BrowsingError:
+      type: object
+      description: Why a browsing request failed.
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: "The index has no folder or file 'Mathlib/Topolgy'. Did you mean: Mathlib/Topology?"
 
     ApiError:
       type: object
@@ -205,3 +326,169 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+
+  /declarations:
+    get:
+      summary: Get Several Declarations
+      operationId: getDeclarations
+      tags:
+        - Declarations
+      parameters:
+        - name: ids
+          in: query
+          required: true
+          description: Comma-separated declaration IDs, at most 50.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    description: >-
+                      Those that exist, in the order asked for.
+                    items:
+                      $ref: '#/components/schemas/SearchResult'
+        '400':
+          description: Bad Request - A parameter is missing or out of range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
+
+  /packages:
+    get:
+      summary: Find Packages
+      operationId: searchPackages
+      tags:
+        - Browsing
+      parameters:
+        - name: q
+          in: query
+          required: false
+          description: Words of a name or topic. Left out, every package is listed.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of packages.
+          schema:
+            type: integer
+            default: 20
+            maximum: 500
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PackageList'
+        '400':
+          description: Bad Request - A parameter is missing or out of range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
+
+  /files:
+    get:
+      summary: List a Package or Folder
+      operationId: listFiles
+      tags:
+        - Browsing
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: A package or folder, as Mathlib/Topology or Mathlib.Topology.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of entries.
+          schema:
+            type: integer
+            default: 200
+            maximum: 500
+        - name: offset
+          in: query
+          required: false
+          description: Entries to skip.
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileListing'
+        '400':
+          description: Bad Request - A parameter is missing or out of range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
+        '404':
+          description: Not Found - No such path. The message suggests the closest ones.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
+
+  /files/contents:
+    get:
+      summary: List the Declarations of a File
+      operationId: getFileContents
+      tags:
+        - Browsing
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: A file, as Mathlib/Topology/Basic or Mathlib.Topology.Basic.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of entries.
+          schema:
+            type: integer
+            default: 100
+            maximum: 500
+        - name: offset
+          in: query
+          required: false
+          description: Entries to skip.
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: Success.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileContents'
+        '400':
+          description: Bad Request - A parameter is missing or out of range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
+        '404':
+          description: Not Found - No such path. The message suggests the closest ones.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'

@@ -3,7 +3,7 @@
 A search style with a decision model (``tree+jev``) gives each of the first
 results a relevance: the model's estimate, from 0 to 1, that the declaration
 is what the query is looking for. An agent pays for every result it reads, so
-``search_summary`` leaves out those below a cutoff.
+the ``search`` tool leaves out those below a cutoff.
 
 The defaults were measured on the 640 development queries of LeanExplore
 Bench, at ten results per search: leaving out results below 0.12, but never

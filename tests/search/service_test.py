@@ -7,8 +7,10 @@ for search operations.
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
-from lean_explore.models import SearchResponse, SearchResult
+from lean_explore.models import Base, Declaration, SearchResponse, SearchResult
 from lean_explore.search.service import Service
 
 
@@ -110,3 +112,31 @@ class TestService:
         result = await service.get_by_id(999)
 
         assert result is None
+
+
+async def test_browsing_reads_the_database_of_the_engine(tmp_path):
+    """Packages, folders, files, and ids are read from the engine's database."""
+    path = tmp_path / "index.db"
+    database = create_engine(f"sqlite:///{path}")
+    Base.metadata.create_all(database)
+    with Session(database) as session:
+        session.add(
+            Declaration(
+                id=1,
+                name="Nat",
+                module="Init.Prelude",
+                source_text="inductive Nat",
+                source_link="",
+            )
+        )
+        session.commit()
+    database.dispose()
+    engine = MagicMock(db_url=f"sqlite+aiosqlite:///{path}", close=AsyncMock())
+
+    async with Service(engine=engine) as service:
+        assert (await service.search_packages("lean")).total == 1
+        assert (await service.list_files("Init")).files[0].name == "Prelude"
+        contents = await service.get_file_contents("Init/Prelude")
+        assert contents.results[0].kind == "inductive"
+        assert [found.name for found in await service.get_by_ids([1, 2])] == ["Nat"]
+    engine.close.assert_awaited_once()
