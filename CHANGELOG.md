@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep both.
 
 ### Added
+- `python -m lean_explore.train` trains and scores the tree ranker on judged
+  queries, with the search engine's own retrieval and features (see
+  `docs/training.md`).
 - The plugin has a skill, `search-lean`, an icon, and manifests for Cursor,
   Antigravity, and apps that follow the Agent Plugins standard, beside those
   for Claude Code and Codex. The repository is also a Gemini CLI extension, and
