@@ -11,6 +11,17 @@ updated. The plugin itself is in [`plugins/lean-explore`](../plugins/lean-explor
 | Gemini CLI | The GitHub topic `gemini-cli-extension` and a tagged release | Found automatically |
 | MCP registry | `server.json` | `mcp-publisher publish` |
 
+To build the ZIP for ChatGPT and Codex, without the files of the other apps:
+
+```sh
+cd plugins/lean-explore
+zip -r ../../lean-explore-openai.zip plugin.json mcp.json .mcp.json \
+  .codex-plugin assets skills README.md
+```
+
+Each upload needs a new `version`. The recording that shows the test cases is
+not in the ZIP: its address goes into **Review details** on the website.
+
 ## Listing
 
 - **Name:** LeanExplore
@@ -31,7 +42,8 @@ updated. The plugin itself is in [`plugins/lean-explore`](../plugins/lean-explor
 ## Test cases
 
 The ChatGPT and Codex directory asks for five requests that should use the
-plugin and three that should not.
+plugin and three that should not. It reads them from
+`plugins/lean-explore/.codex-plugin/plugin.json`, so change them there as well.
 
 | Request | Tools | Expected |
 |---|---|---|

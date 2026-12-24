@@ -61,6 +61,31 @@ def test_texts_fit_the_directories():
     assert (PLUGIN / interface["composerIcon"]).is_file()
 
 
+def test_the_openai_submission_is_complete():
+    """What the ChatGPT and Codex directory reads from the ZIP."""
+    server = _read(PLUGIN / "mcp.json")["mcpServers"]["lean-explore"]
+    openai = _read(PLUGIN / ".codex-plugin" / "plugin.json")["extensions"]["com.openai"]
+    cases = openai["review"]["test_cases"]
+
+    assert server["extensions"]["com.openai"]["auth"] == {"type": "none"}
+    # Settings here would make OpenAI ignore those of the Codex manifest.
+    assert "com.openai" not in _read(PLUGIN / "plugin.json").get("extensions", {})
+    assert len(cases["positive"]) == 5
+    assert len(cases["negative"]) == 3
+    assert openai["publication"]["release_notes"]
+
+
+async def test_the_review_cases_name_only_real_tools():
+    """The reviewers check which tools each request uses."""
+    from lean_explore.mcp import tools  # noqa: F401
+    from lean_explore.mcp.app import mcp_app
+
+    names = {tool.name for tool in await mcp_app.list_tools()}
+    openai = _read(PLUGIN / ".codex-plugin" / "plugin.json")["extensions"]["com.openai"]
+    for case in openai["review"]["test_cases"]["positive"]:
+        assert set(case["tools_triggered"].split(", ")) <= names, case
+
+
 async def test_the_skill_and_readme_name_only_real_tools():
     """A tool that is renamed or removed is not left behind in the texts."""
     from lean_explore.mcp import tools  # noqa: F401
