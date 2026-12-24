@@ -1,0 +1,56 @@
+"""Judged queries: what the tree ranker is trained and scored on."""
+
+import json
+from collections.abc import Iterable
+from pathlib import Path
+
+from pydantic import BaseModel, Field, NonNegativeInt
+
+RELEVANT_GRADE = 2
+"""The lowest grade that counts as an answer when a ranking is scored."""
+
+
+class JudgedQuery(BaseModel):
+    """A query and the declarations judged for it."""
+
+    id: str
+    query: str = Field(min_length=1)
+    judgments: dict[str, NonNegativeInt]
+    """Grade of each judged declaration by name: 0 (wrong) to 3 (the answer)."""
+    split: str = "train"
+    query_type: str = "query"
+    """A label that scores are broken down by."""
+    packages: list[str] | None = None
+    """The search's package filter."""
+
+
+def read_queries(path: Path) -> list[JudgedQuery]:
+    """Read a JSON Lines file with one judged query per line.
+
+    Raises:
+        ValueError: If a line is not a judged query or an id appears twice.
+    """
+    queries = []
+    seen: set[str] = set()
+    with path.open(encoding="utf-8") as lines:
+        for number, line in enumerate(lines, start=1):
+            if not line.strip():
+                continue
+            try:
+                query = JudgedQuery.model_validate_json(line)
+            except ValueError as error:
+                # The line itself is left out: queries may be private.
+                raise ValueError(f"{path}:{number} is not a judged query") from error
+            if query.id in seen:
+                raise ValueError(f"{path}:{number} repeats an earlier id")
+            seen.add(query.id)
+            queries.append(query)
+    return queries
+
+
+def write_queries(queries: Iterable[JudgedQuery], path: Path) -> None:
+    """Write judged queries as JSON Lines."""
+    with path.open("w", encoding="utf-8") as output:
+        for query in queries:
+            record = query.model_dump(exclude_none=True)
+            output.write(json.dumps(record, ensure_ascii=False) + "\n")
