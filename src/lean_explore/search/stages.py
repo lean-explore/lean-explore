@@ -11,6 +11,7 @@ Each stage reads indices and models through the engine, so adding a stage does
 not touch the others.
 """
 
+import asyncio
 import logging
 import time
 from typing import TYPE_CHECKING, Protocol
@@ -36,11 +37,16 @@ from lean_explore.search.tree_ranker import (
 
 if TYPE_CHECKING:
     from lean_explore.search.engine import SearchEngine
+    from lean_explore.util import EmbeddingClient
 
 logger = logging.getLogger(__name__)
 
 Ranked = list[tuple[Declaration, float]]
 """Declarations with their stage score, best first."""
+
+Lexical = tuple[dict[int, float], np.ndarray, np.ndarray]
+"""The BM25 channels of a tree search: name scores by position, and the text
+channel's positions and scores."""
 
 TREE_LOAD_SLACK = 20
 """Extra declarations loaded beyond the pool, for those hidden from results."""
@@ -150,35 +156,35 @@ class TreeStage:
         """Use the engine's indices, text index, tree model and database."""
         self.engine = engine
 
-    async def _query_vector(self, query: str) -> np.ndarray:
-        """The normalized embedding of the query."""
-        response = await self.engine.embedding_client.embed([query], is_query=True)
+    async def _embed(self, client: "EmbeddingClient", query: str) -> np.ndarray:
+        """The normalized embedding of the query by one model."""
+        response = await client.embed([query], is_query=True)
         vector = np.asarray(response.embeddings[0], dtype=np.float32)
         return vector / max(float(np.linalg.norm(vector)), 1e-12)
 
-    def _channels(
-        self,
-        query: str,
-        query_vector: np.ndarray,
-        faiss_k: int,
-        bm25_k: int,
-        view_vector: np.ndarray | None = None,
-    ) -> Channels:
-        """Run the channels (worker thread).
+    async def _vectors(self, query: str) -> tuple[np.ndarray, np.ndarray | None]:
+        """The query's vector, and its vector in the embedding view if one is used.
 
-        The three channels always run. A tree model trained with candidates
-        from its embedding view also gets that view's nearest declarations.
+        A view with a model of its own embeds the query at the same time as
+        the engine's model does.
         """
         engine = self.engine
-        text_index = engine.text_index
-        dense_depth = engine.tree_dense_depth or faiss_k
-        dense = engine.indexes.semantic_candidates(
-            query_vector, dense_depth, nprobe=FAISS_PROBE_ALL
+        if not engine.tree_uses_view:
+            return await self._embed(engine.embedding_client, query), None
+        client = engine.view_embedding_client
+        if client is None:  # The view shares the engine's embedding model.
+            vector = await self._embed(engine.embedding_client, query)
+            return vector, vector
+        vector, view_vector = await asyncio.gather(
+            self._embed(engine.embedding_client, query), self._embed(client, query)
         )
+        return vector, view_vector
+
+    def _lexical(self, query: str, bm25_k: int) -> Lexical:
+        """Run the two BM25 channels, which need no embedding (worker thread)."""
+        engine = self.engine
+        text_index = engine.text_index
         position_of_id = text_index.position_of_id
-        dense_pairs = [
-            (position_of_id[i], s) for i, s in dense.items() if i in position_of_id
-        ]
         try:
             name = engine.indexes.name_candidates(query, bm25_k)
         except Exception:  # As in training: a query the name indices reject
@@ -191,6 +197,35 @@ class TreeStage:
         }
         words = set(tokens(query)) | {part.lower() for part in query.split()}
         text_positions, text_scores = text_index.bm25(words, bm25_k)
+        return name_scores, text_positions, text_scores
+
+    def _channels(
+        self,
+        query: str,
+        query_vector: np.ndarray,
+        faiss_k: int,
+        bm25_k: int,
+        view_vector: np.ndarray | None = None,
+        lexical: Lexical | None = None,
+    ) -> Channels:
+        """Run the channels (worker thread).
+
+        The three channels always run. A tree model trained with candidates
+        from its embedding view also gets that view's nearest declarations.
+        ``lexical`` is the BM25 channels' result when they have already run.
+        """
+        engine = self.engine
+        dense_depth = engine.tree_dense_depth or faiss_k
+        dense = engine.indexes.semantic_candidates(
+            query_vector, dense_depth, nprobe=FAISS_PROBE_ALL
+        )
+        position_of_id = engine.text_index.position_of_id
+        dense_pairs = [
+            (position_of_id[i], s) for i, s in dense.items() if i in position_of_id
+        ]
+        if lexical is None:
+            lexical = self._lexical(query, bm25_k)
+        name_scores, text_positions, text_scores = lexical
         view_positions = None
         if view_vector is not None and engine.view_depth > 0:
             view_positions = engine.embedding_view.nearest(
@@ -207,26 +242,13 @@ class TreeStage:
 
     async def channels(self, query: str, faiss_k: int, bm25_k: int):
         """Run the channels; return them with the normalized query vector."""
-        query_vector = await self._query_vector(query)
-        view_vector = await self._view_vector(query, query_vector)
+        (query_vector, view_vector), lexical = await asyncio.gather(
+            self._vectors(query), self.engine._in_worker(self._lexical, query, bm25_k)
+        )
         channels = await self.engine._in_worker(
-            self._channels, query, query_vector, faiss_k, bm25_k, view_vector
+            self._channels, query, query_vector, faiss_k, bm25_k, view_vector, lexical
         )
         return channels, query_vector
-
-    async def _view_vector(
-        self, query: str, query_vector: np.ndarray
-    ) -> np.ndarray | None:
-        """The query in the additional embedding view's model, if one is used."""
-        engine = self.engine
-        if not engine.tree_uses_view:
-            return None
-        client = engine.view_embedding_client
-        if client is None:  # The view shares the engine's embedding model.
-            return query_vector
-        response = await client.embed([query], is_query=True)
-        vector = np.asarray(response.embeddings[0], dtype=np.float32)
-        return vector / max(float(np.linalg.norm(vector)), 1e-12)
 
     def features(self, query, channels, query_vector, packages, view_vector=None):
         """Candidate positions and their feature matrix."""
@@ -234,7 +256,7 @@ class TreeStage:
         text_index = engine.text_index
         positions = candidate_positions(channels, text_index, packages)
         ids = text_index.declaration_ids[positions].tolist()
-        similarities = engine.indexes.semantic_vectors(ids) @ query_vector
+        similarities = engine.indexes.semantic_similarities(ids, query_vector)
         view_similarities = None
         if view_vector is not None:
             view_similarities = engine.embedding_view.similarities(
@@ -259,6 +281,7 @@ class TreeStage:
         faiss_k: int,
         bm25_k: int,
         view_vector: np.ndarray | None = None,
+        lexical: Lexical | None = None,
     ) -> tuple[int, list[int], list[float], tuple[float, float, float]]:
         """Retrieve, featurize and score (worker thread).
 
@@ -268,7 +291,9 @@ class TreeStage:
         """
         engine = self.engine
         started = time.perf_counter()
-        channels = self._channels(query, query_vector, faiss_k, bm25_k, view_vector)
+        channels = self._channels(
+            query, query_vector, faiss_k, bm25_k, view_vector, lexical
+        )
         retrieved = time.perf_counter()
         positions, x = self.features(
             query, channels, query_vector, packages, view_vector
@@ -297,8 +322,11 @@ class TreeStage:
         engine = self.engine
         trace = current_search_trace()
         started = time.perf_counter()
-        query_vector = await self._query_vector(query)
-        view_vector = await self._view_vector(query, query_vector)
+        # The BM25 channels need no embedding: they run while the query is
+        # embedded, and the rest follows once both are done.
+        (query_vector, view_vector), lexical = await asyncio.gather(
+            self._vectors(query), engine._in_worker(self._lexical, query, bm25_k)
+        )
         embedded = time.perf_counter()
         count, ids, scores, (retrieval, features, tree) = await engine._in_worker(
             self._score,
@@ -309,6 +337,7 @@ class TreeStage:
             faiss_k,
             bm25_k,
             view_vector,
+            lexical,
         )
         scored = time.perf_counter()
         declarations = await engine._load_declarations(ids)

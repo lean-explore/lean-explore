@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from lean_explore.search import generations
+from lean_explore.search.dense import DeviceMatrix, load_on_gpu
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +183,8 @@ class EmbeddingView:
         self.directory = directory
         self._dense: np.ndarray | None = None
         self._dense_lock = threading.Lock()
+        self._device_matrix: DeviceMatrix | None = None
+        self._device_checked = False
         generations.load(directory, self._load)
 
     def _load(self, files: Path) -> None:
@@ -226,6 +229,37 @@ class EmbeddingView:
         """Number of values in each vector."""
         return int(self.vectors.shape[1])
 
+    def use_gpu(self) -> bool:
+        """Hold the vectors on a GPU, in half precision as on disk, if one can.
+
+        Decided once, on the first call (see lean_explore.search.dense).
+        Without a GPU the vectors are read from the memory-mapped file.
+
+        Returns:
+            Whether the view is now read on a GPU.
+        """
+        if not self._device_checked:
+            with self._dense_lock:
+                if not self._device_checked:
+                    self._device_matrix = load_on_gpu(
+                        lambda: self.vectors,
+                        int(self.vectors.nbytes),
+                        f"The embedding view of {self.model}",
+                    )
+                    self._device_checked = True
+        return self._device_matrix is not None
+
+    def _on_device(self, call: Callable[[DeviceMatrix], np.ndarray]):
+        """The result of a call on the GPU's copy, or None to use the CPU."""
+        matrix = self._device_matrix
+        if matrix is None:
+            return None
+        try:
+            return call(matrix)
+        except Exception as error:  # The device failed: back to the CPU.
+            logger.warning("GPU search failed (%s)", type(error).__name__)
+            return None
+
     def similarities(self, positions: np.ndarray, query: np.ndarray) -> np.ndarray:
         """Similarity of the query to the declarations at these positions.
 
@@ -235,6 +269,9 @@ class EmbeddingView:
         """
         if len(positions) == 0:
             return np.zeros(0, dtype=np.float32)
+        found = self._on_device(lambda matrix: matrix.similarities(positions, query))
+        if found is not None:
+            return found
         order = np.argsort(positions, kind="stable")
         rows = np.asarray(self.vectors[positions[order]], dtype=np.float32)
         result = np.empty(len(positions), dtype=np.float32)
@@ -255,6 +292,9 @@ class EmbeddingView:
         count = min(count, len(self))
         if count <= 0:
             return np.zeros(0, dtype=np.int64)
+        found = self._on_device(lambda matrix: matrix.nearest(query, count)[1])
+        if found is not None:
+            return found
         if self._dense is None:
             with self._dense_lock:
                 if self._dense is None:
