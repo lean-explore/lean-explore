@@ -70,9 +70,9 @@ from lean_explore.extract.search_indices import (
 )
 from lean_explore.extract.staleness import (
     clear_stale_descriptions,
-    digest_descriptions,
     keeps_references,
     pages,
+    stored_inputs,
 )
 from lean_explore.extract.types import Declaration
 from lean_explore.extract.update_rows import (
@@ -271,7 +271,7 @@ async def _apply(
     parsed = choose_declarations(extraction.declarations, owners, present)
     first_unused = await next_id(session, state)
     changes = await _compare(session, parsed, present, owners)
-    digests = await digest_descriptions(session)
+    before = await stored_inputs(session)
     absent = absent_packages({*recorded.values(), *clones}, state)
     pruning = await to_prune(session, recorded, parsed, prune, absent, state)
     removed = changes.removed + pruning.names
@@ -279,7 +279,7 @@ async def _apply(
     await insert_rows(session, changes.added, first_unused)
     await write_contexts(session, parsed)
     await record_owners(session, recorded, parsed, removed)
-    stale = await clear_stale_descriptions(session, changes.rebound, digests)
+    stale = await clear_stale_descriptions(session, changes.rebound, before)
     unused = {NEXT_ID_KEY: str(first_unused + len(changes.added))}
     bookkeeping = prune_state(absent, pruning.departed, state) | unused
     await record_state(session, versions | bookkeeping)
@@ -313,10 +313,10 @@ async def _apply_without_parsing(
     owners = await load_owners(session)
     absent = absent_packages({*owners.values(), *clones}, state)
     pruning = await to_prune(session, owners, (), prune, absent, state)
-    digests = await digest_descriptions(session) if pruning.names else None
+    before = await stored_inputs(session) if pruning.names else None
     await write_rows(session, [], pruning.names)
     await record_owners(session, owners, {}, pruning.names)
-    stale = await clear_stale_descriptions(session, digests=digests)
+    stale = await clear_stale_descriptions(session, before=before)
     kept = {NEXT_ID_KEY: state[NEXT_ID_KEY]} if NEXT_ID_KEY in state else {}
     bookkeeping = prune_state(absent, pruning.departed, state) | kept
     await record_state(session, versions | bookkeeping)

@@ -125,6 +125,10 @@ class TermIndex:
                 use_counts.update(set(parse_dependencies(dependencies)))
         return cls(sources, use_counts, contexts)
 
+    def source(self, name: str) -> str:
+        """Return the stored source of a declaration."""
+        return self._sources[name]
+
     def _definition(self, name: str) -> str:
         """Return a term's definition, cut to the length limit."""
         if name not in self._definitions:

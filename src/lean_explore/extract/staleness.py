@@ -8,15 +8,16 @@ nothing the description was made from has changed. The names that were
 quoted are therefore stored too, and a description is judged by them.
 
 Most changes to those inputs do not make a description wrong. An update
-therefore digests the code of each described statement before it writes. A
-description whose statement has the same code afterwards is kept, whatever
-became of comments, spacing and the quoted definitions, and gets the fingerprint
-of the new text.
+therefore remembers the stored inputs before it writes. A description whose
+statement has the same code afterwards is kept, whatever became of comments,
+spacing and the quoted definitions, and gets the fingerprint of the new text.
+Only the few descriptions whose inputs changed are compared in this way.
 """
 
 import json
 import logging
-from collections.abc import AsyncIterator, Collection, Container, Mapping
+from collections.abc import AsyncIterator, Collection, Container
+from dataclasses import dataclass
 from typing import Any, cast
 
 from sqlalchemy import Table, bindparam, delete, select, update
@@ -204,31 +205,68 @@ async def _keep(
         )
 
 
-async def digest_descriptions(session: AsyncSession) -> dict[str, bytes]:
-    """Digest what each description depends on, before an update writes.
+@dataclass(frozen=True)
+class StoredInputs:
+    """What the stored descriptions were made from, before an update writes.
 
-    Returns:
-        The digest of every description that was made from the stored inputs
-        and has its quoted names recorded, by declaration name.
+    Attributes:
+        contexts: Statement context and note of each declaration, by name.
+        terms: Index of every declaration's definition.
+        recorded: Fingerprint and quoted names of each description, by name.
+        docstrings: Docstring of each described declaration, by name.
     """
+
+    contexts: Contexts
+    terms: TermIndex
+    recorded: dict[str, tuple[str, str | None]]
+    docstrings: dict[str, str | None]
+
+    def digest(self, name: str) -> bytes | None:
+        """Digest what a description depended on.
+
+        Args:
+            name: The described declaration.
+
+        Returns:
+            The digest, or None if the description was not made from the
+            stored inputs or has no quoted names recorded.
+        """
+        inputs = self.recorded.get(name)
+        if name not in self.docstrings or inputs is None or inputs[1] is None:
+            return None
+        # With the quoted names recorded, only the statement and the note count.
+        source, docstring = self.terms.source(name), self.docstrings[name]
+        row = (0, name, "", source, docstring, None)
+        if check(row, inputs, self.contexts, self.terms)[0]:
+            return None
+        return substance_digest(row, self.contexts)
+
+
+async def stored_inputs(session: AsyncSession) -> StoredInputs:
+    """Load what the descriptions were made from, before an update writes."""
     contexts = await load_statement_contexts(session)
     terms = await load_term_index(session, contexts)
-    recorded = await _recorded(session)
-    digests: dict[str, bytes] = {}
-    async for page_row in pages(session, _DESCRIBED):
-        row = tuple(page_row)
-        inputs = recorded.get(row[1])
-        if inputs is None or inputs[1] is None:
-            continue
-        if not check(row, inputs, contexts, terms)[0]:
-            digests[row[1]] = substance_digest(row, contexts)
-    return digests
+    described = await session.execute(
+        select(Declaration.name, Declaration.docstring).where(
+            Declaration.informalization.isnot(None)
+        )
+    )
+    docstrings = {name: docstring for name, docstring in described}
+    return StoredInputs(contexts, terms, await _recorded(session), docstrings)
+
+
+def _same_substance(
+    row: DeclarationRow, contexts: Contexts, before: StoredInputs | None
+) -> bool:
+    """Whether what a description says still depends on the same code."""
+    digest = before.digest(row[1]) if before else None
+    return digest is not None and digest == substance_digest(row, contexts)
 
 
 async def clear_stale_descriptions(
     session: AsyncSession,
     rebound: Collection[str] = (),
-    digests: Mapping[str, bytes] | None = None,
+    before: StoredInputs | None = None,
 ) -> int:
     """Clear each description whose inputs are not the ones it was made from.
 
@@ -237,8 +275,8 @@ async def clear_stale_descriptions(
         rebound: Names of declarations whose statement now refers to other
             declarations than before. Their descriptions are stale whatever
             the text of the statement, as when a notation changes meaning.
-        digests: What ``digest_descriptions`` returned before the update
-            wrote. A description whose digest is still the same is kept.
+        before: What ``stored_inputs`` returned before the update wrote. A
+            description whose statement still has the same code is kept.
 
     Returns:
         Number of descriptions cleared.
@@ -246,7 +284,6 @@ async def clear_stale_descriptions(
     contexts = await load_statement_contexts(session)
     terms = await load_term_index(session, contexts)
     recorded = await _recorded(session)
-    before = digests or {}
     stale: list[tuple[int, str]] = []
     adopted: list[dict[str, Any]] = []
     renewed: list[dict[str, Any]] = []
@@ -256,7 +293,7 @@ async def clear_stale_descriptions(
         is_stale, names = check(row, recorded.get(name), contexts, terms)
         if name in rebound:
             stale.append((row[0], name))
-        elif is_stale and before.get(name) == substance_digest(row, contexts):
+        elif is_stale and _same_substance(row, contexts, before):
             quoted = json.loads(recorded[name][1] or "[]")
             kept = [term for term in quoted if terms.define([term]) is not None]
             current = fingerprint_with_terms(row, contexts, terms, kept)
