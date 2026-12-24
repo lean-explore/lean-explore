@@ -1,6 +1,7 @@
 """Reading judged queries and making synthetic ones."""
 
 import json
+import traceback
 
 import pytest
 
@@ -42,14 +43,24 @@ def test_queries_round_trip(tmp_path):
     assert read_queries(path) == queries
 
 
-@pytest.mark.parametrize("line", ["secret", '{"id": "a", "query": ""}'])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "secret",
+        '{"id": "a", "query": "secret"}',
+        '{"id": "a", "query": "secret", "judgments": {"b": 4}}',
+        '{"id": "a", "query": "secret", "judgments": {"b": -1}}',
+        '{"id": "a", "query": "", "judgments": {}}',
+    ],
+)
 def test_a_bad_line_is_named_without_its_text(tmp_path, line):
     """The error gives the line's number and does not repeat the query."""
     path = tmp_path / "queries.jsonl"
     path.write_text(line)
     with pytest.raises(ValueError, match="queries.jsonl:1") as caught:
         read_queries(path)
-    assert "secret" not in str(caught.value)
+    assert "secret" not in "".join(traceback.format_exception(caught.value))
+    assert caught.value.__context__ is None
 
 
 def test_repeated_ids_are_refused(tmp_path):
@@ -91,6 +102,7 @@ def test_docstrings_give_their_first_sentence():
         _row(4, "short", docstring="Too short."),
         _row(5, "symbols", docstring="a + b = c * d - e / f + 1 = 2"),
         _row(6, "foo.match_1", docstring="A generated declaration is never used."),
+        _row(7, "Foo.mk", docstring="A constructor is hidden from the results."),
     ]
     queries = synthetic_queries(rows, 10)
     assert [(q.query, q.judgments) for q in queries] == [

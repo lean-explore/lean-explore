@@ -22,12 +22,12 @@ One JSON object per line:
 
 | Field | Meaning |
 |---|---|
-| `id` | Unique in the file. |
+| `id` | Unique in all the files you train on; a repeated id is refused. Merge queries with the same text yourself, or copies can land on both sides of a validation split. |
 | `query` | The search text. |
 | `judgments` | Grade by declaration name, 0 to 3. Grades of 2 and 3 count as answers in scores. A candidate that is not listed gets 0. |
 | `split` | `train` (the default) is trained on. Any other split is only scored. |
 | `query_type` | Scores are also reported for each type. |
-| `packages` | Optional package filter, as current package names. |
+| `packages` | Optional package filter, as in a search. |
 
 ## Steps
 
@@ -49,7 +49,8 @@ python -m lean_explore.train evaluate model/tree_ranker.txt features/judged \
 ```
 
 One in eight judged training queries is held out to decide when training stops.
-Queries given with `--extra` are never held out. The model leaves out the
+Queries given with `--extra` are never held out; only their `train` split is
+used. The model leaves out the
 `package` feature, so that it also suits packages it never saw.
 
 To train with an [embedding view](./search-styles.md), pass

@@ -25,12 +25,17 @@ class Scores:
 
 
 def answer_ranks(features: FeatureSet, scores: np.ndarray) -> list[int | None]:
-    """The rank of each query's first answer from 1, or None if not retrieved."""
+    """The rank of each query's first answer from 1, or None if not retrieved.
+
+    Hidden candidates take no rank, since a search does not show them.
+    """
     ranks: list[int | None] = []
     for i in range(len(features.queries)):
         rows = features.rows(i)
-        order = np.argsort(-scores[rows], kind="stable")
-        places = np.flatnonzero(features.grades[rows][order] >= RELEVANT_GRADE)
+        shown = ~features.hidden[rows]
+        order = np.argsort(-scores[rows][shown], kind="stable")
+        grades = features.grades[rows][shown][order]
+        places = np.flatnonzero(grades >= RELEVANT_GRADE)
         ranks.append(int(places[0]) + 1 if len(places) else None)
     return ranks
 

@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from lean_explore.search.tree_ranker import ALL_FEATURES, FEATURES, TreeModel, ViewSpec
+from lean_explore.train import ranker
 from lean_explore.train.features import FeatureSet, QueryInfo
 from lean_explore.train.metrics import answer_ranks, evaluate
 from lean_explore.train.ranker import (
@@ -41,6 +42,40 @@ def test_cross_validation_scores_every_query(learnable):
     assert result.success[1] > 0.5  # Chance is 1 in 12.
 
 
+def test_cross_validation_keeps_each_fold_out_of_training(monkeypatch):
+    """No model scores a query it was trained on, and each query is scored."""
+    trained, scored = [], []
+
+    def record(judged, extra, **options):
+        trained.append({query.id for query in judged.queries + extra.queries})
+
+    def score(model, features):
+        scored.append({query.id for query in features.queries})
+        return np.zeros(len(features.features))
+
+    monkeypatch.setattr(ranker, "fit", record)
+    monkeypatch.setattr(ranker, "predict", score)
+    judged, extra = make_features(10), make_features(4, seed=1)
+    cross_validate(judged, extra, folds=3)
+    everything = {query.id for query in judged.queries}
+    assert set().union(*scored) == everything
+    for inside, seen in zip(scored, trained):
+        assert seen == (everything - inside) | {query.id for query in extra.queries}
+
+
+def test_a_query_may_not_be_on_both_sides():
+    """Repeated queries are refused wherever they would leak into validation."""
+    judged = make_features(10)
+    for attempt in (
+        lambda: combine([judged, judged]),
+        lambda: fit(judged, judged.select([0])),
+        lambda: cross_validate(judged, judged.select([0])),
+        lambda: cross_validate(judged.select([0, 0, 1])),
+    ):
+        with pytest.raises(ValueError, match="repeat a query id"):
+            attempt()
+
+
 def test_training_needs_graded_candidates():
     """Queries without a graded candidate are left out; two must remain."""
     features = make_features(3)
@@ -74,6 +109,7 @@ def test_a_model_needs_its_features(learnable):
     with_view = FeatureSet(
         features=np.hstack([learnable.features, extra]),
         grades=learnable.grades,
+        hidden=learnable.hidden,
         sizes=learnable.sizes,
         queries=learnable.queries,
         packages=learnable.packages,
@@ -89,6 +125,7 @@ def test_metrics_count_misses_and_skip_unanswerable_queries():
     features = FeatureSet(
         features=np.zeros((5, len(FEATURES)), dtype=np.float32),
         grades=np.array([0, 3, 1, 0, 1], dtype=np.int8),
+        hidden=np.zeros(5, dtype=bool),
         sizes=np.array([3, 2, 0]),
         queries=[
             QueryInfo("found", "test", "a", 1),
@@ -103,3 +140,6 @@ def test_metrics_count_misses_and_skip_unanswerable_queries():
     assert {name: s.queries for name, s in result.items()} == {"all": 2, "a": 1, "b": 1}
     assert result["all"].success == {1: 0.0, 10: 0.5, 50: 0.5}
     assert result["a"].reciprocal_rank == 0.5 and result["b"].reciprocal_rank == 0
+
+    features.hidden[0] = True  # Shown above the answer, had it been visible.
+    assert answer_ranks(features, scores) == [1, None, None]

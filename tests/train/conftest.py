@@ -20,8 +20,11 @@ def make_features(queries: int, seed: int = 0, split: str = "train") -> FeatureS
     return FeatureSet(
         features=features,
         grades=grades.ravel(),
+        hidden=np.zeros(queries * CANDIDATES, dtype=bool),
         sizes=np.full(queries, CANDIDATES),
-        queries=[QueryInfo(f"{split}{i}", split, "prose", 1) for i in range(queries)],
+        queries=[
+            QueryInfo(f"{split}-{seed}-{i}", split, "prose", 1) for i in range(queries)
+        ],
         packages=["Mathlib"],
     )
 

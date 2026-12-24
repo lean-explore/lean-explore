@@ -38,14 +38,27 @@ DROPPED = ("package",)
 """Features left out, so that a model also suits packages it never saw."""
 
 
+def _check_distinct(sets: Sequence[FeatureSet]) -> None:
+    """Refuse a query that appears twice, on both sides of a split.
+
+    Raises:
+        ValueError: If two queries have the same id.
+    """
+    ids = [query.id for part in sets for query in part.queries]
+    if len(set(ids)) != len(ids):
+        raise ValueError("The feature sets repeat a query id")
+
+
 def combine(sets: Sequence[FeatureSet]) -> FeatureSet:
     """Join feature sets that were built in the same way.
 
     Raises:
-        ValueError: If there are none, or their views or packages differ.
+        ValueError: If there are none, their views or packages differ, or a
+            query id repeats.
     """
     if not sets:
         raise ValueError("There are no feature sets")
+    _check_distinct(sets)
     first = sets[0]
     for other in sets[1:]:
         if (other.view, other.packages) != (first.view, first.packages):
@@ -53,6 +66,7 @@ def combine(sets: Sequence[FeatureSet]) -> FeatureSet:
     return FeatureSet(
         features=np.concatenate([part.features for part in sets]),
         grades=np.concatenate([part.grades for part in sets]),
+        hidden=np.concatenate([part.hidden for part in sets]),
         sizes=np.concatenate([part.sizes for part in sets]),
         queries=[query for part in sets for query in part.queries],
         packages=first.packages,
@@ -113,10 +127,13 @@ def fit(
         parameters: LightGBM parameters that replace those in PARAMETERS.
 
     Raises:
-        ValueError: If fewer than two judged queries can be trained on.
+        ValueError: If fewer than two judged queries can be trained on, or a
+            query is in both sets.
     """
     import lightgbm
 
+    if extra is not None:
+        _check_distinct([judged, extra])
     usable = trainable(judged, split=None)
     if len(usable) < 2:
         raise ValueError("Training needs two queries with a graded candidate")
@@ -174,7 +191,11 @@ def cross_validate(
 
     Returns:
         A score per row of ``judged``.
+
+    Raises:
+        ValueError: If a query is in both sets.
     """
+    _check_distinct([judged] if extra is None else [judged, extra])
     order = np.random.default_rng(seed).permutation(len(judged.queries))
     scores = np.zeros(len(judged.features))
     for fold in range(folds):

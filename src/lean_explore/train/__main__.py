@@ -12,10 +12,11 @@ import numpy as np
 
 from lean_explore.search.engine import SearchEngine
 from lean_explore.search.text_base import DeclarationText
+from lean_explore.search.tree_ranker import TreeModel
 from lean_explore.train.features import FeatureBuilder, FeatureSet
 from lean_explore.train.metrics import CUTOFFS, Scores, evaluate
 from lean_explore.train.queries import read_queries, write_queries
-from lean_explore.train.ranker import combine, cross_validate, fit, predict, save
+from lean_explore.train.ranker import combine, cross_validate, fit, save
 from lean_explore.train.synthetic import synthetic_queries
 
 logger = logging.getLogger("lean_explore.train")
@@ -34,15 +35,13 @@ def _declarations(database: Path) -> list[DeclarationText]:
         return [DeclarationText(*row) for row in rows]
 
 
-def _load(paths: Sequence[Path], split: str | None = None) -> FeatureSet:
-    """Read feature sets as one, kept to a split if one is given.
+def _load(paths: Sequence[Path], split: str) -> FeatureSet:
+    """Read feature sets as one, kept to a split.
 
     Raises:
         ValueError: If no query is in the split.
     """
     features = combine([FeatureSet.load(path) for path in paths])
-    if split is None:
-        return features
     chosen = [i for i, query in enumerate(features.queries) if query.split == split]
     if not chosen:
         raise ValueError(f"No query is in the split {split!r}")
@@ -107,7 +106,7 @@ def _log_scores(title: str, scores: dict[str, Scores]) -> None:
 def _fit(arguments: argparse.Namespace) -> None:
     """Train a model on the "train" split and write it."""
     judged = _load(arguments.features, "train")
-    extra = _load(arguments.extra) if arguments.extra else None
+    extra = _load(arguments.extra, "train") if arguments.extra else None
     options = {"seed": arguments.seed, "threads": arguments.threads}
     if arguments.folds:
         scores = cross_validate(judged, extra, folds=arguments.folds, **options)
@@ -117,14 +116,21 @@ def _fit(arguments: argparse.Namespace) -> None:
 
 
 def _evaluate(arguments: argparse.Namespace) -> None:
-    """Log a model's scores on one split, beside plain rank fusion."""
-    import lightgbm
+    """Log a model's scores on one split, beside plain rank fusion.
 
+    Raises:
+        ValueError: If the features come from another view or, for a model that
+            reads the package feature, other packages than the model's.
+    """
+    model = TreeModel(arguments.model)
     features = _load(arguments.features, arguments.split)
+    if model.view != features.view:
+        raise ValueError("The model was trained with another embedding view")
+    if model.uses_package and model.packages != features.packages:
+        raise ValueError("The model was trained with other packages")
     fusion = features.features[:, features.names.index("prod_fusion")]
     _log_scores("fusion", evaluate(features, fusion.astype(np.float64)))
-    model = lightgbm.Booster(model_file=str(arguments.model))
-    _log_scores("tree  ", evaluate(features, predict(model, features)))
+    _log_scores("tree  ", evaluate(features, model.score(features.features)))
 
 
 def _add_data_commands(commands: "argparse._SubParsersAction") -> None:
