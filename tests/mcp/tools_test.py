@@ -105,7 +105,7 @@ class TestSearchTool:
                         "module": "Test.Module",
                         "description": "Test Title.",
                     },
-                    {"id": 2, "name": "Test.decl2", "module": "Test.Module"},
+                    {"id": 2, "name": "Test.decl2", "module": "Test.Other"},
                 ],
             }
 

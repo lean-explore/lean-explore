@@ -231,9 +231,10 @@ that suggests the closest ones.
 | `offset` | int | `0` | Declarations to skip; use `next_offset` of the last answer. |
 
 Returns `path`, `module`, `total`, `next_offset` if there are more, and
-`results`: entries like those of `search`, in the order of the file, each with
-its `kind` (`theorem`, `def`, `instance`, and so on). The index holds only
-declarations, so imports and comments between them are not shown.
+`results` in the order of the file. Each has an `id`, `name`, `kind`
+(`theorem`, `def`, `instance`, and so on), and `description`; the `module`
+beside them is that of them all. The index holds only declarations, so imports
+and comments between them are not shown.
 
 ### Per-field getters
 

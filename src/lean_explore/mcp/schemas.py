@@ -86,7 +86,7 @@ class FileListingDict(_FileListingDictRequired, total=False):
 
 
 class FileDeclarationDict(TypedDict):
-    """A declaration of a file: a search result with its kind."""
+    """A declaration of a file, whose module is given once for all."""
 
     id: int
     name: str

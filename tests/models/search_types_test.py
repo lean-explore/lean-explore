@@ -150,7 +150,14 @@ class TestSearchSummaryResponse:
         data = response.model_dump(exclude_none=True)
         assert data == {
             "query": "add",
-            "results": [{"id": 1, "name": "Nat.add", "description": "Addition."}],
+            "results": [
+                {
+                    "id": 1,
+                    "name": "Nat.add",
+                    "module": "Init.Prelude",
+                    "description": "Addition.",
+                }
+            ],
             "count": 1,
             "processing_time_ms": 100,
         }

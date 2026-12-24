@@ -288,11 +288,11 @@ async def get_file_contents(
 ) -> FileContentsDict:
     """List the declarations of one file, in the order the file states them.
 
-    Returns concise entries like those of search (id, name, and a short
-    description), with the kind of each: theorem, def, instance, and so on.
-    Use it to see what is available on a subject or near a declaration found
-    by search, whose module is the path to give here. Fetch the code of
-    the entries you need with get_source_code.
+    Returns a concise entry for each: id, name, kind (theorem, def, instance,
+    and so on), and a short description. Use it to see what is available on a
+    subject. To see what else is in the file of a search result, pass the
+    module of that result as path. Fetch the code of the entries you need
+    with get_source_code.
 
     The index holds declarations only, so imports and comments between them
     are not shown.

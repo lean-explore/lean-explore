@@ -124,7 +124,12 @@ class FakeBackend:
 def backend() -> FakeBackend:
     """A fake backend holding two declarations."""
     return FakeBackend(
-        [make_result(1), make_result(2, docstring=None, informalization="No title.")]
+        [
+            make_result(1),
+            make_result(
+                2, module="Test.Other", docstring=None, informalization="No title."
+            ),
+        ]
     )
 
 
