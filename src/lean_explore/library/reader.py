@@ -27,6 +27,10 @@ MAX_PAGE_SIZE = 500
 MAX_DECLARATIONS = 50
 """The most declarations that can be asked for by id at once."""
 
+MAX_QUERY_LENGTH = 1000
+_MAX_ID = 2**63 - 1
+"""The largest number the database can hold."""
+
 
 def _check_page(limit: int, offset: int = 0) -> None:
     """Refuse a page that no answer can have."""
@@ -94,9 +98,11 @@ class LibraryReader:
             The packages that fit, best first.
 
         Raises:
-            ValueError: If the limit is out of range.
+            ValueError: If the limit is out of range or the query too long.
         """
         _check_page(limit)
+        if query and len(query) > MAX_QUERY_LENGTH:
+            raise ValueError("The query is too long.")
         found = match_packages(query or "", self.tree.packages())
         return PackageList(
             packages=[self._summary(entry) for entry in found[:limit]],
@@ -133,6 +139,11 @@ class LibraryReader:
         _check_page(limit, offset)
         tree = self.tree
         parts, package = tree.resolve(path)
+        if len(parts) == 1 and parts not in tree.folders:
+            # A library that is a single file: its package may have others.
+            owner = tree.package_of(parts[0])
+            if owner and owner.name == parts[0] and len(owner.libraries) > 1:
+                package = owner
         if package is not None:
             top = tree.folders[()]
             folders = [
@@ -153,7 +164,7 @@ class LibraryReader:
         file_start = max(offset - len(folders), 0)
         file_end = max(offset + limit - len(folders), 0)
         return FileListing(
-            path=show_path(parts),
+            path=package.name if package else show_path(parts),
             folders=[
                 FolderEntry(name=name, files=count)
                 for name, count in folders[offset : offset + limit]
@@ -242,6 +253,7 @@ class LibraryReader:
         wanted = list(dict.fromkeys(declaration_ids))
         if len(wanted) > MAX_DECLARATIONS:
             raise ValueError(f"Ask for at most {MAX_DECLARATIONS} ids at once.")
+        wanted = [number for number in wanted if 0 <= number <= _MAX_ID]
         with Session(self._engine) as session:
             return self._load(session, wanted)
 

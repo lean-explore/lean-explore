@@ -19,6 +19,7 @@ Path = tuple[str, ...]
 # A part Lean writes in « » may hold dots and slashes of its own.
 _PART_PATTERN = re.compile(r"«[^»]*»|[^./«]+|«[^./]*")
 _MAX_SUGGESTIONS = 5
+_MAX_PATH_LENGTH = 1000
 
 
 class PathNotFoundError(LookupError):
@@ -38,7 +39,6 @@ class Folder:
 
 def split_path(path: str) -> Path:
     """Split a path or a module name into its parts."""
-    path = path.strip().removesuffix(".lean")
     return tuple(part.strip() for part in _PART_PATTERN.findall(path) if part.strip())
 
 
@@ -113,8 +113,8 @@ class IndexTree:
         """Find what a path names.
 
         Args:
-            path: A path or module name, or the name of a package, alone or in
-                front of a path.
+            path: A path or module name, with or without '.lean', or the name
+                of a package, alone or in front of a path.
 
         Returns:
             The path of a folder or file and None; or, for the name of a
@@ -123,7 +123,16 @@ class IndexTree:
 
         Raises:
             PathNotFoundError: If the index holds nothing there.
+            ValueError: If the path is too long to be one.
         """
+        if len(path) > _MAX_PATH_LENGTH:
+            raise ValueError("The path is too long.")
+        # A module may itself end in a part named 'lean', so the path is tried
+        # as it is before the ending of a file name is taken off.
+        parts = split_path(path)
+        if parts and self._exists(parts):
+            return parts, None
+        path = path.strip().removesuffix(".lean")
         parts = split_path(path)
         if parts and self._exists(parts):
             return parts, None
@@ -135,13 +144,20 @@ class IndexTree:
         if package is None and "/" in path:
             first, _, remainder = path.strip().partition("/")
             package, rest = find_package(first, packages), split_path(remainder)
+            # 'Tau Ceti/Algebra' leaves out the library, which only a package
+            # with a single one allows.
+            if (
+                package
+                and len(package.libraries) == 1
+                and rest[:1] != package.libraries
+            ):
+                rest = (*package.libraries, *rest)
         if package is not None:
             if not rest and len(package.libraries) > 1:
                 return (), package
-            inside = [rest, *((library, *rest) for library in package.libraries)]
-            for candidate in inside:
-                if candidate and self._exists(candidate):
-                    return candidate, None
+            rest = rest or package.libraries
+            if rest[0] in package.libraries and self._exists(rest):
+                return rest, None
         same = self._ignoring_case(parts)
         if len(same) == 1:
             return same[0], None

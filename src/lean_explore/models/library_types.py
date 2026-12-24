@@ -59,8 +59,9 @@ class FileListing(BaseModel):
     """What sits directly in one folder."""
 
     path: str
-    """The path of the folder, e.g., 'Mathlib/Topology'. Empty when the
-    libraries of a package are listed: their names are whole paths."""
+    """The path of the folder, e.g., 'Mathlib/Topology', or the name of the
+    package whose libraries are listed. An entry's path is this, a slash, and
+    the name of the entry."""
 
     folders: list[FolderEntry]
     """The folders in it. Folders come before files in the listing."""

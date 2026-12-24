@@ -151,6 +151,7 @@ components:
       properties:
         path:
           type: string
+          description: The folder, or the package whose libraries are listed.
           example: "Mathlib/Topology"
         folders:
           type: array

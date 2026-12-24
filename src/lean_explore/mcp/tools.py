@@ -2,11 +2,13 @@
 
 import json
 import logging
-from typing import Annotated, Any, cast
+from collections.abc import Awaitable
+from typing import Annotated, Any, TypeVar, cast
 
 from mcp.server.fastmcp import Context as MCPContext
 from mcp.types import ToolAnnotations
 from pydantic import Field
+from sqlalchemy.exc import SQLAlchemyError
 
 from lean_explore.library.catalog import expand_package_names
 from lean_explore.mcp.app import AppContext, mcp_app
@@ -31,6 +33,8 @@ from lean_explore.models.search_types import (
 )
 
 logger = logging.getLogger(__name__)
+
+Answer = TypeVar("Answer")
 
 NO_CONFIDENT_MATCH = (
     "No confident match: these are only the closest results. Try rewording the "
@@ -77,6 +81,19 @@ def _get_backend(ctx: MCPContext) -> SearchBackend:
     return app_context.backend_service
 
 
+async def _read(answer: Awaitable[Answer]) -> Answer:
+    """Await a backend's answer, keeping database details from the client.
+
+    Other errors say what is wrong with the request, and FastMCP passes their
+    message on; that of a database error holds the statement and its values.
+    """
+    try:
+        return await answer
+    except SQLAlchemyError:
+        logger.exception("The index could not be read.")
+        raise RuntimeError("The index could not be read.") from None
+
+
 async def _fetch_field(
     ctx: MCPContext, tool_name: str, declaration_ids: list[int], field: str
 ) -> dict[str, Any]:
@@ -93,7 +110,7 @@ async def _fetch_field(
         that do not exist, if any.
     """
     logger.info("MCP tool '%s' called for %d ids", tool_name, len(declaration_ids))
-    found = await _get_backend(ctx).get_by_ids(declaration_ids)
+    found = await _read(_get_backend(ctx).get_by_ids(declaration_ids))
     response: dict[str, Any] = {
         "results": [
             {"id": result.id, "name": result.name, field: getattr(result, field)}
@@ -211,7 +228,7 @@ async def search_packages(
         repository, and how many files and declarations are indexed.
     """
     logger.info("MCP tool 'search_packages' called; input omitted.")
-    found = await _get_backend(ctx).search_packages(query=query, limit=limit)
+    found = await _read(_get_backend(ctx).search_packages(query=query, limit=limit))
     response = found.model_dump(exclude_none=True)
     if not found.packages:
         response["note"] = NO_PACKAGE
@@ -232,8 +249,9 @@ async def list_files(
 
     Shows one level at a time. Each folder comes with the number of files
     below it, and each file with the number of its declarations. To go
-    deeper, put the name of a folder after the path: "Mathlib/Topology", then
-    "Mathlib/Topology/Order". Read a file with get_file_contents.
+    deeper, put a slash and the name of an entry after the returned path:
+    "Mathlib/Topology", then "Mathlib/Topology/Order", or "Lean core", then
+    "Lean core/Init". Read a file with get_file_contents.
 
     Args:
         ctx: The MCP context, providing access to the backend service.
@@ -247,7 +265,9 @@ async def list_files(
         of entries, and next_offset when there are more.
     """
     logger.info("MCP tool 'list_files' called; input omitted.")
-    listing = await _get_backend(ctx).list_files(path=path, limit=limit, offset=offset)
+    listing = await _read(
+        _get_backend(ctx).list_files(path=path, limit=limit, offset=offset)
+    )
     return cast(FileListingDict, listing.model_dump(exclude_none=True))
 
 
@@ -286,8 +306,8 @@ async def get_file_contents(
         there are more.
     """
     logger.info("MCP tool 'get_file_contents' called; input omitted.")
-    contents = await _get_backend(ctx).get_file_contents(
-        path=path, limit=limit, offset=offset
+    contents = await _read(
+        _get_backend(ctx).get_file_contents(path=path, limit=limit, offset=offset)
     )
     return cast(FileContentsDict, contents.model_dump(exclude_none=True))
 

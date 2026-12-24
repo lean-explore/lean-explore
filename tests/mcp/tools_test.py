@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 from tests.mcp.conftest import FakeBackend, connect, make_result
 
@@ -314,6 +315,21 @@ class TestBackendFailures:
 
             assert result.isError
             assert "index unavailable" in result.content[0].text
+
+
+async def test_database_errors_do_not_show_the_statement(backend: FakeBackend):
+    """What the index is asked, and with which values, stays on the server."""
+
+    async def fail(_ids):
+        raise OperationalError("SELECT secret", {"id": 1}, Exception("no such table"))
+
+    backend.get_by_ids = fail
+    async with connect(backend) as client:
+        result = await client.call_tool("get_module", {"declaration_ids": [1]})
+
+    assert result.isError
+    assert "could not be read" in result.content[0].text
+    assert "secret" not in result.content[0].text
 
 
 async def test_hosted_feedback_token_survives_tool_serialization(backend, monkeypatch):

@@ -44,7 +44,7 @@ def test_starting_line(link, line):
     ("path", "parts"),
     [
         ("Arxiv.«0911.2077».A", ("Arxiv", "«0911.2077»", "A")),
-        ("Arxiv/«0911.2077»/A.lean", ("Arxiv", "«0911.2077»", "A")),
+        ("Arxiv/«0911.2077»/A", ("Arxiv", "«0911.2077»", "A")),
         ("Arxiv.0911.2077", ("Arxiv", "0911", "2077")),
         ("A.«unclosed", ("A", "«unclosed")),
     ],

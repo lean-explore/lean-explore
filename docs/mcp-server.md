@@ -215,7 +215,9 @@ library that has no entry there is listed as a package of its own.
 }
 ```
 
-A package whose files are in several libraries lists those first. When a
+The path of an entry is `path`, a slash, and its name. A package whose files
+are in several libraries lists those first, with the name of the package as
+`path`: `Lean core`, then `Lean core/Init`. When a
 package has the name of one of its libraries, as VCVio does, that library is
 listed and `note` names the others. A path that does not exist is an error
 that suggests the closest ones.

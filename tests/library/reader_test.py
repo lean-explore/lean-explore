@@ -3,6 +3,7 @@
 import pytest
 
 from lean_explore.library import LibraryReader, PathNotFoundError
+from lean_explore.library.paths import IndexTree
 
 
 def _names(entries) -> list[str]:
@@ -81,7 +82,7 @@ class TestListFiles:
         """A package without a folder of its own name shows its libraries."""
         listing = reader.list_files(path)
 
-        assert listing.path == ""
+        assert listing.path == "Lean core"
         assert _names(listing.folders) == ["Init", "Std"]
         assert "Lean core" in listing.note
 
@@ -90,6 +91,7 @@ class TestListFiles:
         listing = reader.list_files("Riemann Hypothesis")
 
         assert _names(listing.folders) == ["Lib"] and _names(listing.files) == ["Main"]
+        assert reader.get_file_contents(f"{listing.path}/Main").module == "Main"
 
     def test_a_package_named_as_its_library_mentions_the_others(self, reader):
         """VCVio lists that library, and says which others it has."""
@@ -102,6 +104,20 @@ class TestListFiles:
     def test_a_path_may_start_with_a_package(self, reader: LibraryReader, path: str):
         """The name of the package is dropped."""
         assert reader.list_files(path).path == path.split("/")[1]
+
+    def test_a_package_does_not_reach_outside_itself(self, reader: LibraryReader):
+        """Neither another package nor a library that was not named is read."""
+        for path in ("Lean core/Mathlib/Topology", "VCVio/Basic", "Lean core/HashMap"):
+            with pytest.raises(PathNotFoundError):
+                reader.list_files(path)
+
+    def test_the_library_of_a_package_with_one_may_be_left_out(self):
+        """The name of the package stands for its library."""
+        tree = IndexTree([("TauCeti.Algebra.Basic", 1)])
+
+        for path in ("Tau Ceti/Algebra", "Tau Ceti/TauCeti/Algebra", "TauCeti.Algebra"):
+            assert tree.resolve(path) == (("TauCeti", "Algebra"), None)
+        assert tree.resolve("Tau Ceti") == (("TauCeti",), None)
 
     def test_pages_run_from_folders_into_files(self, reader: LibraryReader):
         """Following next_offset visits every entry once."""
@@ -137,6 +153,30 @@ class TestListFiles:
         """Listing a file says which tool reads it."""
         with pytest.raises(PathNotFoundError, match="get_file_contents"):
             reader.list_files("Mathlib/Topology/Basic.lean")
+
+    def test_a_package_named_as_a_single_file_lists_its_libraries(self, reader):
+        """A file VCVio does not hide the package's other libraries."""
+        reader._tree = IndexTree([("VCVio", 2), ("HashSig.Basic", 1)])
+
+        listing = reader.list_files("VCVio")
+
+        assert _names(listing.folders) == ["HashSig"]
+        assert _names(listing.files) == ["VCVio"]
+
+    def test_a_module_may_end_in_a_part_named_lean(self):
+        """The ending of a file name is taken off only when it must be."""
+        tree = IndexTree([("A.lean", 1), ("A", 1), ("B", 1)])
+
+        assert tree.modules == {("A", "lean"): "A.lean", ("A",): "A", ("B",): "B"}
+        assert tree.resolve("A.lean")[0] == ("A", "lean")
+        assert tree.resolve("B.lean")[0] == ("B",)
+
+    def test_an_endless_path_is_refused(self, reader: LibraryReader):
+        """Looking for similar paths takes time in proportion to the length."""
+        with pytest.raises(ValueError, match="too long"):
+            reader.list_files("a" * 1001)
+        with pytest.raises(ValueError, match="too long"):
+            reader.search_packages("a" * 1001)
 
     def test_offset_is_checked(self, reader: LibraryReader):
         """An offset cannot be negative."""
@@ -181,7 +221,7 @@ class TestGetByIds:
 
     def test_order_repeats_and_unknown_ids(self, reader: LibraryReader):
         """Results follow the request, once each, without unknown ids."""
-        found = reader.get_by_ids([4, 999, 1, 4])
+        found = reader.get_by_ids([4, 999, 1, 4, 2**63, -1])
 
         assert _names(found) == ["Comp", "IsOpen"]
         assert found[0].source_text == "lemma Comp"
