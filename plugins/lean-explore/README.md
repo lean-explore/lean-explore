@@ -3,7 +3,7 @@
 Find and read Lean 4 theorems and definitions in Mathlib, Lean core, and other
 packages from your AI assistant. The plugin connects to LeanExplore's hosted
 MCP server, `https://www.leanexplore.com/mcp`, and adds a skill that teaches
-the assistant how to use it. There is no account, API key, or download.
+the assistant how to use it. It needs no account, API key, or local search index.
 
 ## Install
 

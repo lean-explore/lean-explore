@@ -71,3 +71,9 @@ async def test_the_skill_and_readme_name_only_real_tools():
         text = path.read_text(encoding="utf-8")
         mentioned = set(re.findall(r"`((?:search|get|list)_\w+)`", text))
         assert mentioned and mentioned <= names, path
+
+
+@pytest.mark.parametrize("name", ["plugin.json", "mcp.json"])
+def test_the_shared_format_is_one_that_codex_reads(name: str):
+    """Codex 0.179 refuses to install a plugin that declares version 1.1.0."""
+    assert "/schemas/1.0.0/" in _read(PLUGIN / name)["$schema"]
