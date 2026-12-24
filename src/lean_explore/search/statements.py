@@ -14,8 +14,8 @@ _TOKEN = re.compile(
     (?P<comment>/-)
     | (?P<skip>--[^\n]*                              # line comment
         | (?<!\w)r(?P<hashes>\#*)".*?(?:"(?P=hashes)|\Z)  # raw string
-        | "(?:\\.|[^"\\])*(?:"|\Z)                   # string
-        | (?<![\w'])'(?:\\.|[^'\\])'                 # character, not a prime
+        | "(?:\\.|[^"\\])*(?:"|\\?\Z)                 # string
+        | (?<![\w'!?])'(?:\\.|[^'\\])'                 # character, not a prime
         | «[^»]*(?:»|\Z))                            # quoted name
     | (?P<attribute>@\[)
     | (?P<open>[(\[{⟨⦃])

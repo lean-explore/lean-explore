@@ -20,6 +20,8 @@ from lean_explore.search.statements import statement_text
         'theorem a : r#"a" := b"# = r"\\"',
         'theorem a : r#""--"# = b',
         "theorem a (h : let c := f' ')'; let d := c; c = d) : True",
+        "theorem a (h : let c := f!' ')'; let d := c; c = d) : True",
+        "theorem a (h : let c := f?' ')'; let d := c; c = d) : True",
         "theorem a ⦃h : let T := True; T⦄ : True",
         "theorem a : f ⟨x := 1⟩ {y := 2} [z := 3]",
     ],
@@ -39,6 +41,7 @@ def test_statement_ends_at_the_body(statement):
         ("@[to_dual (attr := simps!)\n/-- cut short", None),
         ("/-- never closed, x := 1", None),
         ('theorem a : f "cut := short', None),
+        ('theorem a : f "cut := short\\', None),
         ("theorem «cut := short", None),
         ("structure S where\n  a : Nat", None),
         ("def broken (x : Nat := 0 : Nat", "def broken (x : Nat"),
@@ -54,7 +57,10 @@ def test_source_without_a_clear_body(source, statement):
     assert statement_text(source) == (source if statement is None else statement)
 
 
-def test_many_quotes_are_scanned_in_linear_time():
+@pytest.mark.parametrize(
+    ("start", "end"), [('r#"', "#).length = 0"), ('"', ":= cut\\")]
+)
+def test_many_quotes_are_scanned_in_linear_time(start, end):
     """Escaped quotes do not make the scanner start over at each of them."""
-    source = 'axiom a : (r#"' + '\\"' * 200_000 + "#).length = 0"
+    source = f"axiom a : ({start}" + '\\"' * 200_000 + end
     assert statement_text(source) == source
