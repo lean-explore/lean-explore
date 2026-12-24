@@ -18,6 +18,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -83,6 +84,19 @@ def view_text(
     raise ValueError(f"Unknown embedding view {view!r}; choose one of {VIEWS}")
 
 
+@dataclass(frozen=True)
+class KnownVectors:
+    """Vectors of an earlier view that hold for some of the texts of a new one.
+
+    Attributes:
+        vectors: The earlier view's vectors.
+        rows: For each new text, its row in ``vectors``, or -1 if it has none.
+    """
+
+    vectors: np.ndarray
+    rows: np.ndarray
+
+
 def build_embedding_view(
     texts: Sequence[str],
     encode: Callable[[list[str]], np.ndarray],
@@ -93,6 +107,7 @@ def build_embedding_view(
     max_length: int,
     fingerprint: str,
     batch: int = 4096,
+    known: KnownVectors | None = None,
 ) -> None:
     """Embed the view texts and publish them as the view at ``output``.
 
@@ -108,9 +123,16 @@ def build_embedding_view(
         max_length: Token limit the texts were embedded with.
         fingerprint: declarations_fingerprint of the declarations.
         batch: Texts handed to ``encode`` at a time.
+        known: Vectors made before with the same model and token limit, which
+            are copied; only the other texts are embedded.
     """
     order = np.argsort([-len(text) for text in texts], kind="stable")
     vectors: np.ndarray | None = None
+    if known is not None:
+        copied = np.flatnonzero(known.rows >= 0)
+        vectors = np.zeros((len(texts), known.vectors.shape[1]), dtype=np.float16)
+        vectors[copied] = known.vectors[known.rows[copied]]
+        order = order[known.rows[order] < 0]
     for start in range(0, len(order), batch):
         chunk = order[start : start + batch]
         rows = np.asarray(encode([texts[i] for i in chunk]), dtype=np.float32)

@@ -4,14 +4,22 @@ Part of the index step (see lean_explore.extract.index, which re-exports
 ``build_embedding_view``).
 """
 
+import hashlib
 import logging
+from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+import numpy as np
+from sqlalchemy import create_engine, select
+from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import Session
 
 from lean_explore.models import Declaration
+
+if TYPE_CHECKING:
+    from lean_explore.search.embedding_view import KnownVectors
 
 logger = logging.getLogger("lean_explore.extract.index")
 
@@ -24,11 +32,8 @@ EMBEDDING_VIEW_NAME_ENV = "LEAN_EXPLORE_EMBEDDING_VIEW_NAME"
 EMBEDDING_VIEW_MAX_LENGTH = 512
 
 
-def _fingerprinted_rows(engine: AsyncEngine) -> list:
+def _fingerprinted_rows(sync_engine: Engine) -> list[Any]:
     """Every declaration's fingerprinted columns, in id order."""
-    from lean_explore.extract.index import _create_sync_engine
-
-    sync_engine = _create_sync_engine(engine)
     try:
         with Session(sync_engine) as session:
             return list(
@@ -48,8 +53,82 @@ def _fingerprinted_rows(engine: AsyncEngine) -> list:
         sync_engine.dispose()
 
 
+def _fingerprint(rows: Sequence[Any]) -> str:
+    """Return the fingerprint that a view of these declarations records."""
+    from lean_explore.search.text_index import declarations_fingerprint
+
+    return declarations_fingerprint((row[0], row[1] or "", *row[2:]) for row in rows)
+
+
+def _view_texts(rows: Sequence[Any], view: str) -> list[str]:
+    """Return the text of each declaration in a view."""
+    from lean_explore.search.embedding_view import view_text
+
+    return [
+        view_text(view, row.name or "", row.source_text, row.informalization)
+        for row in rows
+    ]
+
+
+def _digest(text: str) -> bytes:
+    return hashlib.blake2b(
+        text.encode("utf-8", "surrogatepass"), digest_size=16
+    ).digest()
+
+
+def _known_vectors(
+    texts: Sequence[str], model_name: str, view: str, earlier: Path
+) -> "KnownVectors | None":
+    """Find the texts that an earlier version's view already embedded.
+
+    Args:
+        texts: The texts of the new view.
+        model_name: The new view's embedding model.
+        view: The new view's name.
+        earlier: Directory of the earlier version, with its database and view.
+
+    Returns:
+        The vectors that can be copied, or None if the earlier view is missing,
+        was made in another way or is not that of the database beside it.
+    """
+    from lean_explore.search.embedding_view import (
+        EMBEDDING_VIEW_DIRNAME,
+        EmbeddingView,
+        KnownVectors,
+    )
+
+    database = earlier / "lean_explore.db"
+    try:
+        made = EmbeddingView(earlier / EMBEDDING_VIEW_DIRNAME)
+    except (OSError, ValueError, KeyError) as error:
+        logger.warning("Embedding the whole view: %s", error)
+        return None
+    if (made.model, made.view, made.max_length) != (
+        model_name,
+        view,
+        EMBEDDING_VIEW_MAX_LENGTH,
+    ):
+        logger.info("Embedding the whole view: the earlier one was made otherwise")
+        return None
+    rows = _fingerprinted_rows(
+        create_engine(f"sqlite:///file:{database}?mode=ro&uri=true")
+    )
+    if len(rows) != len(made) or _fingerprint(rows) != made.fingerprint:
+        logger.warning("Embedding the whole view: the earlier one is out of date")
+        return None
+    row_of = {_digest(text): row for row, text in enumerate(_view_texts(rows, view))}
+    found = np.array([row_of.get(_digest(text), -1) for text in texts], dtype=np.int64)
+    logger.info("Reusing %d of %d view vectors", np.sum(found >= 0), len(texts))
+    return KnownVectors(made.vectors, found)
+
+
 def _embed_view(
-    texts: list[str], model_name: str, view: str, fingerprint: str, directory: Path
+    texts: list[str],
+    model_name: str,
+    view: str,
+    fingerprint: str,
+    directory: Path,
+    known: "KnownVectors | None",
 ) -> None:
     """Embed the view texts in half precision and publish the view."""
     from lean_explore.search.embedding_view import (
@@ -70,6 +149,7 @@ def _embed_view(
         view=view,
         max_length=EMBEDDING_VIEW_MAX_LENGTH,
         fingerprint=fingerprint,
+        known=known,
     )
 
 
@@ -78,6 +158,7 @@ async def build_embedding_view(
     output_directory: Path | None = None,
     model_name: str | None = None,
     view: str | None = None,
+    earlier: Path | None = None,
 ) -> bool:
     """Build the optional additional embedding view the tree ranker can read.
 
@@ -93,38 +174,35 @@ async def build_embedding_view(
         model_name: Embedding model. Defaults to the environment variable.
         view: "combined" or "formal". Defaults to the environment variable,
             then "combined".
+        earlier: Directory of an earlier version. The vectors of its view are
+            reused for the declarations whose text is the same.
 
     Returns:
         Whether a view was built.
     """
     import os
 
-    from lean_explore.search.embedding_view import (
-        EMBEDDING_VIEW_DIRNAME,
-        view_text,
-    )
-    from lean_explore.search.text_index import declarations_fingerprint
+    from lean_explore.search.embedding_view import EMBEDDING_VIEW_DIRNAME
 
     model_name = model_name or os.getenv(EMBEDDING_VIEW_MODEL_ENV)
     if not model_name:
         return False
     view = view or os.getenv(EMBEDDING_VIEW_NAME_ENV) or "combined"
-    from lean_explore.extract.index import _resolve_output_directory
+    from lean_explore.extract.index import (
+        _create_sync_engine,
+        _resolve_output_directory,
+    )
 
     output_directory = _resolve_output_directory(output_directory)
-    rows = _fingerprinted_rows(engine)
+    rows = _fingerprinted_rows(_create_sync_engine(engine))
     if not rows:
         logger.warning("No declarations found for the embedding view")
         return False
-    fingerprint = declarations_fingerprint(
-        (row[0], row[1] or "", *row[2:]) for row in rows
-    )
-    texts = [
-        view_text(view, row.name or "", row.source_text, row.informalization)
-        for row in rows
-    ]
+    fingerprint = _fingerprint(rows)
+    texts = _view_texts(rows, view)
+    known = _known_vectors(texts, model_name, view, earlier) if earlier else None
     directory = output_directory / EMBEDDING_VIEW_DIRNAME
-    _embed_view(texts, model_name, view, fingerprint, directory)
+    _embed_view(texts, model_name, view, fingerprint, directory, known)
     logger.info(
         "Saved the %s embedding view of %s to %s",
         view,
