@@ -38,6 +38,9 @@ class SearchResultSummary(BaseModel):
     name: str
     """Fully qualified Lean name (e.g., 'Nat.add')."""
 
+    module: str
+    """The module to import, which is also the path of its file."""
+
     description: str | None
     """Short description extracted from the informalization bold header."""
 

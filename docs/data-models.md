@@ -62,6 +62,7 @@ enough to let a caller decide which ids to drill into.
 |---|---|---|
 | `id` | `int` | Declaration id (feed into per-field getters). |
 | `name` | `str` | Fully qualified Lean name. |
+| `module` | `str` | Module to import, which is also the path of its file. |
 | `description` | `str \| None` | The bold header extracted from the informalization. |
 
 ## `SearchSummaryResponse`

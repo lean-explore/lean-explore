@@ -119,11 +119,11 @@ Any client that accepts a command + args will work. Point it at the
 
 ## The tools
 
-The server registers ten tools:
+The server registers nine tools:
 
 - `search` finds declarations.
 - `search_packages`, `list_files`, and `get_file_contents` browse the index.
-- Six per-field getters return the details of declarations by id.
+- Five per-field getters return the details of declarations by id.
 
 `search` and `get_file_contents` return ids with one-line descriptions. Passing
 only the ids that matter to the getters keeps token usage low.
@@ -134,8 +134,8 @@ external systems.
 
 ### `search`: find declarations
 
-Returns only `id`, `name`, and a short description per hit. Use this first,
-then fetch details for the handful of entries you care about.
+Returns only `id`, `name`, `module`, and a short description per hit. Use this
+first, then fetch details for the handful of entries you care about.
 
 **Parameters**
 
@@ -152,7 +152,7 @@ then fetch details for the handful of entries you care about.
 {
   "query": "prime number divisibility",
   "results": [
-    {"id": 12345, "name": "Nat.Prime.dvd_mul", "description": "Divisibility of a product by a prime"}
+    {"id": 12345, "name": "Nat.Prime.dvd_mul", "module": "Mathlib.Data.Nat.Prime.Basic", "description": "Divisibility of a product by a prime"}
   ],
   "count": 1
 }
@@ -231,13 +231,14 @@ that suggests the closest ones.
 | `offset` | int | `0` | Declarations to skip; use `next_offset` of the last answer. |
 
 Returns `path`, `module`, `total`, `next_offset` if there are more, and
-`results`: the entries that `search` returns, in the order of the file, each
-with its `kind` (`theorem`, `def`, `instance`, and so on). The index holds only
-declarations, so imports and comments between them are not shown.
+`results` in the order of the file. Each has an `id`, `name`, `kind`
+(`theorem`, `def`, `instance`, and so on), and `description`; the `module`
+beside them is that of them all. The index holds only declarations, so imports
+and comments between them are not shown.
 
 ### Per-field getters
 
-All six take `declaration_ids`, a list of 1 to 20 ids from `search` or
+All five take `declaration_ids`, a list of 1 to 20 ids from `search` or
 `get_file_contents`. They return `results`, in the order asked for, and
 `not_found` with the ids that do not exist, if any.
 
@@ -247,7 +248,6 @@ All six take `declaration_ids`, a list of 1 to 20 ids from `search` or
 | `get_source_link` | `{id, name, source_link}`: GitHub URL to the source. |
 | `get_docstring` | `{id, name, docstring}`: the doc comment (may be null). |
 | `get_description` | `{id, name, informalization}`: AI-generated natural-language description. |
-| `get_module` | `{id, name, module}`: module path (e.g., `Mathlib.Data.List.Basic`). |
 | `get_dependencies` | `{id, name, dependencies}`: names of the declarations this depends on. |
 
 ## Recommended agent workflow

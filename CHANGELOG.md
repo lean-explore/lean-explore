@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The MCP `search_summary` tool is now called `search`. Its `packages`
   argument also accepts the names of packages, e.g. "Lean core", and it no
   longer returns `processing_time_ms`.
+- Results of the MCP `search` tool include the `module` of each declaration,
+  and the `get_module` tool is gone.
 - The per-field MCP tools take `declaration_ids`, a list of up to 20 ids, in
   place of `declaration_id`, and return `results` and `not_found`.
   `get_dependencies` returns a list of names instead of a JSON string.
