@@ -54,6 +54,7 @@ class TestSearchResultSummary:
         summary = SearchResultSummary(
             id=1,
             name="Nat.add",
+            module="Init.Prelude",
             description="Addition of Natural Numbers.",
         )
         assert summary.id == 1
@@ -65,6 +66,7 @@ class TestSearchResultSummary:
         summary = SearchResultSummary(
             id=42,
             name="List.map",
+            module="Init.Prelude",
             description=None,
         )
         assert summary.id == 42
@@ -76,16 +78,24 @@ class TestSearchResultSummary:
         summary = SearchResultSummary(
             id=1,
             name="Nat.add",
+            module="Init.Prelude",
             description="Addition.",
         )
         data = summary.model_dump()
-        assert data == {"id": 1, "name": "Nat.add", "description": "Addition."}
+        assert data == {
+            "id": 1,
+            "name": "Nat.add",
+            "module": "Init.Prelude",
+            "description": "Addition.",
+        }
 
     def test_model_dump_excludes_none(self):
         """Test that model_dump with exclude_none omits None fields."""
-        summary = SearchResultSummary(id=1, name="Nat.add", description=None)
+        summary = SearchResultSummary(
+            id=1, name="Nat.add", module="Init.Prelude", description=None
+        )
         data = summary.model_dump(exclude_none=True)
-        assert data == {"id": 1, "name": "Nat.add"}
+        assert data == {"id": 1, "name": "Nat.add", "module": "Init.Prelude"}
 
 
 class TestSearchSummaryResponse:
@@ -94,8 +104,15 @@ class TestSearchSummaryResponse:
     def test_create_response(self):
         """Test creating a summary response with results."""
         results = [
-            SearchResultSummary(id=1, name="Nat.add", description="Addition."),
-            SearchResultSummary(id=2, name="Nat.mul", description="Multiplication."),
+            SearchResultSummary(
+                id=1, name="Nat.add", module="Init.Prelude", description="Addition."
+            ),
+            SearchResultSummary(
+                id=2,
+                name="Nat.mul",
+                module="Init.Prelude",
+                description="Multiplication.",
+            ),
         ]
         response = SearchSummaryResponse(
             query="natural number",
@@ -120,7 +137,9 @@ class TestSearchSummaryResponse:
     def test_model_dump(self):
         """Test serialization of full response."""
         results = [
-            SearchResultSummary(id=1, name="Nat.add", description="Addition."),
+            SearchResultSummary(
+                id=1, name="Nat.add", module="Init.Prelude", description="Addition."
+            ),
         ]
         response = SearchSummaryResponse(
             query="add",

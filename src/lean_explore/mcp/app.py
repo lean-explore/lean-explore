@@ -28,13 +28,13 @@ SERVER_INSTRUCTIONS = (
     "   - search_packages: packages by name or topic\n"
     "   - list_files: the folders and files in a package or folder\n"
     "   - get_file_contents: the declarations of one file, in order\n\n"
-    "search and get_file_contents return ids with one-line descriptions. Pass "
+    "search and get_file_contents return ids with one-line descriptions, and "
+    "the module to import. Pass "
     "the ids you need, several at once, to the per-field tools:\n"
     "   - get_source_code: Lean source code\n"
     "   - get_source_link: GitHub link to source\n"
     "   - get_docstring: documentation string\n"
     "   - get_description: natural language description\n"
-    "   - get_module: module path in the package\n"
     "   - get_dependencies: declarations this depends on"
 )
 

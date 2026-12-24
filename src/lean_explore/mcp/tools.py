@@ -20,7 +20,6 @@ from lean_explore.mcp.schemas import (
     DocstringResultDict,
     FileContentsDict,
     FileListingDict,
-    ModuleResultDict,
     PackageListDict,
     SearchSummaryResponseDict,
     SourceCodeResultDict,
@@ -137,11 +136,13 @@ async def search(
 ) -> SearchSummaryResponseDict:
     """Search Lean 4 declarations and return concise results. Start here.
 
-    Returns only id, name, and a short natural language description for each
-    hit, keeping token usage low. After reviewing these summaries, pass the
-    ids you need details on, several at once, to the per-field tools
-    (get_source_code, get_docstring, get_description, get_module,
-    get_dependencies, get_source_link).
+    Returns only id, name, module, and a short natural language description
+    for each hit, keeping token usage low. The module is what to import, and
+    get_file_contents lists what else is in it. After reviewing these
+    summaries, pass the ids you need details on, several at once, to the
+    per-field tools
+    (get_source_code, get_docstring, get_description, get_dependencies,
+    get_source_link).
 
     Accepts two kinds of queries:
       - By name: a full or partial Lean declaration name, e.g., "List.map",
@@ -168,7 +169,8 @@ async def search(
             e.g., to look for related declarations. Defaults to False.
 
     Returns:
-        A dictionary containing slim search results with id, name, and description.
+        A dictionary containing slim search results with id, name, module, and
+        description.
     """
     logger.info("MCP search tool called; input omitted.")
     response = await _read(
@@ -187,6 +189,7 @@ async def search(
             SearchResultSummary(
                 id=result.id,
                 name=result.name,
+                module=result.module,
                 description=extract_bold_description(result.informalization),
             )
             for result in selected.results
@@ -285,10 +288,10 @@ async def get_file_contents(
 ) -> FileContentsDict:
     """List the declarations of one file, in the order the file states them.
 
-    Returns the same concise entries as search (id, name, and a short
+    Returns concise entries like those of search (id, name, and a short
     description), with the kind of each: theorem, def, instance, and so on.
     Use it to see what is available on a subject or near a declaration found
-    by search; get_module gives the file of a declaration. Fetch the code of
+    by search, whose module is the path to give here. Fetch the code of
     the entries you need with get_source_code.
 
     The index holds declarations only, so imports and comments between them
@@ -413,31 +416,6 @@ async def get_description(
         ctx, "get_description", declaration_ids, "informalization"
     )
     return cast(DescriptionResultDict, result)
-
-
-@mcp_app.tool(
-    title="Get declaration modules",
-    annotations=READ_ONLY_TOOL_ANNOTATIONS,
-)
-async def get_module(
-    ctx: MCPContext,
-    declaration_ids: DeclarationIds,
-) -> ModuleResultDict:
-    """Retrieve the modules that one or more declarations are in.
-
-    Returns the module to import (e.g., 'Mathlib.Data.List.Basic'), which is
-    also the path that get_file_contents reads.
-
-    Args:
-        ctx: The MCP context, providing access to the backend service.
-        declaration_ids: Ids from search or get_file_contents, up to 20.
-
-    Returns:
-        A dictionary with results, each an id, name, and module,
-        and not_found, the ids that do not exist, if any.
-    """
-    result = await _fetch_field(ctx, "get_module", declaration_ids, "module")
-    return cast(ModuleResultDict, result)
 
 
 @mcp_app.tool(

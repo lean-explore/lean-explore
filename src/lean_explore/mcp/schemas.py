@@ -16,6 +16,7 @@ class SearchResultSummaryDict(TypedDict, total=False):
 
     id: int
     name: str
+    module: str
     description: str | None
 
 
@@ -140,14 +141,6 @@ class DescriptionDict(TypedDict):
     informalization: str | None
 
 
-class ModuleDict(TypedDict):
-    """A declaration's id, name, and module path."""
-
-    id: int
-    name: str
-    module: str
-
-
 class DependenciesDict(TypedDict):
     """A declaration's id and name, and the names of its dependencies."""
 
@@ -184,12 +177,6 @@ class DescriptionResultDict(_FieldResultDict):
     """The descriptions of the declarations asked for."""
 
     results: list[DescriptionDict]
-
-
-class ModuleResultDict(_FieldResultDict):
-    """The modules of the declarations asked for."""
-
-    results: list[ModuleDict]
 
 
 class DependenciesResultDict(_FieldResultDict):

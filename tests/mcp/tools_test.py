@@ -12,7 +12,6 @@ FIELD_TOOLS = {
     "get_source_link": "source_link",
     "get_docstring": "docstring",
     "get_description": "informalization",
-    "get_module": "module",
     "get_dependencies": "dependencies",
 }
 
@@ -88,7 +87,7 @@ class TestSearchTool:
             ]
 
     async def test_returns_slim_results(self, backend: FakeBackend):
-        """Results carry only id, name, and the bold description."""
+        """Results carry only id, name, module, and the bold description."""
         async with connect(backend) as client:
             result = await client.call_tool("search", {"query": "q"})
 
@@ -100,8 +99,13 @@ class TestSearchTool:
                 "note": None,
                 "feedback_token": None,
                 "results": [
-                    {"id": 1, "name": "Test.decl1", "description": "Test Title."},
-                    {"id": 2, "name": "Test.decl2"},
+                    {
+                        "id": 1,
+                        "name": "Test.decl1",
+                        "module": "Test.Module",
+                        "description": "Test Title.",
+                    },
+                    {"id": 2, "name": "Test.decl2", "module": "Test.Module"},
                 ],
             }
 
@@ -295,7 +299,7 @@ class TestFieldTools:
     async def test_number_of_ids_is_limited(self, backend: FakeBackend, ids):
         """A call names at least one id and at most twenty."""
         async with connect(backend) as client:
-            result = await client.call_tool("get_module", {"declaration_ids": ids})
+            result = await client.call_tool("get_docstring", {"declaration_ids": ids})
 
             assert result.isError
 
@@ -324,7 +328,7 @@ class TestBackendFailures:
         ("search_packages", "search_packages", {}),
         ("list_files", "list_files", {"path": "Test"}),
         ("get_file_contents", "get_file_contents", {"path": "Test"}),
-        ("get_module", "get_by_ids", {"declaration_ids": [1]}),
+        ("get_docstring", "get_by_ids", {"declaration_ids": [1]}),
     ],
 )
 async def test_database_errors_do_not_show_the_statement(
