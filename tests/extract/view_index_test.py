@@ -82,7 +82,9 @@ async def test_nothing_changed(tmp_path, embedded):
     np.testing.assert_array_equal(new, old)
 
 
-@pytest.mark.parametrize("problem", ["missing", "model", "view", "length", "database"])
+@pytest.mark.parametrize(
+    "problem", ["missing", "model", "view", "text", "length", "database"]
+)
 async def test_unusable_view_is_not_reused(tmp_path, embedded, problem):
     """A view made otherwise, or not from the database beside it, is ignored."""
     await _build(tmp_path / "old", _rows(BEFORE))
@@ -90,6 +92,7 @@ async def test_unusable_view_is_not_reused(tmp_path, embedded, problem):
     changes = {
         "model": {"model": "another/model"},
         "view": {"view": "formal"},
+        "text": {"text_version": None},
         "length": {"max_length": 64},
         "database": {"declarations_fingerprint": "of another database"},
     }

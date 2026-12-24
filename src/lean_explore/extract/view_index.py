@@ -93,6 +93,7 @@ def _known_vectors(
     """
     from lean_explore.search.embedding_view import (
         EMBEDDING_VIEW_DIRNAME,
+        VIEW_TEXT_VERSION,
         EmbeddingView,
         KnownVectors,
     )
@@ -103,11 +104,9 @@ def _known_vectors(
     except (OSError, ValueError, KeyError) as error:
         logger.warning("Embedding the whole view: %s", error)
         return None
-    if (made.model, made.view, made.max_length) != (
-        model_name,
-        view,
-        EMBEDDING_VIEW_MAX_LENGTH,
-    ):
+    made_with = (made.model, made.view, made.max_length, made.text_version)
+    wanted = (model_name, view, EMBEDDING_VIEW_MAX_LENGTH, VIEW_TEXT_VERSION)
+    if made_with != wanted:
         logger.info("Embedding the whole view: the earlier one was made otherwise")
         return None
     rows = _fingerprinted_rows(

@@ -31,6 +31,13 @@ EMBEDDING_VIEW_DIRNAME = "embedding_view"
 """Directory of the view, beside the FAISS index, unless configured."""
 
 VIEW_FORMAT = 1
+VIEW_TEXT_VERSION = 2
+"""Raise this when ``view_text`` gives another text for some declaration.
+
+Vectors of an earlier view are reused only if it has the same version. Version 1,
+which views do not record, ended a statement at the first ``:=`` anywhere.
+"""
+
 VIEW_FILES = ("meta.json", "vectors.npy")
 STATEMENT_LIMIT = 1200
 """Characters of the statement kept in a view text."""
@@ -148,6 +155,7 @@ def build_embedding_view(
         "format": VIEW_FORMAT,
         "model": model,
         "view": view,
+        "text_version": VIEW_TEXT_VERSION,
         "max_length": max_length,
         "count": len(texts),
         "dimension": int(vectors.shape[1]),
@@ -196,6 +204,7 @@ class EmbeddingView:
             )
         self.model: str = meta["model"]
         self.view: str = meta["view"]
+        self.text_version: int = int(meta.get("text_version") or 1)
         self.max_length: int = int(meta.get("max_length") or 512)
         self.fingerprint: str | None = meta.get("declarations_fingerprint")
         self.vectors = vectors
