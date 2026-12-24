@@ -119,16 +119,20 @@ Any client that accepts a command + args will work. Point it at the
 
 ## The tools
 
-The server registers seven tools: `search_summary` and six per-field getters.
-IDs returned from `search_summary` can be passed to the
-per-field getters to fetch exactly the field you need, which keeps token usage
-low.
+The server registers ten tools:
+
+- `search` finds declarations.
+- `search_packages`, `list_files`, and `get_file_contents` browse the index.
+- Six per-field getters return the details of declarations by id.
+
+`search` and `get_file_contents` return ids with one-line descriptions. Passing
+only the ids that matter to the getters keeps token usage low.
 
 All tools are annotated as read-only, non-destructive, and idempotent. They
 operate only on LeanExplore's indexed corpus and cannot modify Lean packages or
 external systems.
 
-### `search_summary`: the preferred starting point
+### `search`: find declarations
 
 Returns only `id`, `name`, and a short description per hit. Use this first,
 then fetch details for the handful of entries you care about.
@@ -139,7 +143,7 @@ then fetch details for the handful of entries you care about.
 |---|---|---|---|
 | `query` | string | *required* | Declaration name or natural-language text. |
 | `limit` | int | `10` | Maximum results to return. |
-| `packages` | list of strings | `null` | Filter by package name (e.g., `["Mathlib", "Std"]`). |
+| `packages` | list of strings | `null` | Filter by the names `search_packages` gives, or by library (e.g., `["Lean core", "Mathlib"]` or `["Std"]`). |
 | `include_weak_matches` | bool | `false` | Also return the results that would be left out as unlikely to fit. |
 
 **Returns**
@@ -150,8 +154,7 @@ then fetch details for the handful of entries you care about.
   "results": [
     {"id": 12345, "name": "Nat.Prime.dvd_mul", "description": "Divisibility of a product by a prime"}
   ],
-  "count": 1,
-  "processing_time_ms": 84
+  "count": 1
 }
 ```
 
@@ -168,28 +171,92 @@ with `--backend api` returns every result.
 
 The search style is the server's choice: set `LEAN_EXPLORE_RANKING` to change it.
 
+### `search_packages`: what the index holds
+
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `query` | string | `null` | Words of a name or topic (e.g., `cryptography`). Left out, every package is listed. |
+| `limit` | int | `20` | Maximum packages to return. |
+
+```json
+{
+  "packages": [
+    {
+      "name": "Lean core",
+      "summary": "The language and its standard library",
+      "libraries": ["Init", "Std", "Lean"],
+      "repository": "leanprover/lean4",
+      "files": 2318,
+      "declarations": 81195
+    }
+  ],
+  "total": 1
+}
+```
+
+What is known about each package is in `lean_explore.library.catalog`. A
+library that has no entry there is listed as a package of its own.
+
+### `list_files`: one level of a package or folder
+
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `path` | string | *required* | A package (`Lean core`) or a folder, as `Mathlib/Topology` or `Mathlib.Topology`. |
+| `limit` | int | `200` | Maximum folders and files to list, up to 500. |
+| `offset` | int | `0` | Entries to skip; use `next_offset` of the last answer. |
+
+```json
+{
+  "path": "Mathlib/Topology",
+  "folders": [{"name": "Order", "files": 48}],
+  "files": [{"name": "Basic", "declarations": 45}],
+  "total": 101,
+  "next_offset": 2
+}
+```
+
+The path of an entry is `path`, a slash, and its name. A package whose files
+are in several libraries lists those first, with the name of the package as
+`path`: `Lean core`, then `Lean core/Init`. When a
+package has the name of one of its libraries, as VCVio does, that library is
+listed and `note` names the others. A path that does not exist is an error
+that suggests the closest ones.
+
+### `get_file_contents`: the declarations of a file
+
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `path` | string | *required* | A file, as `Mathlib/Topology/Basic` or `Mathlib.Topology.Basic`. |
+| `limit` | int | `100` | Maximum declarations to list, up to 500. |
+| `offset` | int | `0` | Declarations to skip; use `next_offset` of the last answer. |
+
+Returns `path`, `module`, `total`, `next_offset` if there are more, and
+`results`: the entries that `search` returns, in the order of the file, each
+with its `kind` (`theorem`, `def`, `instance`, and so on). The index holds only
+declarations, so imports and comments between them are not shown.
+
 ### Per-field getters
 
-All six take a single parameter `declaration_id` (integer) and return `null`
-if the id does not exist. The id comes from a prior `search_summary` result.
+All six take `declaration_ids`, a list of 1 to 20 ids from `search` or
+`get_file_contents`. They return `results`, in the order asked for, and
+`not_found` with the ids that do not exist, if any.
 
-| Tool | Returns |
+| Tool | Each result |
 |---|---|
 | `get_source_code` | `{id, name, source_text}`: the Lean source. |
 | `get_source_link` | `{id, name, source_link}`: GitHub URL to the source. |
 | `get_docstring` | `{id, name, docstring}`: the doc comment (may be null). |
 | `get_description` | `{id, name, informalization}`: AI-generated natural-language description. |
 | `get_module` | `{id, name, module}`: module path (e.g., `Mathlib.Data.List.Basic`). |
-| `get_dependencies` | `{id, name, dependencies}`: JSON array of declaration names this depends on. |
+| `get_dependencies` | `{id, name, dependencies}`: names of the declarations this depends on. |
 
 ## Recommended agent workflow
 
 The server's built-in instructions ask models to follow this pattern:
 
-1. **Browse with `search_summary`** for low token cost.
-2. **Fetch only what you need** with the per-field getters (`get_source_code`,
-   `get_docstring`, `get_description`, `get_module`, `get_dependencies`,
-   `get_source_link`).
+1. **Find candidates** with `search`, or by browsing with `search_packages`,
+   `list_files`, and `get_file_contents`.
+2. **Fetch only what you need** with the per-field getters, several ids at once.
 
 This keeps context short while still giving the model access to full source
 code and dependency chains when it matters.

@@ -7,8 +7,11 @@ search index.
 
 The MCP endpoint is `https://www.leanexplore.com/mcp`.
 
-Agents should use `search_summary` to find declarations, then retrieve only
-the fields they need. Results that probably do not fit the query are left out.
+Agents use `search` to find declarations, then retrieve only the fields they
+need. Results that probably do not fit the query are left out. To see what
+exists around a subject, they can browse instead: `search_packages` finds
+packages, `list_files` lists a package or folder, and `get_file_contents`
+lists the declarations of a file.
 
 All tools are read-only. They search or retrieve records from LeanExplore's
 indexed corpus and cannot modify Lean packages or external systems.

@@ -55,7 +55,7 @@ Envelope returned by `ApiClient.search()` and `Service.search()`.
 
 ## `SearchResultSummary`
 
-Slim form used by the preferred MCP `search_summary` tool. Contains only
+Slim form used by the MCP `search` tool. Contains only
 enough to let a caller decide which ids to drill into.
 
 | Field | Type | Description |
@@ -75,7 +75,22 @@ Envelope for slim results.
 | `count` | `int` | `len(results)`. |
 | `omitted_weak_matches` | `int \| None` | Results left out as unlikely to fit the query. |
 | `note` | `str \| None` | Advice for the caller, e.g. that there is no confident match. |
-| `processing_time_ms` | `int \| None` | Latency in milliseconds. |
+| `processing_time_ms` | `int \| None` | Latency in milliseconds, if known. The MCP tool leaves it out. |
+
+## `PackageList`, `FileListing`, and `FileContents`
+
+Returned by `search_packages()`, `list_files()`, and `get_file_contents()` of
+both `ApiClient` and `Service`.
+
+| Model | Fields |
+|---|---|
+| `PackageList` | `packages`: a list of `PackageSummary`; `total`. |
+| `PackageSummary` | `name`, `summary`, `libraries`, `repository`, `files`, `declarations`. |
+| `FileListing` | `path`; `folders`: each a `name` and its `files`; `files`: each a `name` and its `declarations`; `total`, `next_offset`, `note`. |
+| `FileContents` | `path`, `module`; `results`: each an `id`, `name`, `kind`, and `description`; `total`, `next_offset`. |
+
+`next_offset` is `None` on the last page. Otherwise, pass it as `offset` to get
+the next one.
 
 ## `extract_bold_description`
 

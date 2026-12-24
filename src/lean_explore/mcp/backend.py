@@ -7,7 +7,13 @@ to know which one they are talking to.
 
 from typing import Protocol, runtime_checkable
 
-from lean_explore.models import SearchResponse, SearchResult
+from lean_explore.models import (
+    FileContents,
+    FileListing,
+    PackageList,
+    SearchResponse,
+    SearchResult,
+)
 
 
 @runtime_checkable
@@ -26,4 +32,32 @@ class SearchBackend(Protocol):
 
     async def get_by_id(self, declaration_id: int) -> SearchResult | None:
         """Retrieve a declaration by id, or None when it does not exist."""
+        ...
+
+    async def get_by_ids(self, declaration_ids: list[int]) -> list[SearchResult]:
+        """Retrieve several declarations, leaving out ids that do not exist."""
+        ...
+
+    async def search_packages(
+        self, query: str | None = None, limit: int = 20
+    ) -> PackageList:
+        """Find packages by name or topic, or list them all."""
+        ...
+
+    async def list_files(
+        self, path: str, limit: int = 200, offset: int = 0
+    ) -> FileListing:
+        """List what sits directly in a package or a folder.
+
+        Raises PathNotFoundError when the path names no folder.
+        """
+        ...
+
+    async def get_file_contents(
+        self, path: str, limit: int = 100, offset: int = 0
+    ) -> FileContents:
+        """List the declarations of a file, in the order it states them.
+
+        Raises PathNotFoundError when the path names no file.
+        """
         ...

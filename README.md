@@ -67,8 +67,9 @@ The hosted endpoint allows 30 POST requests per client IP in any 60-second
 window. Protocol initialization and tool-discovery requests count toward the
 limit, and clients sharing a public IP share the same budget.
 
-Agents should begin with the token-efficient `search_summary` tool, then use
-the per-field retrieval tools for the declarations they need.
+Agents find declarations with `search`, or browse with `search_packages`,
+`list_files`, and `get_file_contents`, then use the per-field retrieval tools
+for the declarations they need.
 All LeanExplore MCP tools are read-only and cannot modify Lean packages or
 external systems.
 

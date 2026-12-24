@@ -28,7 +28,7 @@ async def main():
 asyncio.run(main())
 ```
 
-The `search` and `get_by_id` methods are both `async`, so call them from
+Every method is `async`, so call them from
 inside an async function or via `asyncio.run`.
 
 ## `ApiClient`
@@ -82,6 +82,29 @@ Fetches a single declaration by its numeric id (ids come from `search`
 results). Returns a [`SearchResult`](./data-models.md#searchresult) on hit,
 or `None` on a 404. Other non-2xx statuses raise
 `httpx.HTTPStatusError`.
+
+### `get_by_ids()`
+
+```python
+async def get_by_ids(declaration_ids: list[int]) -> list[SearchResult]
+```
+
+Fetches up to 50 declarations in one request, in the order asked for. Ids that
+do not exist are left out.
+
+### `search_packages()`, `list_files()`, and `get_file_contents()`
+
+```python
+async def search_packages(query: str | None = None, limit: int = 20) -> PackageList
+async def list_files(path: str, limit: int = 200, offset: int = 0) -> FileListing
+async def get_file_contents(path: str, limit: int = 100, offset: int = 0) -> FileContents
+```
+
+Browse the index: find packages by name or topic, list one level of a package
+or folder, and list the declarations of a file in order. A path is written as
+`Mathlib/Topology` or `Mathlib.Topology`. One that does not exist raises
+`lean_explore.library.PathNotFoundError`, whose message suggests the closest
+paths. See [Data Models](./data-models.md#packagelist-filelisting-and-filecontents).
 
 ## Full example
 

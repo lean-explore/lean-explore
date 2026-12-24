@@ -7,9 +7,20 @@ import pytest
 from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 
+from lean_explore.library import PathNotFoundError
 from lean_explore.mcp import tools  # noqa: F401
 from lean_explore.mcp.app import _BACKEND_ATTRIBUTE, attach_backend, mcp_app
-from lean_explore.models import SearchResponse, SearchResult
+from lean_explore.models import (
+    FileContents,
+    FileDeclaration,
+    FileEntry,
+    FileListing,
+    FolderEntry,
+    PackageList,
+    PackageSummary,
+    SearchResponse,
+    SearchResult,
+)
 
 
 def make_result(declaration_id: int = 1, **overrides: object) -> SearchResult:
@@ -47,6 +58,7 @@ class FakeBackend:
         """
         self.results = results
         self.search_calls: list[dict[str, object]] = []
+        self.browse_calls: list[dict[str, object]] = []
 
     async def search(
         self,
@@ -65,6 +77,47 @@ class FakeBackend:
     async def get_by_id(self, declaration_id: int) -> SearchResult | None:
         """Return the stored result with the given id, or None."""
         return next((r for r in self.results if r.id == declaration_id), None)
+
+    async def get_by_ids(self, declaration_ids: list[int]) -> list[SearchResult]:
+        """Return the stored results with the given ids."""
+        found = [await self.get_by_id(i) for i in declaration_ids]
+        return [result for result in found if result is not None]
+
+    async def search_packages(
+        self, query: str | None = None, limit: int = 20
+    ) -> PackageList:
+        """Record the call; know only the package 'Test'."""
+        self.browse_calls.append({"query": query, "limit": limit})
+        if query not in (None, "Test"):
+            return PackageList(packages=[], total=0)
+        package = PackageSummary(
+            name="Test", libraries=["Test"], files=1, declarations=2
+        )
+        return PackageList(packages=[package], total=1)
+
+    async def list_files(
+        self, path: str, limit: int = 200, offset: int = 0
+    ) -> FileListing:
+        """Record the call; know only the folder 'Test'."""
+        self.browse_calls.append({"path": path, "limit": limit, "offset": offset})
+        if path != "Test":
+            raise PathNotFoundError("No such folder. Did you mean: Test?")
+        return FileListing(
+            path="Test",
+            folders=[FolderEntry(name="Inner", files=3)],
+            files=[FileEntry(name="Module", declarations=2)],
+            total=2,
+        )
+
+    async def get_file_contents(
+        self, path: str, limit: int = 100, offset: int = 0
+    ) -> FileContents:
+        """Record the call; every file holds one theorem and goes on."""
+        self.browse_calls.append({"path": path, "limit": limit, "offset": offset})
+        theorem = FileDeclaration(id=1, name="Test.decl1", kind="theorem")
+        return FileContents(
+            path=path, module="Test.Module", results=[theorem], total=2, next_offset=1
+        )
 
 
 @pytest.fixture
