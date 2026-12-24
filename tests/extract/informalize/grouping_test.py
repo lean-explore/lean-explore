@@ -75,6 +75,15 @@ class TestParseGroupAnswer:
 
         assert parse_group_answer(answer, ["Foo"]) == {"Foo": "Text."}
 
+    @pytest.mark.parametrize("command", [r"\bot", r"\top", r"\frac12", r"\rho"])
+    def test_formula_broken_by_json_is_missing(self, command):
+        """A command with a single backslash is read as a control character."""
+        answer = f'{{"a": "Let ${command}$.", "b": "Let $\\{command}$.\\nThen."}}'
+
+        assert parse_group_answer(answer, ["a", "b"]) == {
+            "b": f"Let ${command}$.\nThen."
+        }
+
     def test_missing_and_unrequested_names(self):
         """Missing names are absent and invented names are dropped."""
         answer = '{"Foo": "Text.", "Invented": "Other."}'
