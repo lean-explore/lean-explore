@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Embedding views and decision models no longer lose the statement of a
+  declaration whose attribute, doc comment or default value holds a `:=`, such
+  as `@[to_additive (attr := simp)]`. The next build embeds the whole view again.
+
 ### Changed
 - The MCP `search_summary` tool is now called `search`. Its `packages`
   argument also accepts the names of packages, e.g. "Lean core", and it no

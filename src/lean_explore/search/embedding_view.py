@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 from lean_explore.search import generations
+from lean_explore.search.statements import statement_text
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +32,12 @@ EMBEDDING_VIEW_DIRNAME = "embedding_view"
 """Directory of the view, beside the FAISS index, unless configured."""
 
 VIEW_FORMAT = 1
-VIEW_TEXT_VERSION = 2
+VIEW_TEXT_VERSION = 3
 """Raise this when ``view_text`` gives another text for some declaration.
 
 Vectors of an earlier view are reused only if it has the same version. Version 1,
 which views do not record, ended a statement at the first ``:=`` anywhere.
+Version 2 still did when there was none outside brackets.
 """
 
 VIEW_FILES = ("meta.json", "vectors.npy")
@@ -43,30 +45,6 @@ STATEMENT_LIMIT = 1200
 """Characters of the statement kept in a view text."""
 
 VIEWS = ("combined", "formal")
-
-_OPENING, _CLOSING = "([{⟨", ")]}⟩"
-
-
-def _statement(source: str | None) -> str:
-    """The declaration up to its body, cut to STATEMENT_LIMIT characters.
-
-    The body starts at the first ``:=`` outside brackets: one inside a binder,
-    such as the default value in ``(x : Nat := 0)``, belongs to the statement.
-    """
-    source = source or ""
-    depth = 0
-    cut = -1
-    for position, character in enumerate(source):
-        if character in _OPENING:
-            depth += 1
-        elif character in _CLOSING:
-            depth = max(depth - 1, 0)
-        elif character == ":" and depth == 0 and source.startswith(":=", position):
-            cut = position
-            break
-    if cut < 0:  # Unbalanced brackets, or no body: the first one, if any.
-        cut = source.find(":=")
-    return (source if cut < 0 else source[:cut]).strip()[:STATEMENT_LIMIT]
 
 
 def view_text(
@@ -84,11 +62,12 @@ def view_text(
     Raises:
         ValueError: If the view is unknown.
     """
+    if view not in VIEWS:
+        raise ValueError(f"Unknown embedding view {view!r}; choose one of {VIEWS}")
+    statement = statement_text(source)[:STATEMENT_LIMIT]
     if view == "formal":
-        return f"{name}\n{_statement(source)}"
-    if view == "combined":
-        return f"{name}\n{_statement(source)}\n{informalization or ' '}"
-    raise ValueError(f"Unknown embedding view {view!r}; choose one of {VIEWS}")
+        return f"{name}\n{statement}"
+    return f"{name}\n{statement}\n{informalization or ' '}"
 
 
 @dataclass(frozen=True)
