@@ -12,6 +12,7 @@ for again alone.
 """
 
 import json
+import re
 from collections.abc import Sequence
 from itertools import groupby
 from typing import Protocol, TypeVar
@@ -28,6 +29,13 @@ class _InModule(Protocol):
 
 
 ItemT = TypeVar("ItemT", bound=_InModule)
+
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
+"""What JSON makes of a LaTeX command whose backslash is not doubled.
+
+``"\\bot"`` is a backspace and ``ot``. A line break is the only control
+character that a description can hold.
+"""
 
 
 def plan_groups(declarations: Sequence[ItemT], group_size: int) -> list[list[ItemT]]:
@@ -78,15 +86,22 @@ def parse_group_answer(answer: str | None, names: Sequence[str]) -> dict[str, st
     Returns:
         The description of each requested name that the answer gives as a
         non-empty string. Names the request did not ask for are ignored, and
-        an answer that is not a JSON object gives nothing.
+        an answer that is not a JSON object gives nothing. A description that
+        lost part of a formula in JSON is left out: asked for alone, it comes
+        as plain text.
     """
     if not answer:
         return {}
     described = _json_object(answer)
     if described is None:
         return {}
-    return {
+    texts = {
         name: described[name].strip()
         for name in names
-        if isinstance(described.get(name), str) and described[name].strip()
+        if isinstance(described.get(name), str)
+    }
+    return {
+        name: text
+        for name, text in texts.items()
+        if text and not _CONTROL_CHARACTER.search(text)
     }
