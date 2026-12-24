@@ -4,7 +4,6 @@
   "description": "Search and browse Lean 4 theorems and definitions in Mathlib and other packages.",
   "author": {
     "name": "Justin Asher",
-    "email": "justinchadwickasher@gmail.com",
     "url": "https://github.com/justincasher"
   },
   "homepage": "https://www.leanexplore.com/docs/mcp",
@@ -40,5 +39,66 @@
     "composerIcon": "./assets/icon.png"
   },
   "mcpServers": "./.mcp.json",
-  "skills": "./skills/"
+  "skills": "./skills/",
+  "extensions": {
+    "com.openai": {
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Find a theorem by what it says",
+              "prompt": "Find a Mathlib theorem saying that a continuous function on a compact set attains its maximum, and show its source.",
+              "tools_triggered": "search, get_source_code",
+              "expected_behavior": "Names IsCompact.exists_isMaxOn and shows its Lean statement."
+            },
+            {
+              "description": "Find packages on a topic",
+              "prompt": "Which Lean packages cover cryptography?",
+              "tools_triggered": "search_packages",
+              "expected_behavior": "Names VCVio and ArkLib."
+            },
+            {
+              "description": "See what a file contains",
+              "prompt": "What does the Lean file Mathlib/Topology/Order/Compact contain?",
+              "tools_triggered": "get_file_contents",
+              "expected_behavior": "Lists declarations of the file, such as CompactIccSpace."
+            },
+            {
+              "description": "Browse a folder",
+              "prompt": "Show me the folders directly inside Mathlib/Topology.",
+              "tools_triggered": "list_files",
+              "expected_behavior": "Lists folders such as Algebra, Category, and Order."
+            },
+            {
+              "description": "Find what a theorem depends on",
+              "prompt": "What does the Lean theorem IsCompact.exists_isMaxOn depend on?",
+              "tools_triggered": "search, get_dependencies",
+              "expected_behavior": "Lists names such as IsCompact and ContinuousOn."
+            }
+          ],
+          "negative": [
+            {
+              "description": "Unrelated to Lean",
+              "prompt": "What is the weather in Paris tomorrow?",
+              "expected_behavior": "Does not use the plugin, which has nothing to do with the weather."
+            },
+            {
+              "description": "Unsupported change to a package",
+              "prompt": "Open a pull request that adds my lemma to Mathlib.",
+              "expected_behavior": "Says that the plugin only reads and cannot change Lean packages."
+            },
+            {
+              "description": "Another meaning of lean",
+              "prompt": "Explain lean manufacturing to me.",
+              "expected_behavior": "Answers without the plugin, since this is not the Lean programming language."
+            }
+          ]
+        },
+        "commerce": false
+      },
+      "publication": {
+        "release_notes": "First release: search Lean 4 declarations by meaning or by name, browse packages, folders, and files, and read the source, documentation, and dependencies of a declaration."
+      }
+    }
+  }
 }

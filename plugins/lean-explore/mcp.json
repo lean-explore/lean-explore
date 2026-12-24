@@ -3,7 +3,14 @@
   "mcpServers": {
     "lean-explore": {
       "type": "streamable-http",
-      "url": "https://www.leanexplore.com/mcp"
+      "url": "https://www.leanexplore.com/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "none"
+          }
+        }
+      }
     }
   }
 }
