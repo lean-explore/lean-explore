@@ -1,5 +1,6 @@
 """Tests for the MCP application, backend attachment, and lifespan."""
 
+from importlib.metadata import version
 from unittest.mock import MagicMock
 
 import pytest
@@ -75,7 +76,8 @@ class TestMcpApp:
 
     def test_name_and_instructions(self):
         """The server identifies itself and explains the recommended workflow."""
-        assert mcp_app.name == "LeanExploreMCPServer"
+        assert mcp_app.name == "LeanExplore"
+        assert mcp_app._mcp_server.version == version("lean-explore")
         assert mcp_app.instructions == SERVER_INSTRUCTIONS
         assert "search_packages" in SERVER_INSTRUCTIONS
         assert "search_summary" not in SERVER_INSTRUCTIONS

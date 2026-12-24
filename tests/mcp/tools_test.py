@@ -21,6 +21,18 @@ BROWSE_TOOLS = ("search_packages", "list_files", "get_file_contents")
 class TestToolRegistration:
     """Tests for the tool list that clients discover."""
 
+    async def test_descriptions_do_not_steer_to_other_tools(self, backend: FakeBackend):
+        """Plugin directories refuse descriptions that instruct about tools."""
+        async with connect(backend) as client:
+            tools = (await client.list_tools()).tools
+
+        names = {tool.name for tool in tools} - {"search"}
+        for tool in tools:
+            text = f"{tool.description} {json.dumps(tool.inputSchema)}"
+            assert not [n for n in names - {tool.name} if n in text], tool.name
+            assert "use this" not in text.lower(), tool.name
+            assert "start here" not in text.lower(), tool.name
+
     async def test_all_tools_are_registered(self, backend: FakeBackend):
         """Clients see search, the browsing tools, and all per-field tools."""
         async with connect(backend) as client:

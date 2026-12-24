@@ -4,6 +4,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from importlib.metadata import version
 
 from mcp.server.fastmcp import FastMCP
 
@@ -90,7 +91,9 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
 
 
 mcp_app = FastMCP(
-    name="LeanExploreMCPServer",
+    name="LeanExplore",
     instructions=SERVER_INSTRUCTIONS,
     lifespan=app_lifespan,
 )
+# FastMCP takes no version, and would report that of the MCP library.
+mcp_app._mcp_server.version = version("lean-explore")

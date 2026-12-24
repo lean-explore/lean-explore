@@ -55,7 +55,7 @@ Try asking:
 
 ## Limits and privacy
 
-The hosted server allows 30 requests a minute from one address. Connecting and
+The hosted server allows 300 requests a minute from one address. Connecting and
 listing the tools count too. Past that, it answers with HTTP 429 and a
 `Retry-After` header.
 

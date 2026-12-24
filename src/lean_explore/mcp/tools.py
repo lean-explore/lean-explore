@@ -55,7 +55,7 @@ DeclarationIds = Annotated[
     Field(
         min_length=1,
         max_length=20,
-        description="Ids from search or get_file_contents, up to 20 at once.",
+        description="Ids from search results or file listings, up to 20 at once.",
     ),
 ]
 
@@ -134,15 +134,12 @@ async def search(
     packages: list[str] | None = None,
     include_weak_matches: bool = False,
 ) -> SearchSummaryResponseDict:
-    """Search Lean 4 declarations and return concise results. Start here.
+    """Search Lean 4 declarations and return concise results.
 
-    Returns only id, name, module, and a short natural language description
-    for each hit, keeping token usage low. The module is what to import, and
-    get_file_contents lists what else is in it. After reviewing these
-    summaries, pass the ids you need details on, several at once, to the
-    per-field tools
-    (get_source_code, get_docstring, get_description, get_dependencies,
-    get_source_link).
+    Returns the id, name, module, and a short natural language description of
+    each hit. The module is the file it is in and what to import. The id
+    identifies the declaration when its source code, docstring, full
+    description, or dependencies are requested.
 
     Accepts two kinds of queries:
       - By name: a full or partial Lean declaration name, e.g., "List.map",
@@ -151,8 +148,7 @@ async def search(
         "continuous function on a compact set", "sum of a geometric series",
         "a group homomorphism preserving multiplication".
 
-    The search engine handles both styles simultaneously, so you do not need
-    to specify which kind of query you are making.
+    Both kinds are matched at the same time.
 
     Results that probably do not fit the query are left out, so there may be
     fewer than limit. A note says when none is a confident match.
@@ -162,9 +158,9 @@ async def search(
         query: A Lean declaration name (e.g., "List.filter") or an informal
             natural language description (e.g., "prime number divisibility").
         limit: The maximum number of search results to return. Defaults to 10.
-        packages: Filter results to specific packages, by the names that
-            search_packages gives (e.g., ["Mathlib", "Lean core"]) or by
-            library (e.g., ["Std"]). Defaults to None (all packages).
+        packages: Filter results to specific packages, by package
+            name (e.g., ["Mathlib", "Lean core"]) or by library (e.g.,
+            ["Std"]). Defaults to None (all packages).
         include_weak_matches: Also return the results that would be left out,
             e.g., to look for related declarations. Defaults to False.
 
@@ -215,12 +211,10 @@ async def search_packages(
 ) -> PackageListDict:
     """Find the packages in the index by name or topic, or list them all.
 
-    Use this to learn what the index covers, to find a package about a
-    subject (e.g., "cryptography", "physics"), or to get the names that the
-    packages argument of search and the path of list_files accept.
+    Shows what the index covers, which packages are about a subject (e.g.,
+    "cryptography", "physics"), and the exact name of each package.
 
-    It matches words about whole packages. To find a theorem or definition,
-    use search.
+    It matches words about whole packages, not single theorems or definitions.
 
     Args:
         ctx: The MCP context, providing access to the backend service.
@@ -253,10 +247,9 @@ async def list_files(
     """List the folders and files directly inside a package or folder.
 
     Shows one level at a time. Each folder comes with the number of files
-    below it, and each file with the number of its declarations. To go
-    deeper, put a slash and the name of an entry after the returned path:
-    "Mathlib/Topology", then "Mathlib/Topology/Order", or "Lean core", then
-    "Lean core/Init". Read a file with get_file_contents.
+    below it, and each file with the number of its declarations. The path of
+    an entry is the returned path, a slash, and its name: "Mathlib/Topology",
+    then "Mathlib/Topology/Order", or "Lean core", then "Lean core/Init".
 
     Args:
         ctx: The MCP context, providing access to the backend service.
@@ -289,10 +282,8 @@ async def get_file_contents(
     """List the declarations of one file, in the order the file states them.
 
     Returns a concise entry for each: id, name, kind (theorem, def, instance,
-    and so on), and a short description. Use it to see what is available on a
-    subject. To see what else is in the file of a search result, pass the
-    module of that result as path. Fetch the code of the entries you need
-    with get_source_code.
+    and so on), and a short description. The module of a search result is
+    also a valid path, and gives the declarations around that result.
 
     The index holds declarations only, so imports and comments between them
     are not shown.
@@ -327,12 +318,11 @@ async def get_source_code(
 ) -> SourceCodeResultDict:
     """Retrieve the Lean 4 source code of one or more declarations.
 
-    Use this after search or get_file_contents to inspect statements,
-    definitions, and proofs.
+    The source includes the full statement and the definition or proof.
 
     Args:
         ctx: The MCP context, providing access to the backend service.
-        declaration_ids: Ids from search or get_file_contents, up to 20.
+        declaration_ids: Ids from search results or file listings, up to 20.
 
     Returns:
         A dictionary with results, each an id, name, and source_text,
@@ -352,11 +342,11 @@ async def get_source_link(
 ) -> SourceLinkResultDict:
     """Retrieve the GitHub links to the source of one or more declarations.
 
-    Use this when you need to reference or link to the original source.
+    Each link opens the file in the package's repository.
 
     Args:
         ctx: The MCP context, providing access to the backend service.
-        declaration_ids: Ids from search or get_file_contents, up to 20.
+        declaration_ids: Ids from search results or file listings, up to 20.
 
     Returns:
         A dictionary with results, each an id, name, and source_link,
@@ -381,7 +371,7 @@ async def get_docstring(
 
     Args:
         ctx: The MCP context, providing access to the backend service.
-        declaration_ids: Ids from search or get_file_contents, up to 20.
+        declaration_ids: Ids from search results or file listings, up to 20.
 
     Returns:
         A dictionary with results, each an id, name, and docstring,
@@ -406,7 +396,7 @@ async def get_description(
 
     Args:
         ctx: The MCP context, providing access to the backend service.
-        declaration_ids: Ids from search or get_file_contents, up to 20.
+        declaration_ids: Ids from search results or file listings, up to 20.
 
     Returns:
         A dictionary with results, each an id, name, and informalization,
@@ -428,12 +418,11 @@ async def get_dependencies(
 ) -> DependenciesResultDict:
     """Retrieve the names of what one or more declarations depend on.
 
-    Use this to understand what a declaration builds upon. To look one of the
-    names up, pass it to search.
+    These are the declarations that its statement, definition, or proof uses.
 
     Args:
         ctx: The MCP context, providing access to the backend service.
-        declaration_ids: Ids from search or get_file_contents, up to 20.
+        declaration_ids: Ids from search results or file listings, up to 20.
 
     Returns:
         A dictionary with results, each an id, name, and list of dependencies,
