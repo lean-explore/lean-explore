@@ -51,6 +51,7 @@ def test_queries_round_trip(tmp_path):
         '{"id": "a", "query": "secret", "judgments": {"b": 4}}',
         '{"id": "a", "query": "secret", "judgments": {"b": -1}}',
         '{"id": "a", "query": "", "judgments": {}}',
+        '{"id": "a", "query": "secret", "judgments": {}, "query_type": "all"}',
     ],
 )
 def test_a_bad_line_is_named_without_its_text(tmp_path, line):

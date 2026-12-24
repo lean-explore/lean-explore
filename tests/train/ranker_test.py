@@ -69,6 +69,7 @@ def test_a_query_may_not_be_on_both_sides():
     for attempt in (
         lambda: combine([judged, judged]),
         lambda: fit(judged, judged.select([0])),
+        lambda: fit(judged.select([0, 0, 1])),
         lambda: cross_validate(judged, judged.select([0])),
         lambda: cross_validate(judged.select([0, 0, 1])),
     ):

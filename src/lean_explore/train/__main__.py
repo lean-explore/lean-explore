@@ -16,7 +16,13 @@ from lean_explore.search.tree_ranker import TreeModel
 from lean_explore.train.features import FeatureBuilder, FeatureSet
 from lean_explore.train.metrics import CUTOFFS, Scores, evaluate
 from lean_explore.train.queries import read_queries, write_queries
-from lean_explore.train.ranker import combine, cross_validate, fit, save
+from lean_explore.train.ranker import (
+    check_distinct,
+    combine,
+    cross_validate,
+    fit,
+    save,
+)
 from lean_explore.train.synthetic import synthetic_queries
 
 logger = logging.getLogger("lean_explore.train")
@@ -35,13 +41,17 @@ def _declarations(database: Path) -> list[DeclarationText]:
         return [DeclarationText(*row) for row in rows]
 
 
-def _load(paths: Sequence[Path], split: str) -> FeatureSet:
-    """Read feature sets as one, kept to a split.
+def _load(paths: Sequence[Path]) -> FeatureSet:
+    """Read feature sets as one."""
+    return combine([FeatureSet.load(path) for path in paths])
+
+
+def _split(features: FeatureSet, split: str) -> FeatureSet:
+    """The queries of a split.
 
     Raises:
-        ValueError: If no query is in the split.
+        ValueError: If there are none.
     """
-    features = combine([FeatureSet.load(path) for path in paths])
     chosen = [i for i, query in enumerate(features.queries) if query.split == split]
     if not chosen:
         raise ValueError(f"No query is in the split {split!r}")
@@ -105,8 +115,14 @@ def _log_scores(title: str, scores: dict[str, Scores]) -> None:
 
 def _fit(arguments: argparse.Namespace) -> None:
     """Train a model on the "train" split and write it."""
-    judged = _load(arguments.features, "train")
-    extra = _load(arguments.extra, "train") if arguments.extra else None
+    # All splits are compared first: a query that is scored in one file may not
+    # be trained on through another.
+    judged, extra = _load(arguments.features), None
+    if arguments.extra:
+        extra = _load(arguments.extra)
+        check_distinct([judged, extra])
+        extra = _split(extra, "train")
+    judged = _split(judged, "train")
     options = {"seed": arguments.seed, "threads": arguments.threads}
     if arguments.folds:
         scores = cross_validate(judged, extra, folds=arguments.folds, **options)
@@ -123,7 +139,7 @@ def _evaluate(arguments: argparse.Namespace) -> None:
             reads the package feature, other packages than the model's.
     """
     model = TreeModel(arguments.model)
-    features = _load(arguments.features, arguments.split)
+    features = _split(_load(arguments.features), arguments.split)
     if model.view != features.view:
         raise ValueError("The model was trained with another embedding view")
     if model.uses_package and model.packages != features.packages:

@@ -173,11 +173,12 @@ class FeatureBuilder:
     async def candidates(self, query: JudgedQuery) -> tuple[np.ndarray, np.ndarray]:
         """The query's candidates, as text index positions, and their features."""
         text_index = self.engine.text_index
-        channels, query_vector = await self.stage.channels(
-            query.query, CHANNEL_DEPTH, CHANNEL_DEPTH
+        query_vector = await self.stage._query_vector(query.query)
+        # Not ``stage.channels``: it adds the view of whichever tree model the
+        # engine has loaded, and here the builder decides on the view.
+        channels = self.stage._channels(
+            query.query, query_vector, CHANNEL_DEPTH, CHANNEL_DEPTH
         )
-        # A tree model the engine has loaded may have added its own view's.
-        channels.view_positions = None
         view_vector = None
         if self.view is not None:
             view_vector = await self._view_vector(query.query, query_vector)

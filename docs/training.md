@@ -26,7 +26,7 @@ One JSON object per line:
 | `query` | The search text. |
 | `judgments` | Grade by declaration name, 0 to 3. Grades of 2 and 3 count as answers in scores. A candidate that is not listed gets 0. |
 | `split` | `train` (the default) is trained on. Any other split is only scored. |
-| `query_type` | Scores are also reported for each type. |
+| `query_type` | Scores are also reported for each type. `all` is taken by the total. |
 | `packages` | Optional package filter, as in a search. |
 
 ## Steps

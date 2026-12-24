@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 RELEVANT_GRADE = 2
 """The lowest grade that counts as an answer when a ranking is scored."""
@@ -23,9 +23,17 @@ class JudgedQuery(BaseModel):
     """Grade of each judged declaration by name: 0 (wrong) to 3 (the answer)."""
     split: str = "train"
     query_type: str = "query"
-    """A label that scores are broken down by."""
+    """A label that scores are broken down by; "all" is the name of the total."""
     packages: list[str] | None = None
     """The search's package filter."""
+
+    @field_validator("query_type")
+    @classmethod
+    def _is_not_the_total(cls, value: str) -> str:
+        """Refuse the name that scores give to the total over every type."""
+        if value == "all":
+            raise ValueError("'all' is the name of the total")
+        return value
 
 
 def _parse(line: str) -> JudgedQuery | None:

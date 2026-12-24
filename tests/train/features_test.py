@@ -2,6 +2,7 @@
 
 import json
 import logging
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,7 @@ from lean_explore.search.tree_ranker import (
 from lean_explore.train import __main__ as command_line
 from lean_explore.train.features import FeatureBuilder, FeatureSet
 from lean_explore.train.queries import JudgedQuery, write_queries
+from lean_explore.train.ranker import combine
 from tests.search.conftest import FakeEmbeddingClient
 from tests.search.style_helpers import _engine
 from tests.search.view_helpers import ENGINE_MODEL, _build_view, _edit_meta, _view_model
@@ -106,6 +108,10 @@ async def test_a_loaded_model_does_not_change_the_candidates(
         assert engine.tree_model.uses_view and engine.view_depth == 100
         after, _ = await FeatureBuilder(engine).candidates(judged[0])
         assert len(before) < len(engine.text_index)
+        # Nor is that view opened: it may be missing.
+        engine._embedding_view = None
+        engine.embedding_view_path = tmp_path / "missing"
+        await FeatureBuilder(engine).candidates(judged[0])
     np.testing.assert_array_equal(before, after)
 
 
@@ -179,8 +185,17 @@ def test_command_line(
     run(["evaluate", model, str(tmp_path / "development")])
     assert "cross-validation" in caplog.text and "fusion" in caplog.text
     with pytest.raises(ValueError, match="split 'train'"):
-        extra = ["--extra", str(tmp_path / "development")]
-        run(["fit", str(tmp_path / "development"), "--output", model, *extra])
+        run(["fit", str(tmp_path / "development"), "--output", model])
+    mixed = make_features(5, seed=8)
+    combine([mixed, make_features(5, seed=9, split="development")]).save(
+        tmp_path / "mixed"
+    )
+    copy = make_features(5, seed=9, split="development")
+    copy.queries = [replace(query, split="train") for query in copy.queries]
+    copy.save(tmp_path / "copy")
+    with pytest.raises(ValueError, match="repeat a query id"):
+        extra = ["--extra", str(tmp_path / "copy")]
+        run(["fit", str(tmp_path / "mixed"), "--output", model, *extra])
     write_model_meta(Path(model), embedding_view=ViewSpec("combined", "m", 4))
     with pytest.raises(ValueError, match="another embedding view"):
         run(["evaluate", model, str(tmp_path / "development")])

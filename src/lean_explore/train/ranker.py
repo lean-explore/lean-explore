@@ -38,7 +38,7 @@ DROPPED = ("package",)
 """Features left out, so that a model also suits packages it never saw."""
 
 
-def _check_distinct(sets: Sequence[FeatureSet]) -> None:
+def check_distinct(sets: Sequence[FeatureSet]) -> None:
     """Refuse a query that appears twice, on both sides of a split.
 
     Raises:
@@ -58,7 +58,7 @@ def combine(sets: Sequence[FeatureSet]) -> FeatureSet:
     """
     if not sets:
         raise ValueError("There are no feature sets")
-    _check_distinct(sets)
+    check_distinct(sets)
     first = sets[0]
     for other in sets[1:]:
         if (other.view, other.packages) != (first.view, first.packages):
@@ -128,12 +128,11 @@ def fit(
 
     Raises:
         ValueError: If fewer than two judged queries can be trained on, or a
-            query is in both sets.
+            query id repeats.
     """
     import lightgbm
 
-    if extra is not None:
-        _check_distinct([judged, extra])
+    check_distinct([judged] if extra is None else [judged, extra])
     usable = trainable(judged, split=None)
     if len(usable) < 2:
         raise ValueError("Training needs two queries with a graded candidate")
@@ -193,9 +192,9 @@ def cross_validate(
         A score per row of ``judged``.
 
     Raises:
-        ValueError: If a query is in both sets.
+        ValueError: If a query id repeats.
     """
-    _check_distinct([judged] if extra is None else [judged, extra])
+    check_distinct([judged] if extra is None else [judged, extra])
     order = np.random.default_rng(seed).permutation(len(judged.queries))
     scores = np.zeros(len(judged.features))
     for fold in range(folds):
