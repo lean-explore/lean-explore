@@ -76,7 +76,7 @@ external systems.
 In Claude Code:
 
 ```text
-/plugin marketplace add justincasher/lean-explore
+/plugin marketplace add lean-explore/lean-explore
 /plugin install lean-explore@lean-explore
 /reload-plugins
 ```
@@ -84,11 +84,15 @@ In Claude Code:
 In Codex:
 
 ```bash
-codex plugin marketplace add https://github.com/justincasher/lean-explore
+codex plugin marketplace add https://github.com/lean-explore/lean-explore
 codex plugin add lean-explore@lean-explore
 ```
 
 Start a new Codex session after installation so the MCP tools are loaded.
+
+For Gemini CLI, run
+`gemini extensions install https://github.com/lean-explore/lean-explore`. The
+[plugin's README](plugins/lean-explore/README.md) covers other apps.
 
 ## Documentation
 

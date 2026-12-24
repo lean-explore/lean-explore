@@ -1,14 +1,14 @@
 {
   "name": "lean-explore",
-  "version": "0.1.0+codex.20260802171701",
-  "description": "Search Lean 4 declarations from Codex through the hosted LeanExplore MCP server.",
+  "version": "0.2.0",
+  "description": "Search and browse Lean 4 theorems and definitions in Mathlib and other packages.",
   "author": {
     "name": "Justin Asher",
     "email": "justinchadwickasher@gmail.com",
     "url": "https://github.com/justincasher"
   },
   "homepage": "https://www.leanexplore.com/docs/mcp",
-  "repository": "https://github.com/justincasher/lean-explore",
+  "repository": "https://github.com/lean-explore/lean-explore",
   "license": "Apache-2.0",
   "keywords": [
     "lean",
@@ -18,14 +18,14 @@
     "theorem-proving"
   ],
   "interface": {
-    "displayName": "Lean Explore",
-    "shortDescription": "Search Lean declarations by name or meaning.",
-    "longDescription": "Connect Codex to LeanExplore's public hosted search for Mathlib and other Lean packages. No account, API key, browser authorization, or local search index is required.",
+    "displayName": "LeanExplore",
+    "shortDescription": "Search Lean 4 mathematics",
+    "longDescription": "Find theorems and definitions in Mathlib, Lean core, and other Lean 4 packages, by what they say or by name. Browse packages, folders, and files, and read the source, documentation, and plain-English description of any declaration. No account or API key is needed.",
     "developerName": "Justin Asher",
     "category": "Developer Tools",
     "capabilities": [
-      "MCP",
-      "Lean declaration search"
+      "Search Lean declarations",
+      "Browse Lean packages"
     ],
     "websiteURL": "https://www.leanexplore.com/",
     "privacyPolicyURL": "https://www.leanexplore.com/privacy-policy",
@@ -33,7 +33,12 @@
     "defaultPrompt": [
       "Find Lean declarations relevant to this proof.",
       "Search Mathlib for a theorem matching this goal."
-    ]
+    ],
+    "supportURL": "https://github.com/lean-explore/lean-explore/issues",
+    "brandColor": "#0072FF",
+    "logo": "./assets/icon.png",
+    "composerIcon": "./assets/icon.png"
   },
-  "mcpServers": "./.mcp.json"
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/"
 }

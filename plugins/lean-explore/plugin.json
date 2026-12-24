@@ -1,0 +1,19 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "lean-explore",
+  "version": "0.2.0",
+  "description": "Search and browse Lean 4 theorems and definitions in Mathlib and other packages.",
+  "author": {
+    "name": "Justin Asher"
+  },
+  "homepage": "https://www.leanexplore.com/docs/mcp",
+  "repository": "https://github.com/lean-explore/lean-explore",
+  "license": "Apache-2.0",
+  "keywords": [
+    "lean",
+    "lean4",
+    "mathlib",
+    "mcp",
+    "theorem-proving"
+  ]
+}
