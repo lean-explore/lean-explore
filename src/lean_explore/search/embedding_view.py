@@ -18,6 +18,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +31,13 @@ EMBEDDING_VIEW_DIRNAME = "embedding_view"
 """Directory of the view, beside the FAISS index, unless configured."""
 
 VIEW_FORMAT = 1
+VIEW_TEXT_VERSION = 2
+"""Raise this when ``view_text`` gives another text for some declaration.
+
+Vectors of an earlier view are reused only if it has the same version. Version 1,
+which views do not record, ended a statement at the first ``:=`` anywhere.
+"""
+
 VIEW_FILES = ("meta.json", "vectors.npy")
 STATEMENT_LIMIT = 1200
 """Characters of the statement kept in a view text."""
@@ -83,6 +91,19 @@ def view_text(
     raise ValueError(f"Unknown embedding view {view!r}; choose one of {VIEWS}")
 
 
+@dataclass(frozen=True)
+class KnownVectors:
+    """Vectors of an earlier view that hold for some of the texts of a new one.
+
+    Attributes:
+        vectors: The earlier view's vectors.
+        rows: For each new text, its row in ``vectors``, or -1 if it has none.
+    """
+
+    vectors: np.ndarray
+    rows: np.ndarray
+
+
 def build_embedding_view(
     texts: Sequence[str],
     encode: Callable[[list[str]], np.ndarray],
@@ -93,6 +114,7 @@ def build_embedding_view(
     max_length: int,
     fingerprint: str,
     batch: int = 4096,
+    known: KnownVectors | None = None,
 ) -> None:
     """Embed the view texts and publish them as the view at ``output``.
 
@@ -108,9 +130,16 @@ def build_embedding_view(
         max_length: Token limit the texts were embedded with.
         fingerprint: declarations_fingerprint of the declarations.
         batch: Texts handed to ``encode`` at a time.
+        known: Vectors made before with the same model and token limit, which
+            are copied; only the other texts are embedded.
     """
     order = np.argsort([-len(text) for text in texts], kind="stable")
     vectors: np.ndarray | None = None
+    if known is not None:
+        copied = np.flatnonzero(known.rows >= 0)
+        vectors = np.zeros((len(texts), known.vectors.shape[1]), dtype=np.float16)
+        vectors[copied] = known.vectors[known.rows[copied]]
+        order = order[known.rows[order] < 0]
     for start in range(0, len(order), batch):
         chunk = order[start : start + batch]
         rows = np.asarray(encode([texts[i] for i in chunk]), dtype=np.float32)
@@ -126,6 +155,7 @@ def build_embedding_view(
         "format": VIEW_FORMAT,
         "model": model,
         "view": view,
+        "text_version": VIEW_TEXT_VERSION,
         "max_length": max_length,
         "count": len(texts),
         "dimension": int(vectors.shape[1]),
@@ -174,6 +204,7 @@ class EmbeddingView:
             )
         self.model: str = meta["model"]
         self.view: str = meta["view"]
+        self.text_version: int = int(meta.get("text_version") or 1)
         self.max_length: int = int(meta.get("max_length") or 512)
         self.fingerprint: str | None = meta.get("declarations_fingerprint")
         self.vectors = vectors

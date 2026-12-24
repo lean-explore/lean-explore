@@ -152,7 +152,8 @@ async def embed_and_index(
 
     The indices are those the extraction pipeline's index step builds: FAISS
     over the embeddings, BM25 over the names, the text index, and the
-    additional embedding view when its environment variable asks for one.
+    additional embedding view when its environment variable asks for one. The
+    view's vectors are reused for declarations whose text did not change.
 
     Args:
         staging: The staged version directory.
@@ -181,7 +182,9 @@ async def embed_and_index(
         await build_faiss_indices(engine, output_directory=staging)
         await build_bm25_indices(engine, output_directory=staging)
         await build_text_index(engine, output_directory=staging)
-        await build_embedding_view(engine, output_directory=staging)
+        await build_embedding_view(
+            engine, output_directory=staging, earlier=live if reused else None
+        )
     finally:
         await engine.dispose()
     return record
