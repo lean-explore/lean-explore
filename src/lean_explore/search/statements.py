@@ -7,16 +7,19 @@ features must stay exactly as they were in training.
 
 import re
 
+# A string or quoted name that is cut off runs to the end of the source. Every
+# alternative therefore matches where it starts, which keeps the scan linear.
 _TOKEN = re.compile(
     r"""
     (?P<comment>/-)
-    | (?P<skip>--[^\n]*                  # line comment
-        | "(?:\\.|[^"\\])*"              # string
-        | '(?:\\.|[^'\\])'               # character
-        | «[^»]*»)                       # quoted name
+    | (?P<skip>--[^\n]*                              # line comment
+        | (?<!\w)r(?P<hashes>\#*)".*?(?:"(?P=hashes)|\Z)  # raw string
+        | "(?:\\.|[^"\\])*(?:"|\Z)                   # string
+        | (?<![\w'])'(?:\\.|[^'\\])'                 # character, not a prime
+        | «[^»]*(?:»|\Z))                            # quoted name
     | (?P<attribute>@\[)
-    | (?P<open>[(\[{⟨])
-    | (?P<close>[)\]}⟩])
+    | (?P<open>[(\[{⟨⦃])
+    | (?P<close>[)\]}⟩⦄])
     | (?P<body>:=)
     """,
     re.VERBOSE | re.DOTALL,

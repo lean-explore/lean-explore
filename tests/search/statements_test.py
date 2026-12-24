@@ -17,6 +17,10 @@ from lean_explore.search.statements import statement_text
         'theorem a : f "x := (" = 1',
         "theorem a : f '(' = 1",
         "theorem «a := b» : 1 = 1",
+        'theorem a : r#"a" := b"# = r"\\"',
+        'theorem a : r#""--"# = b',
+        "theorem a (h : let c := f' ')'; let d := c; c = d) : True",
+        "theorem a ⦃h : let T := True; T⦄ : True",
         "theorem a : f ⟨x := 1⟩ {y := 2} [z := 3]",
     ],
 )
@@ -34,6 +38,8 @@ def test_statement_ends_at_the_body(statement):
         ("attribute [reassoc (attr := simp)] a b", None),
         ("@[to_dual (attr := simps!)\n/-- cut short", None),
         ("/-- never closed, x := 1", None),
+        ('theorem a : f "cut := short', None),
+        ("theorem «cut := short", None),
         ("structure S where\n  a : Nat", None),
         ("def broken (x : Nat := 0 : Nat", "def broken (x : Nat"),
         (
@@ -46,3 +52,9 @@ def test_statement_ends_at_the_body(statement):
 def test_source_without_a_clear_body(source, statement):
     """Source without a body is kept; open brackets fall back to the first one."""
     assert statement_text(source) == (source if statement is None else statement)
+
+
+def test_many_quotes_are_scanned_in_linear_time():
+    """Escaped quotes do not make the scanner start over at each of them."""
+    source = 'axiom a : (r#"' + '\\"' * 200_000 + "#).length = 0"
+    assert statement_text(source) == source
