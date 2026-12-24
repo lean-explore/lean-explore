@@ -250,10 +250,9 @@ class LibraryReader:
         Raises:
             ValueError: If more than MAX_DECLARATIONS are asked for.
         """
-        wanted = list(dict.fromkeys(declaration_ids))
-        if len(wanted) > MAX_DECLARATIONS:
+        if len(declaration_ids) > MAX_DECLARATIONS:
             raise ValueError(f"Ask for at most {MAX_DECLARATIONS} ids at once.")
-        wanted = [number for number in wanted if 0 <= number <= _MAX_ID]
+        wanted = [i for i in dict.fromkeys(declaration_ids) if 0 <= i <= _MAX_ID]
         with Session(self._engine) as session:
             return self._load(session, wanted)
 

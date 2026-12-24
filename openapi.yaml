@@ -376,6 +376,7 @@ paths:
           description: Words of a name or topic. Left out, every package is listed.
           schema:
             type: string
+            maxLength: 1000
         - name: limit
           in: query
           required: false
@@ -383,6 +384,7 @@ paths:
           schema:
             type: integer
             default: 20
+            minimum: 1
             maximum: 500
       responses:
         '200':
@@ -411,6 +413,7 @@ paths:
           description: A package or folder, as Mathlib/Topology or Mathlib.Topology.
           schema:
             type: string
+            maxLength: 1000
         - name: limit
           in: query
           required: false
@@ -418,6 +421,7 @@ paths:
           schema:
             type: integer
             default: 200
+            minimum: 1
             maximum: 500
         - name: offset
           in: query
@@ -426,6 +430,7 @@ paths:
           schema:
             type: integer
             default: 0
+            minimum: 0
       responses:
         '200':
           description: Success.
@@ -459,6 +464,7 @@ paths:
           description: A file, as Mathlib/Topology/Basic or Mathlib.Topology.Basic.
           schema:
             type: string
+            maxLength: 1000
         - name: limit
           in: query
           required: false
@@ -466,6 +472,7 @@ paths:
           schema:
             type: integer
             default: 100
+            minimum: 1
             maximum: 500
         - name: offset
           in: query
@@ -474,6 +481,7 @@ paths:
           schema:
             type: integer
             default: 0
+            minimum: 0
       responses:
         '200':
           description: Success.

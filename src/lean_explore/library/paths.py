@@ -129,39 +129,44 @@ class IndexTree:
             raise ValueError("The path is too long.")
         # A module may itself end in a part named 'lean', so the path is tried
         # as it is before the ending of a file name is taken off.
-        parts = split_path(path)
-        if parts and self._exists(parts):
-            return parts, None
-        path = path.strip().removesuffix(".lean")
-        parts = split_path(path)
-        if parts and self._exists(parts):
-            return parts, None
-        # The name of a package may itself hold dots or, as a repository, a
-        # slash, so the whole path is tried as a name before its first part.
-        packages = self.packages()
-        package = find_package(path, packages)
-        rest: Path = ()
-        if package is None and "/" in path:
-            first, _, remainder = path.strip().partition("/")
-            package, rest = find_package(first, packages), split_path(remainder)
-            # 'Tau Ceti/Algebra' leaves out the library, which only a package
-            # with a single one allows.
-            if (
-                package
-                and len(package.libraries) == 1
-                and rest[:1] != package.libraries
-            ):
-                rest = (*package.libraries, *rest)
-        if package is not None:
-            if not rest and len(package.libraries) > 1:
-                return (), package
-            rest = rest or package.libraries
-            if rest[0] in package.libraries and self._exists(rest):
-                return rest, None
+        path = path.strip()
+        for written in dict.fromkeys((path, path.removesuffix(".lean"))):
+            parts = split_path(written)
+            if parts and self._exists(parts):
+                return parts, None
+            found = self._in_package(written)
+            if found is not None:
+                return found
         same = self._ignoring_case(parts)
         if len(same) == 1:
             return same[0], None
         raise PathNotFoundError(self._not_found(path, same or self._similar(parts)))
+
+    def _in_package(self, path: str) -> tuple[Path, CatalogEntry | None] | None:
+        """Find what a path names that is or starts with the name of a package.
+
+        Returns:
+            What resolve does, or None if no package has such a path.
+        """
+        # A repository, which also names its package, holds a slash, so the
+        # whole path is tried as a name before its first part.
+        packages = self.packages()
+        package = find_package(path, packages)
+        rest: Path = ()
+        if package is None and "/" in path:
+            first, _, remainder = path.partition("/")
+            package, rest = find_package(first, packages), split_path(remainder)
+        if package is None:
+            return None
+        if not rest and len(package.libraries) > 1:
+            return (), package
+        # 'Tau Ceti/Algebra' leaves out the library, which only a package with
+        # a single one allows.
+        if len(package.libraries) == 1 and rest[:1] != package.libraries:
+            rest = (*package.libraries, *rest)
+        if rest[0] in package.libraries and self._exists(rest):
+            return rest, None
+        return None
 
     @staticmethod
     def _not_found(path: str, close: list[Path]) -> str:

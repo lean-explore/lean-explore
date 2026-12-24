@@ -171,6 +171,10 @@ class TestListFiles:
         assert tree.resolve("A.lean")[0] == ("A", "lean")
         assert tree.resolve("B.lean")[0] == ("B",)
 
+        tree = IndexTree([("Init.A.lean", 1), ("Init.A", 1), ("Std.B", 1)])
+        assert tree.resolve("Lean core/Init/A.lean")[0] == ("Init", "A", "lean")
+        assert tree.resolve("Lean core/Std/B.lean")[0] == ("Std", "B")
+
     def test_an_endless_path_is_refused(self, reader: LibraryReader):
         """Looking for similar paths takes time in proportion to the length."""
         with pytest.raises(ValueError, match="too long"):
@@ -229,4 +233,4 @@ class TestGetByIds:
     def test_number_is_limited(self, reader: LibraryReader):
         """One request cannot ask for the whole index."""
         with pytest.raises(ValueError, match="at most 50"):
-            reader.get_by_ids(list(range(51)))
+            reader.get_by_ids([1] * 51)

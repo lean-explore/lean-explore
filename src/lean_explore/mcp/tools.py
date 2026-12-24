@@ -171,8 +171,10 @@ async def search(
         A dictionary containing slim search results with id, name, and description.
     """
     logger.info("MCP search tool called; input omitted.")
-    response = await _get_backend(ctx).search(
-        query=query, limit=limit, packages=expand_package_names(packages)
+    response = await _read(
+        _get_backend(ctx).search(
+            query=query, limit=limit, packages=expand_package_names(packages)
+        )
     )
     cutoff = 0.0 if include_weak_matches else min_relevance_from_env()
     selected = select_relevant(response.results, cutoff)

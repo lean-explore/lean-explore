@@ -317,15 +317,27 @@ class TestBackendFailures:
             assert "index unavailable" in result.content[0].text
 
 
-async def test_database_errors_do_not_show_the_statement(backend: FakeBackend):
+@pytest.mark.parametrize(
+    ("tool", "method", "arguments"),
+    [
+        ("search", "search", {"query": "q"}),
+        ("search_packages", "search_packages", {}),
+        ("list_files", "list_files", {"path": "Test"}),
+        ("get_file_contents", "get_file_contents", {"path": "Test"}),
+        ("get_module", "get_by_ids", {"declaration_ids": [1]}),
+    ],
+)
+async def test_database_errors_do_not_show_the_statement(
+    backend: FakeBackend, tool: str, method: str, arguments: dict
+):
     """What the index is asked, and with which values, stays on the server."""
 
-    async def fail(_ids):
+    async def fail(*_args, **_options):
         raise OperationalError("SELECT secret", {"id": 1}, Exception("no such table"))
 
-    backend.get_by_ids = fail
+    setattr(backend, method, fail)
     async with connect(backend) as client:
-        result = await client.call_tool("get_module", {"declaration_ids": [1]})
+        result = await client.call_tool(tool, arguments)
 
     assert result.isError
     assert "could not be read" in result.content[0].text
