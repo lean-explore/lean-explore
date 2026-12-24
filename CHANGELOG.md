@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The per-field MCP tools take `declaration_ids`, a list of up to 20 ids, in
   place of `declaration_id`, and return `results` and `not_found`.
   `get_dependencies` returns a list of names instead of a JSON string.
+- The MCP server is named `LeanExplore` and reports this package's version. Its
+  tool descriptions say what each tool returns, without naming other tools.
 
 ### Removed
 - The deprecated MCP `search` tool that returned every field of every result.
