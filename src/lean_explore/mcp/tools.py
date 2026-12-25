@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from lean_explore.library.catalog import expand_package_names
 from lean_explore.mcp.app import AppContext, mcp_app
-from lean_explore.mcp.backend import SearchBackend
+from lean_explore.mcp.backend import SearchBackend, SummaryBackend
 from lean_explore.mcp.schemas import (
     DependenciesResultDict,
     DescriptionResultDict,
@@ -159,18 +159,33 @@ async def search(
         description.
     """
     logger.info("MCP search tool called; input omitted.")
-    response = await _read(
-        _get_backend(ctx).search(
-            query=query, limit=limit, packages=expand_package_names(packages)
+    backend = _get_backend(ctx)
+    nothing_found = NOTHING_IN_PACKAGES if packages else None
+    if isinstance(backend, SummaryBackend):
+        summary_response = await _read(
+            backend.search_summary(
+                query=query,
+                limit=limit,
+                packages=packages,
+                include_weak_matches=include_weak_matches,
+            )
         )
-    )
-    summary_response = summarize_search(
-        response.query,
-        response.results,
-        include_weak_matches=include_weak_matches,
-        nothing_found=NOTHING_IN_PACKAGES if packages else None,
-    )
-    summary_response.feedback_token = response.feedback_token
+        summary_response.processing_time_ms = None
+        if not summary_response.results:
+            summary_response.note = nothing_found
+    else:
+        response = await _read(
+            backend.search(
+                query=query, limit=limit, packages=expand_package_names(packages)
+            )
+        )
+        summary_response = summarize_search(
+            response.query,
+            response.results,
+            include_weak_matches=include_weak_matches,
+            nothing_found=nothing_found,
+        )
+        summary_response.feedback_token = response.feedback_token
     return cast(
         SearchSummaryResponseDict, summary_response.model_dump(exclude_none=True)
     )

@@ -166,8 +166,8 @@ shown, and `omitted_weak_matches` says how many were left out. When the best
 score is below 0.4, `note` says that there is no confident match. If the model
 fails or times out, or the style has none, every result is returned. Set
 `LEAN_EXPLORE_MCP_MIN_RELEVANCE` on the server to change the cutoff; `0` keeps
-everything. Scores do not travel through the REST API, so a server started
-with `--backend api` returns every result.
+everything. A server started with `--backend api` leaves this to the website, so
+the setting has no effect on it.
 
 The search style is the server's choice: set `LEAN_EXPLORE_RANKING` to change it.
 

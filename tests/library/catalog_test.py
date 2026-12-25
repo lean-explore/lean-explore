@@ -73,3 +73,9 @@ def test_find_package_ignores_an_empty_name():
 def test_expand_package_names(names, expanded):
     """Packages become their libraries; other names stay as they are."""
     assert expand_package_names(names) == expanded
+
+
+def test_expand_package_names_can_keep_to_a_library():
+    """A name of both a package and a library can mean only the library."""
+    names = expand_package_names(["VCVio", "Lean core"], prefer_libraries=True)
+    assert names == ["VCVio", "Init", "Std", "Lean"]

@@ -13,6 +13,7 @@ from lean_explore.models import (
     PackageList,
     SearchResponse,
     SearchResult,
+    SearchSummaryResponse,
 )
 
 
@@ -60,4 +61,23 @@ class SearchBackend(Protocol):
 
         Raises PathNotFoundError when the path names no file.
         """
+        ...
+
+
+@runtime_checkable
+class SummaryBackend(Protocol):
+    """A backend whose server summarizes a search itself.
+
+    The API's answers do not say how relevant a result is, so only its server
+    can leave out the weak matches.
+    """
+
+    async def search_summary(
+        self,
+        query: str,
+        limit: int = 10,
+        packages: list[str] | None = None,
+        include_weak_matches: bool = False,
+    ) -> SearchSummaryResponse:
+        """Search for short results, without those that probably do not fit."""
         ...

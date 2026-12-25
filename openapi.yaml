@@ -78,6 +78,35 @@ components:
           description: Natural language description of the declaration.
           example: "The sum of two natural numbers is the same regardless of order."
 
+    DeclarationFields:
+      type: object
+      description: >-
+        A declaration as asked for with the fields parameter. Each field is as
+        in SearchResult; those not asked for are absent.
+      required: [id, name]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        module:
+          type: string
+        docstring:
+          type: string
+          nullable: true
+        source_text:
+          type: string
+        source_link:
+          type: string
+        dependencies:
+          type: string
+          nullable: true
+        informalization:
+          type: string
+          nullable: true
+
     SearchResponse:
       type: object
       description: Response from a search operation.
@@ -88,7 +117,7 @@ components:
       properties:
         query:
           type: string
-          description: The original search query string.
+          description: The search query, without spaces around it.
           example: "commutative addition"
         results:
           type: array
@@ -266,6 +295,24 @@ components:
           type: string
           example: "The index has no folder or file 'Mathlib/Topolgy'. Did you mean: Mathlib/Topology?"
 
+    ValidationError:
+      type: object
+      description: Which parameters are missing or out of range.
+      required: [msg, detail]
+      properties:
+        msg:
+          type: string
+          example: "Input validation failed"
+        detail:
+          type: object
+          description: What is wrong with each parameter, by its name.
+          additionalProperties:
+            type: array
+            items:
+              type: string
+          example:
+            limit: ["Input should be less than or equal to 200"]
+
     ApiError:
       type: object
       description: Error response.
@@ -306,10 +353,21 @@ paths:
         - name: packages
           in: query
           required: false
-          description: Comma-separated names of the packages to search.
+          description: >-
+            Comma-separated names of the packages or libraries to search. A name
+            of both, such as VCVio, means the library.
           schema:
             type: string
           example: "Mathlib,Lean core"
+        - name: ranking
+          in: query
+          required: false
+          description: >-
+            Search style, such as tree+jev. Left out, the server chooses. A
+            style it does not offer is refused with those it does.
+          schema:
+            type: string
+            maxLength: 32
       responses:
         '200':
           description: Successful search.
@@ -318,11 +376,17 @@ paths:
               schema:
                 $ref: '#/components/schemas/SearchResponse'
         '400':
-          description: Bad Request - Invalid or missing query.
+          description: Bad Request - The ranking is not one the server offers.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/BrowsingError'
+        '422':
+          description: A parameter is missing or out of range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
         '429':
           description: Too Many Requests - Per-IP search limit of 30 requests per minute exceeded.
           content:
@@ -341,8 +405,9 @@ paths:
       summary: Search Declarations, Short Results
       description: >-
         The same search with only an id, name, module, and short description per
-        result, for agents. Results that probably do not fit are left out. Read
-        more about those you choose with /declarations and its fields.
+        result, for agents. Past the first three, results that the server rates
+        as unlikely to fit are left out; without ratings all are kept. Read more
+        about those you choose with /declarations and its fields.
       operationId: searchDeclarationsSummary
       tags:
         - Search
@@ -366,7 +431,9 @@ paths:
         - name: packages
           in: query
           required: false
-          description: Comma-separated names of the packages to search.
+          description: >-
+            Comma-separated names of the packages or libraries to search. A name
+            of both, such as VCVio, means the whole package.
           schema:
             type: string
           example: "Mathlib,Lean core"
@@ -377,6 +444,15 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: ranking
+          in: query
+          required: false
+          description: >-
+            Search style, such as tree+jev. Left out, the server chooses. A
+            style it does not offer is refused with those it does.
+          schema:
+            type: string
+            maxLength: 32
       responses:
         '200':
           description: Successful search.
@@ -384,12 +460,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SearchSummary'
+        '400':
+          description: Bad Request - The ranking is not one the server offers.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
         '422':
           description: A parameter is missing or out of range.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/ValidationError'
 
   /declarations/{declaration_id}:
     get:
@@ -422,7 +504,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SearchResult'
+                anyOf:
+                  - $ref: '#/components/schemas/SearchResult'
+                  - $ref: '#/components/schemas/DeclarationFields'
         '400':
           description: Bad Request - No such field.
           content:
@@ -484,7 +568,9 @@ paths:
                     description: >-
                       Those that exist, in the order asked for.
                     items:
-                      $ref: '#/components/schemas/SearchResult'
+                      anyOf:
+                        - $ref: '#/components/schemas/SearchResult'
+                        - $ref: '#/components/schemas/DeclarationFields'
         '400':
           description: Bad Request - A parameter is missing or out of range.
           content:

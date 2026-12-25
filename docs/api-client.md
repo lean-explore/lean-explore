@@ -84,9 +84,9 @@ async def search_summary(
 ```
 
 The same search with short results, for an agent that pays for all it reads.
-Each has only an id, a name, a module, and a short description, and results
-that probably do not fit the query are left out unless `include_weak_matches`
-is set. Returns a
+Each has only an id, a name, a module, and a short description. Results that
+probably do not fit the query are left out as in the
+[MCP `search` tool](./mcp-server.md), unless `include_weak_matches` is set. Returns a
 [`SearchSummaryResponse`](./data-models.md#searchsummaryresponse). Read more
 about the results you choose with `get_fields()`.
 
