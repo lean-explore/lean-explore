@@ -83,7 +83,9 @@ async def search_summary(
 ) -> SearchSummaryResponse
 ```
 
-The same search with short results, for an agent that pays for all it reads.
+A search with short results, for an agent that pays for all it reads. It ranks
+as the MCP `search` tool does, so its results can differ a little from
+`search()`.
 Each has only an id, a name, a module, and a short description. Results that
 probably do not fit the query are left out as in the
 [MCP `search` tool](./mcp-server.md), unless `include_weak_matches` is set. Returns a

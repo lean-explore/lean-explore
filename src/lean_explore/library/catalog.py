@@ -220,8 +220,9 @@ def expand_package_names(
 
     Args:
         names: Names of packages and libraries, or None.
-        prefer_libraries: Whether a name of both, such as 'VCVio', means only
-            the library.
+        prefer_libraries: Whether a name that may be a library's means only
+            that library. Then 'VCVio' is the library, and only a package's
+            exact name stands for it: 'LeanCore' is not 'Lean core'.
 
     Returns:
         The names to filter by, without repeats, or None for no filter.
@@ -234,6 +235,8 @@ def expand_package_names(
     expanded: list[str] = []
     for name in names:
         entry = None if name in libraries else find_package(name)
+        if prefer_libraries and entry and entry.name != name:
+            entry = None
         expanded.extend(entry.libraries if entry else (name,))
     return list(dict.fromkeys(expanded))
 

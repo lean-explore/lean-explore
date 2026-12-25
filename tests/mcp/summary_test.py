@@ -1,5 +1,6 @@
 """Tests for turning search results into a summary."""
 
+from lean_explore.mcp.relevance import MIN_RELEVANCE_ENV
 from lean_explore.mcp.summary import NO_CONFIDENT_MATCH, summarize_search
 from lean_explore.models import SearchResult
 
@@ -19,8 +20,9 @@ def result(declaration_id: int, relevance: float | None) -> SearchResult:
     )
 
 
-def test_weak_matches_are_left_out_and_counted():
+def test_weak_matches_are_left_out_and_counted(monkeypatch):
     """What stays is short; what goes is counted, unless it is asked for."""
+    monkeypatch.delenv(MIN_RELEVANCE_ENV, raising=False)
     results = [result(i, r) for i, r in enumerate([0.9, 0.5, 0.3, 0.05, 0.01])]
 
     summary = summarize_search("q", results)

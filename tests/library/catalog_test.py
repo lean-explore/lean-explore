@@ -79,3 +79,5 @@ def test_expand_package_names_can_keep_to_a_library():
     """A name of both a package and a library can mean only the library."""
     names = expand_package_names(["VCVio", "Lean core"], prefer_libraries=True)
     assert names == ["VCVio", "Init", "Std", "Lean"]
+    # A library that no entry claims is not taken for a package like it.
+    assert expand_package_names(["LeanCore"], prefer_libraries=True) == ["LeanCore"]

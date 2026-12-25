@@ -288,7 +288,7 @@ components:
 
     BrowsingError:
       type: object
-      description: Why a browsing request failed.
+      description: Why a request failed.
       required: [error]
       properties:
         error:
@@ -359,6 +359,16 @@ paths:
           schema:
             type: string
           example: "Mathlib,Lean core"
+        - name: pkg
+          in: query
+          required: false
+          description: The same filter as packages, one name each time it is given.
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
         - name: ranking
           in: query
           required: false
@@ -388,26 +398,30 @@ paths:
               schema:
                 $ref: '#/components/schemas/ValidationError'
         '429':
-          description: Too Many Requests - Per-IP search limit of 30 requests per minute exceeded.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          description: Too Many Requests - The body is not JSON.
         '500':
           description: Internal Server Error.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/BrowsingError'
+        '503':
+          description: The search engine is not available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
 
   /search/summary:
     get:
       summary: Search Declarations, Short Results
       description: >-
-        The same search with only an id, name, module, and short description per
-        result, for agents. Past the first three, results that the server rates
-        as unlikely to fit are left out; without ratings all are kept. Read more
-        about those you choose with /declarations and its fields.
+        A search for agents, with only an id, name, module, and short
+        description per result. It ranks as the MCP search tool does, so its
+        results can differ a little from those of /search. When the server
+        rates results, those past the first three that it does not rate as
+        likely to fit are left out. Read more about those you choose with
+        /declarations and its fields.
       operationId: searchDeclarationsSummary
       tags:
         - Search
@@ -444,6 +458,16 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: pkg
+          in: query
+          required: false
+          description: The same filter as packages, one name each time it is given.
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
         - name: ranking
           in: query
           required: false
@@ -472,6 +496,20 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ValidationError'
+        '429':
+          description: Too Many Requests - The body is not JSON.
+        '500':
+          description: Internal Server Error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
+        '503':
+          description: The search engine is not available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
 
   /declarations/{declaration_id}:
     get:
@@ -520,17 +558,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '429':
-          description: Too Many Requests - Per-IP declaration limit of 240 requests per minute exceeded.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          description: Too Many Requests - The body is not JSON.
         '500':
           description: Internal Server Error.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/BrowsingError'
+        '503':
+          description: The search engine is not available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
 
   /declarations:
     get:
