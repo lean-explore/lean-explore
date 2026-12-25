@@ -105,6 +105,47 @@ components:
           description: Server-side processing time in milliseconds.
           example: 45
 
+    SearchSummary:
+      type: object
+      description: Short results of a search.
+      required: [query, results, count]
+      properties:
+        query:
+          type: string
+          example: "compact set"
+        results:
+          type: array
+          items:
+            type: object
+            required: [id, name, module]
+            properties:
+              id:
+                type: integer
+                format: int64
+              name:
+                type: string
+                example: "IsCompact"
+              module:
+                type: string
+                example: "Mathlib.Topology.Defs.Filter"
+              description:
+                type: string
+                nullable: true
+                example: "Compact set."
+        count:
+          type: integer
+        omitted_weak_matches:
+          type: integer
+          nullable: true
+          description: How many results were left out as unlikely to fit, if any.
+        note:
+          type: string
+          nullable: true
+          description: Advice, e.g., that no result is a confident match.
+        processing_time_ms:
+          type: integer
+          nullable: true
+
     PackageSummary:
       type: object
       description: One package of the index.
@@ -255,11 +296,20 @@ paths:
         - name: limit
           in: query
           required: false
-          description: Maximum number of results to return (default 20).
+          description: Maximum number of results to return.
           schema:
             type: integer
-            default: 20
+            default: 50
+            minimum: 1
+            maximum: 200
           example: 10
+        - name: packages
+          in: query
+          required: false
+          description: Comma-separated names of the packages to search.
+          schema:
+            type: string
+          example: "Mathlib,Lean core"
       responses:
         '200':
           description: Successful search.
@@ -286,6 +336,61 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
 
+  /search/summary:
+    get:
+      summary: Search Declarations, Short Results
+      description: >-
+        The same search with only an id, name, module, and short description per
+        result, for agents. Results that probably do not fit are left out. Read
+        more about those you choose with /declarations and its fields.
+      operationId: searchDeclarationsSummary
+      tags:
+        - Search
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: The search query string.
+          schema:
+            type: string
+          example: "compact set"
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of results to return.
+          schema:
+            type: integer
+            default: 10
+            minimum: 1
+            maximum: 200
+        - name: packages
+          in: query
+          required: false
+          description: Comma-separated names of the packages to search.
+          schema:
+            type: string
+          example: "Mathlib,Lean core"
+        - name: include_weak_matches
+          in: query
+          required: false
+          description: Also return the results that probably do not fit.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Successful search.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchSummary'
+        '422':
+          description: A parameter is missing or out of range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+
   /declarations/{declaration_id}:
     get:
       summary: Get Declaration by ID
@@ -302,6 +407,15 @@ paths:
             type: integer
             format: int64
           example: 12345
+        - name: fields
+          in: query
+          required: false
+          description: >-
+            Comma-separated fields to return, e.g., source_text,docstring. The
+            id and name are always returned. Left out, every field is returned.
+          schema:
+            type: string
+          example: "source_text,docstring"
       responses:
         '200':
           description: Successfully retrieved declaration.
@@ -309,6 +423,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/SearchResult'
+        '400':
+          description: Bad Request - No such field.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
         '404':
           description: Not Found - Declaration does not exist.
           content:
@@ -341,6 +461,15 @@ paths:
           description: Comma-separated declaration IDs, at most 50.
           schema:
             type: string
+        - name: fields
+          in: query
+          required: false
+          description: >-
+            Comma-separated fields to return, e.g., source_text,docstring. The
+            id and name are always returned. Left out, every field is returned.
+          schema:
+            type: string
+          example: "source_text,docstring"
       responses:
         '200':
           description: Success.

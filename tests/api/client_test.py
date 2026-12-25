@@ -252,3 +252,70 @@ class TestBrowsing:
 
         with pytest.raises(httpx.HTTPStatusError):
             await ApiClient().list_files("A")
+
+
+class TestApiClientSummaries:
+    """Tests for short results and for reading only some fields."""
+
+    async def test_search_summary(self, api):
+        """The request names the filter, and the answer becomes a summary."""
+        api["handler"] = lambda request: httpx.Response(
+            200,
+            json={
+                "query": "compact",
+                "results": [
+                    {"id": 1, "name": "IsCompact", "module": "M", "description": None}
+                ],
+                "count": 1,
+                "omitted_weak_matches": 4,
+                "note": None,
+                "processing_time_ms": 12,
+            },
+        )
+        found = await ApiClient().search_summary(
+            "compact", limit=5, packages=["Mathlib", "Lean core"]
+        )
+
+        assert found.results[0].name == "IsCompact"
+        assert found.omitted_weak_matches == 4
+        request = api["requests"][0]
+        assert request.url.path.endswith("/search/summary")
+        assert dict(request.url.params) == {
+            "q": "compact",
+            "limit": "5",
+            "packages": "Mathlib,Lean core",
+        }
+
+    async def test_weak_matches_are_asked_for(self, api):
+        """The option reaches the server only when it is set."""
+        api["handler"] = lambda request: httpx.Response(
+            200, json={"query": "x", "results": [], "count": 0}
+        )
+        await ApiClient().search_summary("x", include_weak_matches=True)
+        assert api["requests"][0].url.params["include_weak_matches"] == "true"
+
+    async def test_get_fields(self, api):
+        """Only the fields asked for are requested, for all ids at once."""
+        rows = [{"id": 2, "name": "b", "source_text": "def b"}]
+        api["handler"] = lambda request: httpx.Response(200, json={"results": rows})
+
+        assert await ApiClient().get_fields([2, 9], ["source_text"]) == rows
+        assert dict(api["requests"][0].url.params) == {
+            "ids": "2,9",
+            "fields": "source_text",
+        }
+
+    async def test_get_fields_without_anything_to_ask(self, api):
+        """No ids need no request, and no fields would mean every field."""
+        assert await ApiClient().get_fields([], ["name"]) == []
+        with pytest.raises(ValueError, match="at least one"):
+            await ApiClient().get_fields([1], [])
+        assert api["requests"] == []
+
+    async def test_unknown_field(self, api):
+        """The server's message says which fields there are."""
+        api["handler"] = lambda request: httpx.Response(
+            400, json={"error": "There is no field 'x'."}
+        )
+        with pytest.raises(ValueError, match="no field 'x'"):
+            await ApiClient().get_fields([1], ["x"])
