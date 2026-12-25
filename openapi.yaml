@@ -78,6 +78,35 @@ components:
           description: Natural language description of the declaration.
           example: "The sum of two natural numbers is the same regardless of order."
 
+    DeclarationFields:
+      type: object
+      description: >-
+        A declaration as asked for with the fields parameter. Each field is as
+        in SearchResult; those not asked for are absent.
+      required: [id, name]
+      additionalProperties: false
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        module:
+          type: string
+        docstring:
+          type: string
+          nullable: true
+        source_text:
+          type: string
+        source_link:
+          type: string
+        dependencies:
+          type: string
+          nullable: true
+        informalization:
+          type: string
+          nullable: true
+
     SearchResponse:
       type: object
       description: Response from a search operation.
@@ -88,7 +117,7 @@ components:
       properties:
         query:
           type: string
-          description: The original search query string.
+          description: The search query, without spaces around it.
           example: "commutative addition"
         results:
           type: array
@@ -104,6 +133,47 @@ components:
           nullable: true
           description: Server-side processing time in milliseconds.
           example: 45
+
+    SearchSummary:
+      type: object
+      description: Short results of a search.
+      required: [query, results, count]
+      properties:
+        query:
+          type: string
+          example: "compact set"
+        results:
+          type: array
+          items:
+            type: object
+            required: [id, name, module]
+            properties:
+              id:
+                type: integer
+                format: int64
+              name:
+                type: string
+                example: "IsCompact"
+              module:
+                type: string
+                example: "Mathlib.Topology.Defs.Filter"
+              description:
+                type: string
+                nullable: true
+                example: "Compact set."
+        count:
+          type: integer
+        omitted_weak_matches:
+          type: integer
+          nullable: true
+          description: How many results were left out as unlikely to fit, if any.
+        note:
+          type: string
+          nullable: true
+          description: Advice, e.g., that no result is a confident match.
+        processing_time_ms:
+          type: integer
+          nullable: true
 
     PackageSummary:
       type: object
@@ -218,12 +288,30 @@ components:
 
     BrowsingError:
       type: object
-      description: Why a browsing request failed.
+      description: Why a request failed.
       required: [error]
       properties:
         error:
           type: string
           example: "The index has no folder or file 'Mathlib/Topolgy'. Did you mean: Mathlib/Topology?"
+
+    ValidationError:
+      type: object
+      description: Which parameters are missing or out of range.
+      required: [msg, detail]
+      properties:
+        msg:
+          type: string
+          example: "Input validation failed"
+        detail:
+          type: object
+          description: What is wrong with each parameter, by its name.
+          additionalProperties:
+            type: array
+            items:
+              type: string
+          example:
+            limit: ["Input should be less than or equal to 200"]
 
     ApiError:
       type: object
@@ -255,11 +343,41 @@ paths:
         - name: limit
           in: query
           required: false
-          description: Maximum number of results to return (default 20).
+          description: Maximum number of results to return.
           schema:
             type: integer
-            default: 20
+            default: 50
+            minimum: 1
+            maximum: 200
           example: 10
+        - name: packages
+          in: query
+          required: false
+          description: >-
+            Comma-separated names of the packages or libraries to search. A name
+            of both, such as VCVio, means the library.
+          schema:
+            type: string
+          example: "Mathlib,Lean core"
+        - name: pkg
+          in: query
+          required: false
+          description: The same filter as packages, one name each time it is given.
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
+        - name: ranking
+          in: query
+          required: false
+          description: >-
+            Search style, such as tree+jev. Left out, the server chooses. A
+            style it does not offer is refused with those it does.
+          schema:
+            type: string
+            maxLength: 32
       responses:
         '200':
           description: Successful search.
@@ -268,23 +386,130 @@ paths:
               schema:
                 $ref: '#/components/schemas/SearchResponse'
         '400':
-          description: Bad Request - Invalid or missing query.
+          description: Bad Request - The ranking is not one the server offers.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/BrowsingError'
+        '422':
+          description: A parameter is missing or out of range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
         '429':
-          description: Too Many Requests - Per-IP search limit of 30 requests per minute exceeded.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          description: Too Many Requests - The body is not JSON.
         '500':
           description: Internal Server Error.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/BrowsingError'
+        '503':
+          description: The search engine is not available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
+
+  /search/summary:
+    get:
+      summary: Search Declarations, Short Results
+      description: >-
+        A search for agents, with only an id, name, module, and short
+        description per result. It ranks as the MCP search tool does, so its
+        results can differ a little from those of /search. When the server
+        rates results, those past the first three that it does not rate as
+        likely to fit are left out. Read more about those you choose with
+        /declarations and its fields.
+      operationId: searchDeclarationsSummary
+      tags:
+        - Search
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: The search query string.
+          schema:
+            type: string
+          example: "compact set"
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of results to return.
+          schema:
+            type: integer
+            default: 10
+            minimum: 1
+            maximum: 200
+        - name: packages
+          in: query
+          required: false
+          description: >-
+            Comma-separated names of the packages or libraries to search. A name
+            of both, such as VCVio, means the whole package.
+          schema:
+            type: string
+          example: "Mathlib,Lean core"
+        - name: include_weak_matches
+          in: query
+          required: false
+          description: Also return the results that probably do not fit.
+          schema:
+            type: boolean
+            default: false
+        - name: pkg
+          in: query
+          required: false
+          description: The same filter as packages, one name each time it is given.
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
+        - name: ranking
+          in: query
+          required: false
+          description: >-
+            Search style, such as tree+jev. Left out, the server chooses. A
+            style it does not offer is refused with those it does.
+          schema:
+            type: string
+            maxLength: 32
+      responses:
+        '200':
+          description: Successful search.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchSummary'
+        '400':
+          description: Bad Request - The ranking is not one the server offers.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
+        '422':
+          description: A parameter is missing or out of range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+        '429':
+          description: Too Many Requests - The body is not JSON.
+        '500':
+          description: Internal Server Error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
+        '503':
+          description: The search engine is not available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
 
   /declarations/{declaration_id}:
     get:
@@ -302,13 +527,30 @@ paths:
             type: integer
             format: int64
           example: 12345
+        - name: fields
+          in: query
+          required: false
+          description: >-
+            Comma-separated fields to return, e.g., source_text,docstring. The
+            id and name are always returned. Left out, every field is returned.
+          schema:
+            type: string
+          example: "source_text,docstring"
       responses:
         '200':
           description: Successfully retrieved declaration.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SearchResult'
+                anyOf:
+                  - $ref: '#/components/schemas/SearchResult'
+                  - $ref: '#/components/schemas/DeclarationFields'
+        '400':
+          description: Bad Request - No such field.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
         '404':
           description: Not Found - Declaration does not exist.
           content:
@@ -316,17 +558,19 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiError'
         '429':
-          description: Too Many Requests - Per-IP declaration limit of 240 requests per minute exceeded.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          description: Too Many Requests - The body is not JSON.
         '500':
           description: Internal Server Error.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiError'
+                $ref: '#/components/schemas/BrowsingError'
+        '503':
+          description: The search engine is not available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrowsingError'
 
   /declarations:
     get:
@@ -341,6 +585,15 @@ paths:
           description: Comma-separated declaration IDs, at most 50.
           schema:
             type: string
+        - name: fields
+          in: query
+          required: false
+          description: >-
+            Comma-separated fields to return, e.g., source_text,docstring. The
+            id and name are always returned. Left out, every field is returned.
+          schema:
+            type: string
+          example: "source_text,docstring"
       responses:
         '200':
           description: Success.
@@ -355,7 +608,9 @@ paths:
                     description: >-
                       Those that exist, in the order asked for.
                     items:
-                      $ref: '#/components/schemas/SearchResult'
+                      anyOf:
+                        - $ref: '#/components/schemas/SearchResult'
+                        - $ref: '#/components/schemas/DeclarationFields'
         '400':
           description: Bad Request - A parameter is missing or out of range.
           content:

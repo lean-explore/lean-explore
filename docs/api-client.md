@@ -72,6 +72,26 @@ Raises:
 - `httpx.HTTPStatusError`: the API returned a non-2xx status.
 - `httpx.RequestError`: network, DNS, or timeout failure.
 
+### `search_summary()`
+
+```python
+async def search_summary(
+    query: str,
+    limit: int = 10,
+    packages: list[str] | None = None,
+    include_weak_matches: bool = False,
+) -> SearchSummaryResponse
+```
+
+A search with short results, for an agent that pays for all it reads. It ranks
+as the MCP `search` tool does, so its results can differ a little from
+`search()`.
+Each has only an id, a name, a module, and a short description. Results that
+probably do not fit the query are left out as in the
+[MCP `search` tool](./mcp-server.md), unless `include_weak_matches` is set. Returns a
+[`SearchSummaryResponse`](./data-models.md#searchsummaryresponse). Read more
+about the results you choose with `get_fields()`.
+
 ### `get_by_id()`
 
 ```python
@@ -91,6 +111,17 @@ async def get_by_ids(declaration_ids: list[int]) -> list[SearchResult]
 
 Fetches up to 50 declarations in one request, in the order asked for. Ids that
 do not exist are left out.
+
+### `get_fields()`
+
+```python
+async def get_fields(declaration_ids: list[int], fields: list[str]) -> list[dict]
+```
+
+Fetches only some fields of up to 50 declarations, e.g.,
+`["source_text", "docstring"]`. Each result has those fields, the `id`, and the
+`name`. The fields are those of [`SearchResult`](./data-models.md#searchresult).
+A field that does not exist raises `ValueError`.
 
 ### `search_packages()`, `list_files()`, and `get_file_contents()`
 

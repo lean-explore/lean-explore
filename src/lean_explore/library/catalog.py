@@ -207,7 +207,9 @@ def find_package(
     return None
 
 
-def expand_package_names(names: list[str] | None) -> list[str] | None:
+def expand_package_names(
+    names: list[str] | None, *, prefer_libraries: bool = False
+) -> list[str] | None:
     """Replace the names of packages by those of their libraries.
 
     A search filters by library, while a caller may know a package by the name
@@ -218,6 +220,9 @@ def expand_package_names(names: list[str] | None) -> list[str] | None:
 
     Args:
         names: Names of packages and libraries, or None.
+        prefer_libraries: Whether a name that may be a library's means only
+            that library. Then 'VCVio' is the library, and only a package's
+            exact name stands for it: 'LeanCore' is not 'Lean core'.
 
     Returns:
         The names to filter by, without repeats, or None for no filter.
@@ -225,10 +230,13 @@ def expand_package_names(names: list[str] | None) -> list[str] | None:
     if not names:
         return None
     libraries = {library for entry in CATALOG for library in entry.libraries}
-    libraries -= {entry.name for entry in CATALOG}
+    if not prefer_libraries:
+        libraries -= {entry.name for entry in CATALOG}
     expanded: list[str] = []
     for name in names:
         entry = None if name in libraries else find_package(name)
+        if prefer_libraries and entry and entry.name != name:
+            entry = None
         expanded.extend(entry.libraries if entry else (name,))
     return list(dict.fromkeys(expanded))
 

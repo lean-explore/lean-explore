@@ -5,6 +5,9 @@ import json
 import pytest
 from sqlalchemy.exc import OperationalError
 
+from lean_explore.api import ApiClient
+from lean_explore.mcp.backend import SummaryBackend
+from lean_explore.models import SearchResultSummary, SearchSummaryResponse
 from tests.mcp.conftest import FakeBackend, connect, make_result
 
 FIELD_TOOLS = {
@@ -169,6 +172,63 @@ class TestWeakMatches:
         """The cutoff is read from the environment."""
         monkeypatch.setenv("LEAN_EXPLORE_MCP_MIN_RELEVANCE", "0.5")
         assert (await self._search([0.9, 0.8, 0.7, 0.6, 0.4]))["count"] == 4
+
+
+class SummarizingBackend(FakeBackend):
+    """A backend like the API client, whose server leaves out weak matches."""
+
+    def __init__(self, count: int):
+        """Store how many results a search finds."""
+        super().__init__([])
+        self.count = count
+        self.summary_calls: list[dict[str, object]] = []
+
+    async def search_summary(self, **arguments: object) -> SearchSummaryResponse:
+        """Record the call and answer as the server would."""
+        self.summary_calls.append(arguments)
+        results = [
+            SearchResultSummary(id=i, name="n", module="M") for i in range(self.count)
+        ]
+        return SearchSummaryResponse(
+            query="q",
+            results=results,
+            count=self.count,
+            omitted_weak_matches=4,
+            note="From the server.",
+            processing_time_ms=9,
+        )
+
+
+class TestSummarizingBackend:
+    """Tests for a backend that summarizes a search itself."""
+
+    def test_the_api_client_is_one(self):
+        """The backend of --backend api leaves out weak matches."""
+        assert isinstance(ApiClient(), SummaryBackend)
+
+    async def test_the_server_answers(self):
+        """The request goes on as it is, and so does the answer."""
+        backend = SummarizingBackend(1)
+        arguments = {
+            "query": "q",
+            "limit": 5,
+            "packages": ["Lean core"],
+            "include_weak_matches": True,
+        }
+        async with connect(backend) as client:
+            result = await client.call_tool("search", arguments)
+
+        found = result.structuredContent
+        assert backend.summary_calls == [arguments] and not backend.search_calls
+        assert found["count"] == 1 and found["omitted_weak_matches"] == 4
+        assert found["note"] == "From the server."
+        assert "processing_time_ms" not in json.loads(result.content[0].text)
+
+    async def test_nothing_found_names_the_tool(self):
+        """The advice is about the tools here, not the API's endpoints."""
+        async with connect(SummarizingBackend(0)) as client:
+            result = await client.call_tool("search", {"query": "q", "packages": ["X"]})
+        assert "search_packages" in result.structuredContent["note"]
 
 
 class TestPackageFilter:

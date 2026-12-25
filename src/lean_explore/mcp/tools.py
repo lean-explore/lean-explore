@@ -12,8 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from lean_explore.library.catalog import expand_package_names
 from lean_explore.mcp.app import AppContext, mcp_app
-from lean_explore.mcp.backend import SearchBackend
-from lean_explore.mcp.relevance import min_relevance_from_env, select_relevant
+from lean_explore.mcp.backend import SearchBackend, SummaryBackend
 from lean_explore.mcp.schemas import (
     DependenciesResultDict,
     DescriptionResultDict,
@@ -25,20 +24,11 @@ from lean_explore.mcp.schemas import (
     SourceCodeResultDict,
     SourceLinkResultDict,
 )
-from lean_explore.models.search_types import (
-    SearchResultSummary,
-    SearchSummaryResponse,
-    extract_bold_description,
-)
+from lean_explore.mcp.summary import summarize_search
 
 logger = logging.getLogger(__name__)
 
 Answer = TypeVar("Answer")
-
-NO_CONFIDENT_MATCH = (
-    "No confident match: these are only the closest results. Try rewording the "
-    "query; the index may not have this declaration."
-)
 
 NOTHING_IN_PACKAGES = (
     "Nothing found in these packages. Check their names with search_packages, "
@@ -169,32 +159,33 @@ async def search(
         description.
     """
     logger.info("MCP search tool called; input omitted.")
-    response = await _read(
-        _get_backend(ctx).search(
-            query=query, limit=limit, packages=expand_package_names(packages)
-        )
-    )
-    cutoff = 0.0 if include_weak_matches else min_relevance_from_env()
-    selected = select_relevant(response.results, cutoff)
-    note = None if selected.confident else NO_CONFIDENT_MATCH
-    if packages and not selected.results:
-        note = NOTHING_IN_PACKAGES
-    summary_response = SearchSummaryResponse(
-        query=response.query,
-        results=[
-            SearchResultSummary(
-                id=result.id,
-                name=result.name,
-                module=result.module,
-                description=extract_bold_description(result.informalization),
+    backend = _get_backend(ctx)
+    nothing_found = NOTHING_IN_PACKAGES if packages else None
+    if isinstance(backend, SummaryBackend):
+        summary_response = await _read(
+            backend.search_summary(
+                query=query,
+                limit=limit,
+                packages=packages,
+                include_weak_matches=include_weak_matches,
             )
-            for result in selected.results
-        ],
-        count=len(selected.results),
-        omitted_weak_matches=selected.omitted or None,
-        note=note,
-        feedback_token=response.feedback_token,
-    )
+        )
+        summary_response.processing_time_ms = None
+        if not summary_response.results:
+            summary_response.note = nothing_found
+    else:
+        response = await _read(
+            backend.search(
+                query=query, limit=limit, packages=expand_package_names(packages)
+            )
+        )
+        summary_response = summarize_search(
+            response.query,
+            response.results,
+            include_weak_matches=include_weak_matches,
+            nothing_found=nothing_found,
+        )
+        summary_response.feedback_token = response.feedback_token
     return cast(
         SearchSummaryResponseDict, summary_response.model_dump(exclude_none=True)
     )

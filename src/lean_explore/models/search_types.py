@@ -41,7 +41,7 @@ class SearchResultSummary(BaseModel):
     module: str
     """The module to import, which is also the path of its file."""
 
-    description: str | None
+    description: str | None = None
     """Short description extracted from the informalization bold header."""
 
 

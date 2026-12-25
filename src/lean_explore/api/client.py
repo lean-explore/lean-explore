@@ -12,6 +12,7 @@ from lean_explore.models import (
     PackageList,
     SearchResponse,
     SearchResult,
+    SearchSummaryResponse,
 )
 
 
@@ -84,6 +85,37 @@ class ApiClient:
                 processing_time_ms=data.get("processing_time_ms"),
             )
 
+    async def search_summary(
+        self,
+        query: str,
+        limit: int = 10,
+        packages: list[str] | None = None,
+        include_weak_matches: bool = False,
+    ) -> SearchSummaryResponse:
+        """Search via the API for short results, as an agent would read them.
+
+        Args:
+            query: The search query string.
+            limit: Maximum number of results to return.
+            packages: Filter results to specific packages (e.g., ["Mathlib"]).
+            include_weak_matches: Also return the results that probably do not
+                fit the query, which are otherwise left out.
+
+        Returns:
+            The id, name, module, and short description of each result.
+
+        Raises:
+            ValueError: If the API refuses the request as invalid.
+            httpx.HTTPStatusError: If the API returns an HTTP error status.
+            httpx.RequestError: For network-related issues.
+        """
+        params: dict[str, Any] = {"q": query, "limit": limit}
+        if packages:
+            params["packages"] = ",".join(packages)
+        if include_weak_matches:
+            params["include_weak_matches"] = "true"
+        return SearchSummaryResponse(**await self._get("/search/summary", params))
+
     async def get_by_id(self, declaration_id: int) -> SearchResult | None:
         """Retrieve a declaration by ID via the API.
 
@@ -148,6 +180,30 @@ class ApiClient:
         ids = ",".join(map(str, declaration_ids))
         data = await self._get("/declarations", {"ids": ids})
         return [SearchResult(**item) for item in data["results"]]
+
+    async def get_fields(
+        self, declaration_ids: list[int], fields: list[str]
+    ) -> list[dict[str, Any]]:
+        """Retrieve only some fields of several declarations via the API.
+
+        Args:
+            declaration_ids: Their ids, at most 50.
+            fields: Names of SearchResult fields, e.g., ["source_text"].
+
+        Returns:
+            The id, the name, and those fields of each declaration that
+            exists, in the order asked for, without repeats.
+
+        Raises:
+            ValueError: If no field is given or one does not exist.
+        """
+        if not fields:
+            raise ValueError("Name at least one field.")
+        if not declaration_ids:
+            return []
+        ids = ",".join(map(str, declaration_ids))
+        params = {"ids": ids, "fields": ",".join(fields)}
+        return (await self._get("/declarations", params))["results"]
 
     async def search_packages(
         self, query: str | None = None, limit: int = 20
