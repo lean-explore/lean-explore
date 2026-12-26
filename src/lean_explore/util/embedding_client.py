@@ -82,6 +82,10 @@ class EmbeddingClient:
             self._encode_queries, min(chosen or MAX_QUERY_BATCH, MAX_QUERY_BATCH)
         )
 
+    def stop(self) -> None:
+        """Take no more work and cancel queries that wait, without waiting."""
+        self._model_thread.stop()
+
     def close(self) -> None:
         """Cancel queries that wait, and wait for the model to finish (blocking).
 

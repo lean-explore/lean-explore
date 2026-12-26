@@ -74,11 +74,16 @@ class QueryBatcher:
         self._refuse_in_a_fork()
         return self._thread.submit(function, *arguments)
 
-    def close(self) -> None:
-        """Cancel what is waiting, and wait for what is running (blocking)."""
-        self._thread.shutdown(wait=True, cancel_futures=True)
+    def stop(self) -> None:
+        """Take no more work, and cancel what is waiting."""
+        self._thread.shutdown(wait=False, cancel_futures=True)
         while self._waiting:
             self._waiting.popleft()[1].cancel()
+
+    def close(self) -> None:
+        """Stop, and wait for what is running (blocking)."""
+        self.stop()
+        self._thread.shutdown(wait=True)
 
     def submit(self, text: str) -> "Future[np.ndarray]":
         """Embed a query, together with others that are waiting.

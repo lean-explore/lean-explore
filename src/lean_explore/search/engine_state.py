@@ -262,6 +262,7 @@ class EngineState:
         self._worker_local = threading.local()
         self._client_lock = threading.Lock()
         """Held while a model client is created, so that it is created once."""
+        self._owns_reranker = False
         self._own_embedding_clients: list[EmbeddingClient] = []
         """Those the engine created, and closes; a client it was given it leaves."""
         self._reading_engine = self._make_reading_engine()
@@ -285,8 +286,35 @@ class EngineState:
             return None
         return create_engine(url.set(drivername="sqlite"))
 
+    def _refuse_in_a_fork(self) -> None:
+        """Raise in a forked process, whose parent has kept the engine's threads.
+
+        Takes no lock, as the parent may have held it when it was forked. An
+        engine that has done nothing yet belongs to the process that uses it.
+        """
+        if self._process is None:
+            self._process = os.getpid()
+        elif self._process != os.getpid():
+            raise RuntimeError(
+                "The search engine was used before this process was forked, "
+                "and its threads stayed behind; create it afterwards"
+            )
+
+    async def _loaded(self, name: str) -> Any:
+        """The model client of this name, loaded in a worker if it is not yet.
+
+        Loading takes seconds, for which the event loop must not stand still.
+        """
+        client = getattr(self, f"_{name}")
+        if client is None:
+            client = await self._in_pool(
+                "lean-explore-search", self._worker_count, getattr, self, name
+            )
+        return client
+
     def _load_model(self, load: Callable[[], T]) -> T:
         """Load a model; when the GPU is full, without the vectors held there."""
+        self._refuse_in_a_fork()
         if self._closed:
             raise RuntimeError("The search engine is closed")
         try:
@@ -345,6 +373,7 @@ class EngineState:
                 if self._reranker_client is None:
                     from lean_explore.util import RerankerClient
 
+                    self._owns_reranker = True  # And drops it when it is closed.
                     self._reranker_client = self._load_model(
                         lambda: RerankerClient(
                             model_name=self._reranker_model_name,

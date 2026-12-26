@@ -15,17 +15,22 @@ from tests.search.style_fixtures import (  # noqa: F401  (autouse fixtures)
     _clean_environment,
     _tree_model_source,
 )
+from tests.search.style_helpers import FakeRerankerClient as FakeReranker
 from tests.search.style_helpers import _engine, _names
 
 
 class ClosableClient(FakeEmbeddingClient):
     """An embedding client that records that it was closed."""
 
-    closed = False
+    closed = stopped = False
 
     def __init__(self, **options):
         """Accept the options of the real client."""
         super().__init__()
+
+    def stop(self) -> None:
+        """Record the call."""
+        self.stopped = True
 
     def close(self) -> None:
         """Record the call."""
@@ -256,11 +261,17 @@ async def test_a_forked_process_is_refused_and_not_left_waiting(
     process = os.getpid()
     monkeypatch.setattr(os, "getpid", lambda: process + 1)
 
-    with pytest.raises(RuntimeError, match="forked"):
-        await used.get_by_name("Nat.add")
+    with used._lifecycle_lock, used._tree_lock:  # As the parent may have left them.
+        with pytest.raises(RuntimeError, match="forked"):
+            await used.get_by_name("Nat.add")
+        with pytest.raises(RuntimeError, match="forked"):
+            used.preload()
+        with pytest.raises(RuntimeError, match="forked"):
+            await used.close()
     assert await unused.get_by_name("Nat.add") is not None
-    await used.close()
     await unused.close()
+    monkeypatch.undo()
+    await used.close()
 
 
 @pytest.mark.parametrize("ranking", ["tree", "reranker"])
@@ -333,3 +344,73 @@ async def test_a_model_that_loads_during_close_is_closed(search_data, monkeypatc
     with pytest.raises(RuntimeError, match="closed"):
         await client
     assert made[0].closed
+
+
+async def test_every_model_is_stopped_before_one_is_waited_for(
+    search_data, monkeypatch
+):
+    """The second model embeds nothing while the first one finishes."""
+    stopped_at_close = []
+
+    class Client(ClosableClient):
+        def close(self) -> None:
+            stopped_at_close.append([c.stopped for c in clients])
+
+    monkeypatch.setattr(util, "EmbeddingClient", Client)
+    engine = _plain_engine(search_data)
+    clients = [engine._load_embedding_client() for _ in range(2)]
+
+    await engine.close()
+
+    assert stopped_at_close == [[True, True]] * 2
+
+
+async def test_a_closed_engine_drops_the_reranker_it_was_loading(
+    search_data, monkeypatch
+):
+    """Its weights are not kept by whoever still holds the engine."""
+    loading, go_on = threading.Event(), threading.Event()
+
+    class Slow:
+        def __init__(self, **options):
+            loading.set()
+            assert go_on.wait(5)
+
+    monkeypatch.setattr(util, "RerankerClient", Slow)
+    engine = _plain_engine(search_data, embedding_client=FakeEmbeddingClient())
+    client = asyncio.ensure_future(asyncio.to_thread(lambda: engine.reranker_client))
+    await asyncio.to_thread(loading.wait, 5)
+    closing = asyncio.ensure_future(engine.close())
+    await asyncio.sleep(0.05)
+    go_on.set()
+    await closing
+    await asyncio.gather(client, return_exceptions=True)
+
+    assert engine._reranker_client is None
+    with pytest.raises(RuntimeError, match="closed"):
+        _ = engine.reranker_client
+
+
+@pytest.mark.parametrize("model", ["EmbeddingClient", "RerankerClient"])
+async def test_a_cold_model_is_loaded_off_the_event_loop(
+    search_data, monkeypatch, model
+):
+    """Other searches go on while the first one of a style loads its model."""
+    threads = []
+
+    class Loading(FakeEmbeddingClient if model == "EmbeddingClient" else FakeReranker):
+        def __init__(self, **options):
+            super().__init__()
+            threads.append(threading.current_thread())
+
+    given = {} if model == "EmbeddingClient" else {"embedding_client": ClosableClient()}
+    monkeypatch.setattr(Loading, "stop", lambda self: None, raising=False)
+    monkeypatch.setattr(Loading, "close", lambda self: None, raising=False)
+    monkeypatch.setattr(util, model, Loading)
+    engine = _plain_engine(search_data, **given)
+
+    ranking = "fusion" if model == "EmbeddingClient" else "reranker"
+    assert await _names(engine, "Nat.add", ranking=ranking)
+    await engine.close()
+
+    assert len(threads) == 1 and threads[0] is not threading.current_thread()

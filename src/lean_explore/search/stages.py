@@ -178,8 +178,9 @@ class TreeStage:
 
     async def _query_vector(self, query: str) -> np.ndarray:
         """The normalized embedding of the query."""
+        client = await self.engine._loaded("embedding_client")
         response = await self.engine._run_model(
-            lambda: self.engine.embedding_client.embed([query], is_query=True)
+            lambda: client.embed([query], is_query=True)
         )
         vector = np.asarray(response.embeddings[0], dtype=np.float32)
         return vector / max(float(np.linalg.norm(vector)), 1e-12)
@@ -409,7 +410,6 @@ class CrossEncoderReranker:
     async def scores(self, query: str, candidates: list[Declaration]) -> list[float]:
         """Combined rerank score of each candidate."""
         documents = [rerank_document(d) for d in candidates]
-        response = await self.engine._run_model(
-            lambda: self.engine.reranker_client.rerank(query, documents)
-        )
+        client = await self.engine._loaded("reranker_client")
+        response = await self.engine._run_model(lambda: client.rerank(query, documents))
         return combine_rerank_scores(query, candidates, response.scores)

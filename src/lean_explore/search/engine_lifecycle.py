@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import os
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -49,16 +48,10 @@ class Lifecycle(EngineState):
         self, name: str, size: int, function: Callable[..., T], *arguments
     ) -> T:
         """Run blocking work in the named pool, started on first use."""
+        self._refuse_in_a_fork()
         with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("The search engine is closed")
-            if self._process is None:
-                self._process = os.getpid()
-            elif self._process != os.getpid():
-                raise RuntimeError(
-                    "The search engine was used before this process was forked, "
-                    "and its threads stayed behind; create it afterwards"
-                )
             pool = self._pools.get(name)
             if pool is None:
                 pool = self._pools[name] = ThreadPoolExecutor(
@@ -79,13 +72,17 @@ class Lifecycle(EngineState):
         try:
             for pool in pools:
                 pool.shutdown(wait=False, cancel_futures=True)
+            # Before any wait, so that no queued query is embedded meanwhile.
             for client in self._own_embedding_clients:
-                client.close()  # Before the wait: queries queued are not embedded.
+                client.stop()
+            for client in self._own_embedding_clients:
+                client.close()
             for pool in pools:
                 pool.shutdown(wait=True)
             for loading in (self._client_lock, self._tree_lock):
-                with loading:  # Wait for a model being loaded, which is then closed.
-                    pass
+                with loading:  # Wait for a model being loaded; no other will be.
+                    if self._owns_reranker:
+                        self._reranker_client = None
             self.indexes.release_gpu()
             for decider in deciders:
                 close = getattr(decider, "close", None) or getattr(
@@ -123,8 +120,9 @@ class Lifecycle(EngineState):
 
         Raises:
             RuntimeError: If called from one of the engine's worker threads,
-                which the shutdown waits for.
+                which the shutdown waits for, or in a forked process.
         """
+        self._refuse_in_a_fork()
         if getattr(self._worker_local, "inside", False):
             raise RuntimeError(
                 "SearchEngine.close() was called from one of the engine's own "
@@ -147,9 +145,8 @@ class Lifecycle(EngineState):
 
     async def _semantic_candidates(self, query: str, k: int) -> dict[int, float]:
         """Embed the query, then retrieve candidates from the FAISS index."""
-        response = await self._run_model(
-            lambda: self.embedding_client.embed([query], is_query=True)
-        )
+        client = await self._loaded("embedding_client")
+        response = await self._run_model(lambda: client.embed([query], is_query=True))
         return await self._in_worker(
             self.indexes.semantic_candidates, response.embeddings[0], k
         )
