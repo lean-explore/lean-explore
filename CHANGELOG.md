@@ -44,8 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep both.
 
 ### Added
-- The daily build counts the lines of code and the kinds of declarations of each
-  version into `index_size.json`, for the website's Index page.
+- The daily build counts the lines of the packages' Lean files and the kinds of
+  declarations of each version into `index_size.json`, for the website's Index page.
 - `python -m lean_explore.train` trains and scores the tree ranker on judged
   queries, with the search engine's own retrieval and features (see
   `docs/training.md`).

@@ -17,6 +17,8 @@ from lean_explore.extract.daily.versions import (
 )
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.extract.packages.registry_entry import RegistryPackage
+from lean_explore.extract.packages.workspace import get_extraction_order
+from lean_explore.extract.source.reader import fetched_package_files
 
 logger = logging.getLogger(__name__)
 
@@ -104,7 +106,12 @@ def write_version(
     shutil.rmtree(partial, ignore_errors=True)
     partial.mkdir(parents=True)
     snapshot_database(layout.extraction / DATABASE_NAME, partial / DATABASE_NAME)
-    write_size(partial, partial / DATABASE_NAME)
+    files = [
+        path
+        for name in get_extraction_order()
+        for path in fetched_package_files(layout.lean_root, PACKAGE_REGISTRY[name])
+    ]
+    write_size(partial, partial / DATABASE_NAME, files)
     write_manifest(partial, manifest)
     final = layout.builds / version
     partial.rename(final)

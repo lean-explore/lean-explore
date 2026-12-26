@@ -13,6 +13,7 @@ from lean_explore.extract.source.fetch import read_commit
 from lean_explore.extract.source.reader import (
     _set_dependencies,
     extract_source_package,
+    fetched_package_files,
     is_stored,
     lean_docstring,
     load_parser,
@@ -301,6 +302,7 @@ class TestSourceExtraction:
         """A package without a clone yields nothing and a warning."""
         config = PackageConfig(name="pkg", git_url="u", module_prefixes=["Pkg"])
         assert extract_source_package(tmp_path, config) == []
+        assert fetched_package_files(tmp_path, config) == []
         assert "No sources found for pkg" in caplog.text
 
     def test_modules_in_a_subdirectory(self, requires_parser, tmp_path):
@@ -324,6 +326,8 @@ class TestSourceExtraction:
         assert add_one.source_link.startswith(
             f"https://github.com/owner/pkg/blob/{commit}/src/Pkg/A.lean#L"
         )
+        # The files that were read, and none of the rest of the repository.
+        assert fetched_package_files(tmp_path, config) == [source / "src/Pkg/A.lean"]
 
     async def test_extract_declarations(
         self, async_db_engine, temp_directory, monkeypatch

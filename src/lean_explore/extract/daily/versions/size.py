@@ -1,12 +1,12 @@
 """Count how much an index version holds, for the website to show.
 
-Counting reads every declaration, which takes a while on a large index. It is
-therefore done once, by the build, and kept in a file of the version. The
-website reads ``index_size.json`` on its Index page, and counts for itself in a
-version without one.
+Counting reads every declaration, and every Lean file of the packages, which
+only the build server has. It is therefore done once, by the build, and kept in
+a file of the version, which the website reads for its Index page.
 """
 
 import sqlite3
+from collections.abc import Iterable
 from contextlib import closing
 from pathlib import Path
 from typing import TypedDict
@@ -31,43 +31,12 @@ _KIND_GROUPS = {
 }
 """The group each kind of declaration is shown in; any other is ``other``."""
 
-_LINES = """
-WITH links AS (
-    SELECT substr(source_link, 1, instr(source_link, '#L') - 1) AS file,
-           substr(source_link, instr(source_link, '#L') + 2) AS span
-    FROM declarations
-    WHERE source_link GLOB '*#L[0-9]*'
-),
-spans AS (
-    SELECT file,
-           CAST(span AS INTEGER) AS first,
-           CASE WHEN instr(span, '-L') > 0
-                THEN CAST(substr(span, instr(span, '-L') + 2) AS INTEGER)
-                ELSE CAST(span AS INTEGER)
-           END AS last
-    FROM links
-),
-reached AS (
-    SELECT first, last,
-           max(last) OVER (
-               PARTITION BY file ORDER BY first, last
-               ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-           ) AS before
-    FROM spans
-)
-SELECT coalesce(sum(max(0, last - max(first - 1, coalesce(before, 0)))), 0)
-FROM reached
-"""
-"""Declarations can share lines, as a theorem and the additive one made from it
-do. Each line of a file is counted once, by adding only what a declaration has
-past the furthest line reached before it."""
-
 
 class IndexSize(TypedDict):
     """What takes a while to count in an index.
 
     Attributes:
-        lines: Lines of source that the declarations take up.
+        lines: Lines of the Lean files that the packages were read from.
         kinds: Declarations in each group of kinds.
     """
 
@@ -75,25 +44,38 @@ class IndexSize(TypedDict):
     kinds: dict[str, int]
 
 
-def count_size(database: Path) -> IndexSize:
-    """Count the lines and kinds of a database's declarations.
+def count_lines(files: Iterable[Path]) -> int:
+    """Count the lines of files, with their comments and blank lines, as ``wc`` does.
+
+    A last line that does not end in a newline counts too.
+    """
+    lines = 0
+    for path in files:
+        text = path.read_bytes()
+        lines += text.count(b"\n") + (not text.endswith(b"\n") and text != b"")
+    return lines
+
+
+def count_kinds(database: Path) -> dict[str, int]:
+    """Count the declarations of a database in each group of kinds.
 
     Args:
         database: The database file, which is only read.
     """
     kinds = dict.fromkeys([*_KIND_GROUPS.values(), "other"], 0)
     with closing(sqlite3.connect(read_only_uri(database), uri=True)) as connection:
-        (lines,) = connection.execute(_LINES).fetchone()
         for (source,) in connection.execute("SELECT source_text FROM declarations"):
             kinds[_KIND_GROUPS.get(declaration_keyword(source) or "", "other")] += 1
-    return {"lines": lines, "kinds": kinds}
+    return kinds
 
 
-def write_size(directory: Path, database: Path) -> None:
-    """Count a version's database and keep the counts beside it.
+def write_size(directory: Path, database: Path, files: Iterable[Path]) -> None:
+    """Count what a version was made from, and keep the counts beside it.
 
     Args:
         directory: The version directory.
         database: The version's database.
+        files: The Lean files that the version's packages were read from.
     """
-    write_json_atomically(directory / SIZE_NAME, count_size(database))
+    size: IndexSize = {"lines": count_lines(files), "kinds": count_kinds(database)}
+    write_json_atomically(directory / SIZE_NAME, size)

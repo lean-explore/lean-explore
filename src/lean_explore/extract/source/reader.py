@@ -331,6 +331,34 @@ def parse_package_sources(
     return [declaration for declaration, _ in rows.values()]
 
 
+def module_root(lean_root: Path, package_config: PackageConfig) -> Path:
+    """Return the directory that a package's module names are counted from.
+
+    Args:
+        lean_root: Root directory containing the package workspaces.
+        package_config: Configuration of the package.
+    """
+    directory = source_directory(lean_root, package_config.name)
+    return directory / package_config.source_subdirectory.strip("/")
+
+
+def fetched_package_files(lean_root: Path, package_config: PackageConfig) -> list[Path]:
+    """List the files of a package's checkout that ``extract_source_package`` reads.
+
+    Args:
+        lean_root: Root directory containing the package workspaces.
+        package_config: Configuration of the package.
+
+    Returns:
+        The ``.lean`` files, or an empty list if the package was not fetched.
+    """
+    return package_files(
+        module_root(lean_root, package_config),
+        package_config.should_include_file,
+        source_directory(lean_root, package_config.name),
+    )
+
+
 def extract_source_package(
     lean_root: Path,
     package_config: PackageConfig,
@@ -353,11 +381,9 @@ def extract_source_package(
         return []
     link_base = source_link_base(package_config.git_url, read_commit(directory))
     context_paths = context_source_files(lean_root, package_config)
-    repository_root = directory
     subdirectory = package_config.source_subdirectory.strip("/")
     if subdirectory:
         # Modules are named from the subdirectory, links from the repository.
-        directory = directory / subdirectory
         link_base = f"{link_base}{subdirectory}/"
     logger.info(
         "[%s] Parsing sources (no build) with %d context files",
@@ -365,10 +391,10 @@ def extract_source_package(
         len(context_paths),
     )
     return parse_package_sources(
-        directory,
+        module_root(lean_root, package_config),
         link_base,
         package_config.should_include_file,
         known_names=known_names,
         context_paths=context_paths,
-        repository_root=repository_root,
+        repository_root=directory,
     )

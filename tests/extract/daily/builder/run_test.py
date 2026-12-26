@@ -79,7 +79,7 @@ async def test_version_says_how_much_it_holds(build_settings):
     result = await build(build_settings, 1)
 
     assert json.loads((result.directory / "index_size.json").read_text()) == {
-        "lines": DECLARATIONS,
+        "lines": 2 * DECLARATIONS - 1,  # A blank line between each two.
         "kinds": {
             "theorems": 0,
             "definitions": DECLARATIONS,
