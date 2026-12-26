@@ -13,6 +13,7 @@ from lean_explore.extract.daily.versions import (
     PackageRecord,
     snapshot_database,
     write_manifest,
+    write_size,
 )
 from lean_explore.extract.packages.registry import PACKAGE_REGISTRY
 from lean_explore.extract.packages.registry_entry import RegistryPackage
@@ -86,7 +87,7 @@ def write_version(
     version: str,
     manifest: Manifest,
 ) -> Path:
-    """Copy the working database into a new version directory.
+    """Copy the working database into a new version directory, and count it.
 
     The version is made under a hidden name and renamed when its manifest
     is written, so a directory with a version's name is complete.
@@ -103,6 +104,7 @@ def write_version(
     shutil.rmtree(partial, ignore_errors=True)
     partial.mkdir(parents=True)
     snapshot_database(layout.extraction / DATABASE_NAME, partial / DATABASE_NAME)
+    write_size(partial, partial / DATABASE_NAME)
     write_manifest(partial, manifest)
     final = layout.builds / version
     partial.rename(final)

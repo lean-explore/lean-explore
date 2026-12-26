@@ -65,13 +65,28 @@ async def test_first_build_makes_a_version_with_a_manifest(build_settings, packa
         "sent": DECLARATIONS,
         "given_up": 0,
     }
-    assert set(manifest.files) == {"lean_explore.db"}
+    assert set(manifest.files) == {"lean_explore.db", "index_size.json"}
     assert verify_files(result.directory, manifest) == []
     stored = rows(result.directory / "lean_explore.db")
     assert stored["d2"][1] == describe("d2")
     state = load_state(build_settings.work_directory / "state.json")
     assert state.version == FIRST and state.sent_version is None
     assert state.sources["demo"].startswith(git(package, "rev-parse", "HEAD"))
+
+
+async def test_version_says_how_much_it_holds(build_settings):
+    """The lines and kinds are counted into a file that the manifest lists."""
+    result = await build(build_settings, 1)
+
+    assert json.loads((result.directory / "index_size.json").read_text()) == {
+        "lines": DECLARATIONS,
+        "kinds": {
+            "theorems": 0,
+            "definitions": DECLARATIONS,
+            "instances": 0,
+            "other": 0,
+        },
+    }
 
 
 async def test_nothing_changed_means_no_version(build_settings):
