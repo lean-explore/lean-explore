@@ -86,6 +86,7 @@ class TreeFiles(Lifecycle):
         if view.model == self._embedding_model_name:
             return None
         if self._view_embedding_client is None:
+            self._refuse_in_a_fork()
             with self._tree_lock:
                 if self._view_embedding_client is None:
                     self._view_embedding_client = self._load_embedding_client(

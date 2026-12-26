@@ -196,3 +196,41 @@ def test_a_batch_without_room_is_refused():
     """It would leave every query waiting."""
     with pytest.raises(ValueError, match="at least one"):
         QueryBatcher(lambda texts: np.zeros((1, 2)), 0)
+
+
+def test_closing_while_batches_are_put_together_leaves_nobody_waiting():
+    """Every query is embedded, cancelled or refused, whichever comes first."""
+    for _ in range(200):
+        batcher = QueryBatcher(lambda texts: np.ones((len(texts), 2)), 2)
+        futures, start = [], threading.Barrier(3)
+
+        def ask(batcher=batcher, futures=futures, start=start) -> None:
+            start.wait(5)
+            for _ in range(20):
+                try:
+                    futures.append(batcher.submit("1"))
+                except RuntimeError:  # Closed by now.
+                    return
+
+        threads = [threading.Thread(target=ask) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        start.wait(5)
+        batcher.close()
+        for thread in threads:
+            thread.join(5)
+
+        assert all(future.done() for future in futures)
+        assert not batcher._waiting
+
+
+def test_stopping_waits_for_a_batch_that_is_being_put_together():
+    """The two never take from the queue at once: the last query went missing."""
+    batcher, cancelled = QueryBatcher(lambda texts: np.ones((len(texts), 2))), []
+    with batcher._waiting_lock:
+        stopping = threading.Thread(target=lambda: cancelled.append(batcher.stop()))
+        stopping.start()
+        stopping.join(0.05)
+        assert not cancelled
+    stopping.join(5)
+    assert cancelled

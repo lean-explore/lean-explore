@@ -357,6 +357,7 @@ class EngineState:
     def embedding_client(self) -> "EmbeddingClient":
         """Lazily create the embedding client to avoid loading torch at import time."""
         if self._embedding_client is None:
+            self._refuse_in_a_fork()
             with self._client_lock:
                 if self._embedding_client is None:
                     self._embedding_client = self._load_embedding_client(
@@ -369,6 +370,7 @@ class EngineState:
     def reranker_client(self) -> "RerankerClient":
         """Lazily create the reranker client to avoid loading torch at import time."""
         if self._reranker_client is None:
+            self._refuse_in_a_fork()
             with self._client_lock:
                 if self._reranker_client is None:
                     from lean_explore.util import RerankerClient

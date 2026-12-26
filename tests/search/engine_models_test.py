@@ -261,7 +261,11 @@ async def test_a_forked_process_is_refused_and_not_left_waiting(
     process = os.getpid()
     monkeypatch.setattr(os, "getpid", lambda: process + 1)
 
-    with used._lifecycle_lock, used._tree_lock:  # As the parent may have left them.
+    used._embedding_client = None  # As if the parent was still loading it.
+    with used._lifecycle_lock, used._tree_lock, used._client_lock:
+        for cold in ("embedding_client", "reranker_client"):
+            with pytest.raises(RuntimeError, match="forked"):
+                getattr(used, cold)
         with pytest.raises(RuntimeError, match="forked"):
             await used.get_by_name("Nat.add")
         with pytest.raises(RuntimeError, match="forked"):

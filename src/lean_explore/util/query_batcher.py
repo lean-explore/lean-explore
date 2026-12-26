@@ -7,6 +7,7 @@ on a GPU about twice as long as a single one, not 32 times.
 
 import logging
 import os
+import threading
 import traceback
 from collections import deque
 from collections.abc import Callable
@@ -51,6 +52,8 @@ class QueryBatcher:
         self._encode = encode
         self._max_batch = max_batch
         self._waiting: deque[tuple[str, Future[np.ndarray]]] = deque()
+        self._waiting_lock = threading.Lock()
+        """Held for an instant, to add queries, take a batch or cancel them all."""
         self._thread = ThreadPoolExecutor(1, thread_name_prefix="lean-explore-embed")
         self._process: int | None = None
         """The process that has started the thread, once one has."""
@@ -77,8 +80,11 @@ class QueryBatcher:
     def stop(self) -> None:
         """Take no more work, and cancel what is waiting."""
         self._thread.shutdown(wait=False, cancel_futures=True)
-        while self._waiting:
-            self._waiting.popleft()[1].cancel()
+        with self._waiting_lock:
+            waiting = list(self._waiting)
+            self._waiting.clear()
+        for _, future in waiting:
+            future.cancel()
 
     def close(self) -> None:
         """Stop, and wait for what is running (blocking)."""
@@ -99,19 +105,21 @@ class QueryBatcher:
         """
         self._refuse_in_a_fork()
         future: Future[np.ndarray] = Future()
-        self._waiting.append((text, future))  # Atomic, as is popleft below.
-        # One call per query, so that none is forgotten. Those that find
-        # nothing waiting, because an earlier one took it along, do nothing.
-        self._thread.submit(self._embed_waiting)
+        with self._waiting_lock:
+            # One call per query, so that none is forgotten. Those that find
+            # nothing waiting, because an earlier one took it along, do nothing.
+            self._thread.submit(self._embed_waiting)  # Raises once it is stopped.
+            self._waiting.append((text, future))
         return future
 
     def _embed_waiting(self) -> None:
         """Embed the queries that have waited longest (model thread)."""
         batch: list[tuple[str, Future[np.ndarray]]] = []
-        while self._waiting and len(batch) < self._max_batch:
-            text, future = self._waiting.popleft()
-            if future.set_running_or_notify_cancel():
-                batch.append((text, future))
+        with self._waiting_lock:
+            while self._waiting and len(batch) < self._max_batch:
+                text, future = self._waiting.popleft()
+                if future.set_running_or_notify_cancel():
+                    batch.append((text, future))
         if not batch:
             return
         if len(batch) == 1 or not self._embed_together(batch):
