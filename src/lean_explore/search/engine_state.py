@@ -242,6 +242,8 @@ class EngineState:
         )
         """Threads for BM25 searches, which work outside the interpreter lock."""
         self._pools: dict[str, ThreadPoolExecutor] = {}
+        self._pools_process = os.getpid()
+        """The process whose threads they are: a forked one gets none of them."""
         self._lifecycle_lock = threading.Lock()
         """Guards the closed flag and what close() owns: the worker pools
         and the deciders. Held for an instant, never while working."""
@@ -263,9 +265,14 @@ class EngineState:
         in the same way, and connected only when it is used.
         """
         url = make_url(self.db_url)
-        # A URI may name a database in memory, which only its own engine sees.
-        in_a_file = url.database not in (None, "", ":memory:") and not url.query
-        if url.get_backend_name() != "sqlite" or not in_a_file:
+        # Only its own engine sees a database in memory, which a URI may name.
+        in_memory = (
+            not url.database
+            or ":memory:" in url.database
+            or url.query.get("mode") == "memory"
+            or url.query.get("vfs") == "memdb"
+        )
+        if url.get_backend_name() != "sqlite" or in_memory:
             return None
         return create_engine(url.set(drivername="sqlite"))
 
@@ -285,8 +292,12 @@ class EngineState:
         from lean_explore.util import EmbeddingClient
 
         client = self._load_model(lambda: EmbeddingClient(**options))
-        self._own_embedding_clients.append(client)
-        return client
+        with self._lifecycle_lock:
+            if not self._closed:
+                self._own_embedding_clients.append(client)
+                return client
+        client.close()  # The engine was closed while the model was loading.
+        raise RuntimeError("The search engine is closed")
 
     @property
     def embedding_client(self) -> "EmbeddingClient":

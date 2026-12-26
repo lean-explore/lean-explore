@@ -156,6 +156,8 @@ async def _together(first: Awaitable[A], second: Awaitable[B]) -> tuple[A, B]:
     finally:
         for task in tasks:
             task.cancel()  # Does nothing to one that is done.
+        # A task takes note of it, and withdraws its work, when it runs next.
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class TreeStage:

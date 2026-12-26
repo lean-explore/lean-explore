@@ -58,9 +58,8 @@ class EmbeddingClient:
         self.model_name = model_name
         self.device = device or self._select_device()
         self.max_length = max_length
-        self.batch_size = batch_size or int(
-            os.getenv("LEAN_EXPLORE_EMBEDDING_BATCH_SIZE", DEFAULT_BATCH_SIZE)
-        )
+        chosen = batch_size or int(os.getenv("LEAN_EXPLORE_EMBEDDING_BATCH_SIZE") or 0)
+        self.batch_size = chosen or DEFAULT_BATCH_SIZE
         logger.info("Loading embedding model %s on %s", model_name, self.device)
         model_kwargs: dict[str, Any] = {}
         if half_precision and self.device.startswith("cuda"):
@@ -75,7 +74,11 @@ class EmbeddingClient:
             self.model.max_seq_length = max_length
             logger.info("Set max sequence length to %d", max_length)
 
-        self._model_thread = QueryBatcher(self._encode_queries)
+        # Queries are short, so more of them fit than of the documents that the
+        # default is for. A size that was chosen, for lack of memory, is kept to.
+        self._model_thread = QueryBatcher(
+            self._encode_queries, min(chosen or MAX_QUERY_BATCH, MAX_QUERY_BATCH)
+        )
 
     def close(self) -> None:
         """Cancel queries that wait, and wait for the model to finish (blocking).
@@ -96,10 +99,7 @@ class EmbeddingClient:
 
     def _encode_queries(self, texts: list[str]) -> np.ndarray:
         """Run the model on queries of several searches, as one batch."""
-        batch_size = self.batch_size
-        if len(texts) > 1:
-            batch_size = max(batch_size, MAX_QUERY_BATCH)
-        return self._run_model(texts, True, batch_size)
+        return self._run_model(texts, True, max(self.batch_size, len(texts)))
 
     def _run_model(
         self, texts: list[str], is_query: bool, batch_size: int

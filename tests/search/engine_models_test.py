@@ -1,6 +1,7 @@
 """Tests for how an engine loads, protects and closes its models."""
 
 import asyncio
+import os
 import threading
 from pathlib import Path
 
@@ -155,8 +156,7 @@ async def test_a_failed_search_leaves_no_work_behind(
     monkeypatch.setattr(stage, "_text_channel", lambda *a: ran.append("text"))
     with pytest.raises(RuntimeError, match="no embedding"):
         await _names(engine, "Nat.add", ranking="tree")
-    await asyncio.sleep(0)
-    release.set()
+    release.set()  # At once: the queued work is withdrawn already.
     await busy
     await engine._in_lexical_worker(int)  # After anything queued before it.
     await engine.close()
@@ -211,3 +211,72 @@ async def test_a_relative_database_path_stays_where_it_was(
     await engine.close()
 
     assert found is not None
+
+
+async def test_the_tree_check_reads_the_same_database(
+    search_data, tmp_path, monkeypatch
+):
+    """The text index is compared with the database the engine reads."""
+    file = Path(search_data.db_url.split("///", 1)[1])
+    monkeypatch.chdir(file.parent)
+    engine = SearchEngine(
+        db_url=f"sqlite+aiosqlite:///{file.name}", data_directory=search_data.directory
+    )
+    before = engine._database_fingerprint()
+    monkeypatch.chdir(tmp_path)
+
+    assert engine._database_fingerprint() == before
+    await engine.close()
+
+
+async def test_a_read_only_uri_is_read_by_the_one_thread(search_data):
+    """A URI that names a file serves every event loop, as its path does."""
+    file = search_data.db_url.split("///", 1)[1]
+    engine = SearchEngine(
+        db_url=f"sqlite+aiosqlite:///file:{file}?mode=ro&immutable=1&uri=true",
+        data_directory=search_data.directory,
+        embedding_client=FakeEmbeddingClient(),
+    )
+
+    found = await engine.get_by_name("Nat.add")
+
+    assert found is not None and "lean-explore-database" in engine._pools
+    await engine.close()
+
+
+async def test_a_forked_process_gets_threads_of_its_own(search_data, monkeypatch):
+    """After a fork the parent's threads are missing: others are started."""
+    engine = _plain_engine(search_data, embedding_client=FakeEmbeddingClient())
+    assert await engine.get_by_name("Nat.add") is not None
+    parents_pools = engine._pools
+    process = os.getpid()
+    monkeypatch.setattr(os, "getpid", lambda: process + 1)
+
+    assert await engine.get_by_name("Nat.add") is not None
+    assert engine._pools is not parents_pools
+    await engine.close()
+    for pool in parents_pools.values():
+        pool.shutdown()
+
+
+async def test_a_model_that_loads_during_close_is_closed(search_data, monkeypatch):
+    """A search that was loading a model does not leave it running."""
+    loading, go_on, made = threading.Event(), threading.Event(), []
+
+    class Slow(ClosableClient):
+        def __init__(self, **options):
+            super().__init__()
+            made.append(self)
+            loading.set()
+            assert go_on.wait(5)
+
+    monkeypatch.setattr(util, "EmbeddingClient", Slow)
+    engine = _plain_engine(search_data)
+    client = asyncio.ensure_future(asyncio.to_thread(lambda: engine.embedding_client))
+    await asyncio.to_thread(loading.wait, 5)
+    await engine.close()
+    go_on.set()
+
+    with pytest.raises(RuntimeError, match="closed"):
+        await client
+    assert made[0].closed

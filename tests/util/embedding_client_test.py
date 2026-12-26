@@ -257,4 +257,24 @@ class TestConcurrentQueries:
         assert [r.embeddings[0][2] for r in found] == [0.5] * 12
         ((batch, options),) = client.model.encode_calls
         assert batch == texts
-        assert options["batch_size"] == 32 and options["prompt_name"] == "query"
+        assert options["batch_size"] == 12 and options["prompt_name"] == "query"
+
+    @pytest.mark.parametrize(("chosen", "sizes"), [("4", [4, 4, 2]), ("64", [10])])
+    async def test_a_chosen_batch_size_is_kept_to(
+        self, stub_st, monkeypatch, chosen, sizes
+    ):
+        """Who lowers it has no memory for more queries than that either."""
+        import asyncio
+        import threading
+
+        monkeypatch.setenv("LEAN_EXPLORE_EMBEDDING_BATCH_SIZE", chosen)
+        client, release = EmbeddingClient("stub", device="cpu"), threading.Event()
+        client._model_thread.run(release.wait, 5)
+        searches = [
+            asyncio.ensure_future(client.embed(["a"], is_query=True)) for _ in range(10)
+        ]
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(*searches)
+
+        assert [len(batch) for batch, _ in client.model.encode_calls] == sizes

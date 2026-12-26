@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -51,6 +52,8 @@ class Lifecycle(EngineState):
         with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("The search engine is closed")
+            if self._pools_process != os.getpid():
+                self._start_again_in_a_fork()
             pool = self._pools.get(name)
             if pool is None:
                 pool = self._pools[name] = ThreadPoolExecutor(
@@ -60,6 +63,13 @@ class Lifecycle(EngineState):
                 )
             future = pool.submit(partial(function, *arguments))
         return await asyncio.wrap_future(future)
+
+    def _start_again_in_a_fork(self) -> None:
+        """Forget the threads and connections that belong to the parent process."""
+        self._pools = {}
+        self._pools_process = os.getpid()
+        if self._reading_engine is not None:
+            self._reading_engine.dispose(close=False)
 
     def _release(
         self, done: Future, pools: list[ThreadPoolExecutor], deciders: list

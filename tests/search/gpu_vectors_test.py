@@ -4,6 +4,7 @@ torch's CPU device stands in for a GPU: the code is the same.
 """
 
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -244,3 +245,30 @@ def test_released_vectors_leave_the_search_to_the_cpu(search_data, cpu_as_gpu):
 
     indexes._gpu_vectors = held  # As a search that had already begun sees it.
     assert indexes.semantic_candidates(vectors[3], 20, FAISS_PROBE_ALL) == expected
+
+
+def test_the_memory_is_free_once_released(cpu_as_gpu, monkeypatch):
+    """A search that uses the vectors is waited for; later ones are refused."""
+    held = load_gpu_vectors(_index(_random_vectors(300), "flat"))
+    assert held is not None
+    query = _random_vectors(300)[0]
+    searching, go_on = threading.Event(), threading.Event()
+    topk = held._torch.topk
+
+    def slow_topk(*arguments):
+        searching.set()
+        assert go_on.wait(5)
+        return topk(*arguments)
+
+    monkeypatch.setattr(held._torch, "topk", slow_topk)
+    with ThreadPoolExecutor(2) as pool:
+        search = pool.submit(held.nearest, query, 5)
+        assert searching.wait(5)
+        release = pool.submit(held.release)
+        with pytest.raises(TimeoutError):
+            release.result(timeout=0.1)
+        go_on.set()
+        release.result(timeout=5)
+        assert search.done() and len(search.result()[0]) == 5
+    with pytest.raises(RuntimeError, match="released"):
+        held.nearest(query, 5)

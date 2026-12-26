@@ -7,6 +7,7 @@ on a GPU about twice as long as a single one, not 32 times.
 
 import logging
 import os
+import traceback
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -127,6 +128,8 @@ class QueryBatcher:
             try:
                 future.set_result(self._embed([text])[0])
             except BaseException as error:  # Whatever it is, somebody waits.
+                # The next query may need the memory this one's frames hold.
+                traceback.clear_frames(error.__traceback__)
                 future.set_exception(error)
 
     def _embed(self, texts: list[str]) -> np.ndarray:

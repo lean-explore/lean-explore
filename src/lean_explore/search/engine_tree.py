@@ -102,7 +102,9 @@ class TreeFiles(Lifecycle):
         400,000 declarations. Blocking, so never called on the event loop.
         """
         url = make_url(self.db_url)
-        sync_engine = create_engine(url.set(drivername=url.get_backend_name()))
+        sync_engine = self._reading_engine or create_engine(
+            url.set(drivername=url.get_backend_name())
+        )
         try:
             with sync_engine.connect() as connection:
                 rows = connection.execution_options(yield_per=2000).execute(

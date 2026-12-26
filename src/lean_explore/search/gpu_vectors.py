@@ -13,6 +13,7 @@ has the memory free, ``0`` never does, and ``1`` warns when it cannot.
 
 import logging
 import os
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -56,6 +57,9 @@ class GpuVectors:
 
         self._torch: Any = torch
         self._device = device
+        self._in_use = threading.Lock()
+        """Held by the search that uses the matrix: the device does one at a
+        time anyway, and the memory is free once release() returns."""
         self._matrix: Any = torch.empty(
             (count, dimension), dtype=torch.float32, device=device
         )
@@ -72,8 +76,9 @@ class GpuVectors:
         return int(self._matrix.shape[0])
 
     def release(self) -> None:
-        """Free the device's memory. A search still running then fails."""
-        self._matrix = None
+        """Free the device's memory, after a running search. Later ones fail."""
+        with self._in_use:
+            self._matrix = None
         if self._device.startswith("cuda"):
             self._torch.cuda.empty_cache()
 
@@ -87,8 +92,13 @@ class GpuVectors:
         Returns:
             The rows (int64), and the lowest score among them: no other
             vector scores higher, up to rounding.
+
+        Raises:
+            RuntimeError: If the vectors were released.
         """
-        with self._torch.inference_mode():
+        with self._in_use, self._torch.inference_mode():
+            if self._matrix is None:
+                raise RuntimeError("the vectors were released")
             vector = self._torch.from_numpy(query).to(self._device)
             scores, rows = self._torch.topk(self._matrix @ vector, count)
             return rows.cpu().numpy(), float(scores[-1])

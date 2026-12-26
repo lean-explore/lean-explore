@@ -96,6 +96,29 @@ def test_a_failed_batch_is_forgotten_before_the_queries_are_retried():
     assert [f.result()[0] for f in model.together(["1", "2"])] == [1.0, 1.0]
 
 
+def test_a_failed_query_is_forgotten_before_the_next_one():
+    """Its error is kept for whoever asked, but not what the model computed."""
+    failed = []
+
+    class Activations:
+        """What the model computes on the way."""
+
+    def encode(texts: list[str]) -> np.ndarray:
+        if texts != ["2"]:
+            activations = Activations()
+            failed.append(weakref.ref(activations))
+            raise MemoryError
+        assert [reference() for reference in failed] == [None, None]
+        return np.ones((1, 2))
+
+    model = Model()
+    model.batcher = QueryBatcher(encode)
+    first, second = model.together(["1", "2"])
+
+    assert second.result(timeout=5)[0] == 1.0
+    assert isinstance(first.exception(timeout=5), MemoryError)
+
+
 def test_an_abandoned_query_is_not_embedded():
     """A search that is cancelled while it waits costs the model nothing."""
     model, release = Model(), threading.Event()
