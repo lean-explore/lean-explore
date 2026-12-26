@@ -54,6 +54,9 @@ class QueryBatcher:
         self._waiting: deque[tuple[str, Future[np.ndarray]]] = deque()
         self._waiting_lock = threading.Lock()
         """Held for an instant, to add queries, take a batch or cancel them all."""
+        self._scheduled = False
+        """Whether the thread is to embed what waits, or does so just now."""
+        self._stopped = False
         self._thread = ThreadPoolExecutor(1, thread_name_prefix="lean-explore-embed")
         self._process: int | None = None
         """The process that has started the thread, once one has."""
@@ -79,10 +82,11 @@ class QueryBatcher:
 
     def stop(self) -> None:
         """Take no more work, and cancel what is waiting."""
-        self._thread.shutdown(wait=False, cancel_futures=True)
         with self._waiting_lock:
+            self._stopped = True
             waiting = list(self._waiting)
             self._waiting.clear()
+        self._thread.shutdown(wait=False, cancel_futures=True)
         for _, future in waiting:
             future.cancel()
 
@@ -106,9 +110,11 @@ class QueryBatcher:
         self._refuse_in_a_fork()
         future: Future[np.ndarray] = Future()
         with self._waiting_lock:
-            # One call per query, so that none is forgotten. Those that find
-            # nothing waiting, because an earlier one took it along, do nothing.
-            self._thread.submit(self._embed_waiting)  # Raises once it is stopped.
+            if self._stopped:
+                raise RuntimeError("The embedding model is closed")
+            if not self._scheduled:
+                self._thread.submit(self._embed_waiting)
+                self._scheduled = True
             self._waiting.append((text, future))
         return future
 
@@ -120,10 +126,13 @@ class QueryBatcher:
                 text, future = self._waiting.popleft()
                 if future.set_running_or_notify_cancel():
                     batch.append((text, future))
-        if not batch:
-            return
-        if len(batch) == 1 or not self._embed_together(batch):
+        if batch and (len(batch) == 1 or not self._embed_together(batch)):
             self._embed_one_by_one(batch)
+        with self._waiting_lock:
+            # A new job rather than a loop: other work with the model has its turn.
+            self._scheduled = bool(self._waiting)
+            if self._scheduled:
+                self._thread.submit(self._embed_waiting)
 
     def _embed_together(self, batch: "list[tuple[str, Future[np.ndarray]]]") -> bool:
         """Embed several queries in one call; whether that worked."""

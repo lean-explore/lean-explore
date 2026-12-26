@@ -3,6 +3,7 @@
 import asyncio
 import os
 import threading
+import time
 import weakref
 
 import numpy as np
@@ -234,3 +235,43 @@ def test_stopping_waits_for_a_batch_that_is_being_put_together():
         assert not cancelled
     stopping.join(5)
     assert cancelled
+
+
+def test_queries_that_were_taken_along_leave_no_work_behind():
+    """A server that is always busy does not pile up a job for every query."""
+    queued = []
+
+    def encode(texts: list[str]) -> np.ndarray:
+        queued.append(batcher._thread._work_queue.qsize())
+        if len(futures) < 200:  # Two more arrive during every batch.
+            futures.extend(batcher.submit("1") for _ in range(2))
+        return np.ones((len(texts), 2))
+
+    batcher, futures = QueryBatcher(encode, 2), []
+    batcher.submit("1").result(timeout=5)
+    while not all(future.done() for future in list(futures)) or len(futures) < 200:
+        time.sleep(0.001)
+
+    assert max(queued) <= 1
+    batcher.close()
+
+
+def test_other_work_has_its_turn_among_waiting_queries():
+    """Documents to embed wait for one batch, not for the last query."""
+    order, release = [], threading.Event()
+
+    def encode(texts: list[str]) -> np.ndarray:
+        order.append("queries")
+        assert release.wait(5)
+        return np.ones((len(texts), 2))
+
+    batcher = QueryBatcher(encode, 1)
+    queries = [batcher.submit("1") for _ in range(3)]
+    documents = batcher.run(order.append, "documents")
+    release.set()
+    documents.result(timeout=5)
+    for query in queries:
+        query.result(timeout=5)
+
+    assert order.index("documents") == 1
+    batcher.close()
