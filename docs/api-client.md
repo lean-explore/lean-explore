@@ -34,13 +34,13 @@ inside an async function or via `asyncio.run`.
 ## `ApiClient`
 
 ```python
-ApiClient(api_key: str | None = None, timeout: float = 10.0)
+ApiClient(api_key: str | None = None, timeout: float = 30.0)
 ```
 
 | Parameter | Default | Description |
 |---|---|---|
 | `api_key` | `None` | Deprecated compatibility argument. Accepted and ignored. |
-| `timeout` | `10.0` | HTTP timeout in seconds for every request. |
+| `timeout` | `30.0` | HTTP timeout in seconds for every request. A busy server lets a search wait for up to 15 seconds before it begins. |
 
 The client hits `https://www.leanexplore.com/api/v2` by default.
 
@@ -144,7 +144,7 @@ import asyncio
 from lean_explore.api import ApiClient
 
 async def main():
-    client = ApiClient(timeout=15.0)
+    client = ApiClient(timeout=60.0)
 
     response = await client.search(
         query="continuous function on a compact set",

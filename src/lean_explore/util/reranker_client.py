@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import threading
 
 import torch
 from pydantic import BaseModel
@@ -115,6 +116,9 @@ class RerankerClient:
         self._token_yes_id = self.tokenizer.convert_tokens_to_ids("yes")
         self._token_no_id = self.tokenizer.convert_tokens_to_ids("no")
 
+        # Neither the model nor its tokenizer may be used by two threads at once.
+        self._model_lock = threading.Lock()
+
         logger.info("Reranker model loaded successfully")
 
     def _select_device(self) -> str:
@@ -172,28 +176,29 @@ class RerankerClient:
         Returns:
             List of relevance scores in [0, 1].
         """
-        inputs = self._prepare_inputs(pairs)
+        with self._model_lock:
+            inputs = self._prepare_inputs(pairs)
 
-        # Get logits for last token
-        # Only the assistant's next-token distribution is needed. Avoid a
-        # batch x sequence x vocabulary tensor for all earlier positions.
-        outputs = self.model(**inputs, logits_to_keep=1)
-        logits = outputs.logits[:, -1, :]
+            # Get logits for last token
+            # Only the assistant's next-token distribution is needed. Avoid a
+            # batch x sequence x vocabulary tensor for all earlier positions.
+            outputs = self.model(**inputs, logits_to_keep=1)
+            logits = outputs.logits[:, -1, :]
 
-        yes_logits = logits[:, self._token_yes_id]
-        no_logits = logits[:, self._token_no_id]
+            yes_logits = logits[:, self._token_yes_id]
+            no_logits = logits[:, self._token_no_id]
 
-        stacked = torch.stack([no_logits, yes_logits], dim=1)
-        scores = torch.softmax(stacked, dim=1)[:, 1]
+            stacked = torch.stack([no_logits, yes_logits], dim=1)
+            scores = torch.softmax(stacked, dim=1)[:, 1]
 
-        return scores.cpu().tolist()
+            return scores.cpu().tolist()
 
     def rerank_sync(
         self,
         query: str,
         documents: list[str],
     ) -> RerankerResponse:
-        """Rerank documents synchronously (faster for small batches).
+        """Rerank documents synchronously (blocking).
 
         Args:
             query: The search query.
@@ -231,14 +236,11 @@ class RerankerClient:
         if batch_size is None:
             batch_size = self.batch_size
 
-        # For small batches, run synchronously to avoid executor overhead
-        if len(documents) <= batch_size:
-            return self.rerank_sync(query, documents)
-
         # Format all pairs
         pairs = [self._format_pair(query, doc) for doc in documents]
 
-        # Process in batches
+        # Process in batches, never on the event loop: another search may be
+        # using the model, however small this one's batch is.
         loop = asyncio.get_running_loop()
         all_scores: list[float] = []
 

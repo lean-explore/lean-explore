@@ -166,7 +166,9 @@ class FeatureBuilder:
         client = self.engine.view_embedding_client
         if client is None:  # The view shares the engine's embedding model.
             return query_vector
-        response = await client.embed([query], is_query=True)
+        response = await self.engine._run_model(
+            lambda: client.embed([query], is_query=True)
+        )
         vector = np.asarray(response.embeddings[0], dtype=np.float32)
         return vector / max(float(np.linalg.norm(vector)), 1e-12)
 

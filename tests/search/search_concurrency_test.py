@@ -247,3 +247,103 @@ async def test_fusion_search_leaves_the_event_loop_free(search_data, monkeypatch
 
     assert threads and all(t.startswith("lean-explore-search") for t in threads)
     assert pause < 0.15
+
+
+async def test_bm25_runs_while_the_query_is_embedded(
+    tree_engine: SearchEngine, monkeypatch
+):
+    """The channels that need no embedding do not wait for it."""
+    await _names(tree_engine, "Nat.add", ranking="tree")  # Load everything.
+    names, embed = (
+        tree_engine.indexes.name_candidates,
+        tree_engine.embedding_client.embed,
+    )
+    name_search_ran = threading.Event()
+
+    def signalling_names(*arguments):
+        assert threading.current_thread().name.startswith("lean-explore-lexical")
+        name_search_ran.set()
+        return names(*arguments)
+
+    async def waiting_embed(texts, is_query=False):
+        ran = await asyncio.to_thread(name_search_ran.wait, 5)
+        assert ran, "the name search waited for the embedding"
+        return await embed(texts, is_query=is_query)
+
+    monkeypatch.setattr(tree_engine.indexes, "name_candidates", signalling_names)
+    monkeypatch.setattr(tree_engine.embedding_client, "embed", waiting_embed)
+
+    assert (await _names(tree_engine, "Nat.add", ranking="tree"))[0] == "Nat.add"
+
+
+def test_searches_of_many_event_loops(search_data, tree_files):
+    """A threaded server runs each search on a loop of its own, all at once."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    engine = _engine(search_data, tree_files)
+    queries = ["Nat.add", "List.map", "prime number", "compact set"] * 12
+
+    def search(query: str) -> list[str]:
+        return asyncio.run(_names(engine, query, ranking="tree"))
+
+    try:
+        expected = {query: search(query) for query in set(queries)}
+        with ThreadPoolExecutor(24) as pool:
+            found = list(pool.map(search, queries))
+    finally:
+        asyncio.run(engine.close())
+
+    assert found == [expected[query] for query in queries]
+    assert all(found)
+
+
+async def test_declarations_are_read_by_one_thread_at_a_time(
+    tree_engine: SearchEngine, monkeypatch
+):
+    """Concurrent reads of the SQLite file take turns (see _read_declarations)."""
+    from lean_explore.search import engine_state
+
+    inside, most = [], []
+
+    class CountingSession(engine_state.Session):
+        def __enter__(self):
+            inside.append(1)
+            most.append(len(inside))
+            time.sleep(0.01)
+            return super().__enter__()
+
+        def __exit__(self, *exception):
+            inside.pop()
+            return super().__exit__(*exception)
+
+    monkeypatch.setattr(engine_state, "Session", CountingSession)
+    found = await asyncio.gather(
+        *(tree_engine._load_declarations([1, 2, 999]) for _ in range(12))
+    )
+
+    assert max(most) == 1
+    assert all({i: d.id for i, d in each.items()} == {1: 1, 2: 2} for each in found)
+    assert found[0][1].name == "Nat.add"  # Usable after its session is closed.
+
+
+def test_a_model_client_is_created_once(search_data, monkeypatch):
+    """Searches that arrive together do not each load the embedding model."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from lean_explore import util
+
+    created = []
+
+    class SlowClient:
+        def __init__(self, **options):
+            time.sleep(0.05)
+            created.append(options)
+
+    monkeypatch.setattr(util, "EmbeddingClient", SlowClient)
+    engine = SearchEngine(
+        db_url=search_data.db_url, data_directory=search_data.directory
+    )
+    with ThreadPoolExecutor(8) as pool:
+        clients = list(pool.map(lambda _: engine.embedding_client, range(8)))
+
+    assert len(created) == 1 and len(set(map(id, clients))) == 1

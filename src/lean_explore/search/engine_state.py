@@ -9,13 +9,23 @@ import asyncio
 import logging
 import os
 import threading
+import traceback
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
-from sqlalchemy import select
+from sqlalchemy import (
+    ColumnElement,
+    Engine,
+    Select,
+    create_engine,
+    make_url,
+    select,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.orm import Session
 
 from lean_explore.models import Declaration, SearchResult
 from lean_explore.search.deciders import Decider
@@ -45,7 +55,13 @@ logger = logging.getLogger("lean_explore.search.engine")
 EMBEDDING_MAX_LENGTH = 512
 RERANKER_MAX_LENGTH = 256
 SEARCH_WORKERS = 4
-"""Worker threads for a tree search's CPU work (LEAN_EXPLORE_SEARCH_WORKERS)."""
+"""Worker threads for a tree search's CPU work (LEAN_EXPLORE_SEARCH_WORKERS).
+
+Few on purpose: this work holds Python's interpreter lock for much of its time,
+and more threads only make each other wait."""
+
+MAX_LEXICAL_WORKERS = 32
+"""Most threads the tree styles' BM25 searches get without being asked for."""
 
 T = TypeVar("T")
 
@@ -148,6 +164,14 @@ class PendingSearch:
     score_kind: str | None = None
 
 
+GPU_FULL_MESSAGE = "The GPU is full: searching the embeddings on the CPU instead"
+
+
+def _is_out_of_memory(error: RuntimeError) -> bool:
+    """Whether a GPU had no memory left (torch's error, which it may wrap)."""
+    return "out of memory" in str(error)
+
+
 class EngineState:
     """The engine's settings and state, and its lazily created clients."""
 
@@ -222,37 +246,142 @@ class EngineState:
         self._tree_loaded = False
         self._tree_load_problem: str | None = None
         self._worker_count = _env_int("LEAN_EXPLORE_SEARCH_WORKERS") or SEARCH_WORKERS
-        self._workers: ThreadPoolExecutor | None = None
+        self._lexical_worker_count = _env_int("LEAN_EXPLORE_LEXICAL_WORKERS") or min(
+            MAX_LEXICAL_WORKERS, max(2, (os.cpu_count() or 1) // 4)
+        )
+        """Threads for BM25 searches, which work outside the interpreter lock."""
+        self._pools: dict[str, ThreadPoolExecutor] = {}
+        self._process: int | None = None
+        """The process that has started them, once one has."""
         self._lifecycle_lock = threading.Lock()
-        """Guards the closed flag and what close() owns: the worker pool and
-        the deciders. Held for an instant, never while working."""
+        """Guards the closed flag and what close() owns: the worker pools
+        and the deciders. Held for an instant, never while working."""
         self._closed = False
         self._closing: Future | None = None
         """Done when the one shutdown, started by the first close(), is."""
         self._worker_local = threading.local()
+        self._client_lock = threading.Lock()
+        """Held while a model client is created, so that it is created once."""
+        self._owns_reranker = False
+        self._own_embedding_clients: list[EmbeddingClient] = []
+        """Those the engine created, and closes; a client it was given it leaves."""
+        self._reading_engine = self._make_reading_engine()
+        """Used by the single thread that reads declarations."""
+
+    def _make_reading_engine(self) -> Engine | None:
+        """A synchronous engine for a SQLite file; None for other databases.
+
+        Made with the search engine, so that both understand a relative path
+        in the same way, and connected only when it is used.
+        """
+        url = make_url(self.db_url)
+        # Only its own engine sees a database in memory, which a URI may name.
+        in_memory = (
+            not url.database
+            or ":memory:" in url.database
+            or url.query.get("mode") == "memory"
+            or url.query.get("vfs") == "memdb"
+        )
+        if url.get_backend_name() != "sqlite" or in_memory:
+            return None
+        return create_engine(url.set(drivername="sqlite"))
+
+    def _refuse_in_a_fork(self) -> None:
+        """Raise in a forked process, whose parent has kept the engine's threads.
+
+        Takes no lock, as the parent may have held it when it was forked. An
+        engine that has done nothing yet belongs to the process that uses it.
+        """
+        if self._process is None:
+            self._process = os.getpid()
+        elif self._process != os.getpid():
+            raise RuntimeError(
+                "The search engine was used before this process was forked, "
+                "and its threads stayed behind; create it afterwards"
+            )
+
+    async def _loaded(self, name: str) -> Any:
+        """The model client of this name, loaded in a worker if it is not yet.
+
+        Loading takes seconds, for which the event loop must not stand still.
+        """
+        client = getattr(self, f"_{name}")
+        if client is None:
+            client = await self._in_pool(
+                "lean-explore-search", self._worker_count, getattr, self, name
+            )
+        return client
+
+    def _load_model(self, load: Callable[[], T]) -> T:
+        """Load a model; when the GPU is full, without the vectors held there."""
+        self._refuse_in_a_fork()
+        if self._closed:
+            raise RuntimeError("The search engine is closed")
+        try:
+            return load()
+        except RuntimeError as error:
+            if not _is_out_of_memory(error) or not self.indexes.release_gpu():
+                raise
+        logger.warning(GPU_FULL_MESSAGE)
+        return load()
+
+    async def _run_model(self, run: Callable[[], Awaitable[T]]) -> T:
+        """Run a model; when the GPU is full, again without the vectors held there."""
+        try:
+            return await run()
+        except RuntimeError as error:
+            if not _is_out_of_memory(error):
+                raise
+            traceback.clear_frames(error.__traceback__)  # They hold memory too.
+            problem = error
+        if not await self._in_pool(
+            "lean-explore-search", self._worker_count, self.indexes.release_gpu
+        ):
+            raise problem
+        logger.warning(GPU_FULL_MESSAGE)
+        return await run()
+
+    def _load_embedding_client(self, **options: Any) -> "EmbeddingClient":
+        """Load an embedding model that the engine closes when it is closed."""
+        from lean_explore.util import EmbeddingClient
+
+        client = self._load_model(lambda: EmbeddingClient(**options))
+        with self._lifecycle_lock:
+            if not self._closed:
+                self._own_embedding_clients.append(client)
+                return client
+        client.close()  # The engine was closed while the model was loading.
+        raise RuntimeError("The search engine is closed")
 
     @property
     def embedding_client(self) -> "EmbeddingClient":
         """Lazily create the embedding client to avoid loading torch at import time."""
         if self._embedding_client is None:
-            from lean_explore.util import EmbeddingClient
-
-            self._embedding_client = EmbeddingClient(
-                model_name=self._embedding_model_name,
-                max_length=EMBEDDING_MAX_LENGTH,
-            )
+            self._refuse_in_a_fork()
+            with self._client_lock:
+                if self._embedding_client is None:
+                    self._embedding_client = self._load_embedding_client(
+                        model_name=self._embedding_model_name,
+                        max_length=EMBEDDING_MAX_LENGTH,
+                    )
         return self._embedding_client
 
     @property
     def reranker_client(self) -> "RerankerClient":
         """Lazily create the reranker client to avoid loading torch at import time."""
         if self._reranker_client is None:
-            from lean_explore.util import RerankerClient
+            self._refuse_in_a_fork()
+            with self._client_lock:
+                if self._reranker_client is None:
+                    from lean_explore.util import RerankerClient
 
-            self._reranker_client = RerankerClient(
-                model_name=self._reranker_model_name,
-                max_length=RERANKER_MAX_LENGTH,
-            )
+                    self._owns_reranker = True  # And drops it when it is closed.
+                    self._reranker_client = self._load_model(
+                        lambda: RerankerClient(
+                            model_name=self._reranker_model_name,
+                            max_length=RERANKER_MAX_LENGTH,
+                        )
+                    )
         return self._reranker_client
 
     @property
@@ -265,10 +394,40 @@ class EngineState:
         """Get the informalization FAISS ID mapping."""
         return self.indexes.faiss_id_map
 
+    async def _in_pool(
+        self, name: str, size: int, function: Callable[..., T], *arguments
+    ) -> T:
+        """Run blocking work in the named thread pool (see engine_lifecycle)."""
+        raise NotImplementedError
+
     async def _load_declarations(self, ids: list[int]) -> dict[int, Declaration]:
         """Load declarations by id, keyed by id; missing ids are omitted."""
-        async with AsyncSession(self.engine) as session:
-            result = await session.execute(
-                select(Declaration).where(Declaration.id.in_(ids))
+        found = await self._find_declarations(Declaration.id.in_(ids))
+        return {declaration.id: declaration for declaration in found}
+
+    async def _find_declarations(
+        self, condition: ColumnElement[bool]
+    ) -> list[Declaration]:
+        """Load the declarations that meet a condition."""
+        query = select(Declaration).where(condition)
+        if self._reading_engine is not None:
+            return await self._in_pool(
+                "lean-explore-database", 1, self._read_declarations, query
             )
-            return {d.id: d for d in result.scalars().all()}
+        # A database that only the asynchronous engine can reach.
+        async with AsyncSession(self.engine) as session:
+            return list((await session.scalars(query)).all())
+
+    def _read_declarations(
+        self, query: Select[tuple[Declaration]]
+    ) -> list[Declaration]:
+        """Read declarations from the SQLite file, in the thread kept for it.
+
+        One thread reads for all searches. Python's SQLite module gives up the
+        interpreter lock for every value it reads, so many threads reading at
+        once spend their time handing it round: 32 took a hundred times as
+        long as one. An ordinary connection is used, as asynchronous ones
+        belong to an event loop and each search of a server may bring its own.
+        """
+        with Session(self._reading_engine) as session:
+            return list(session.scalars(query))

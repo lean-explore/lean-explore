@@ -105,6 +105,7 @@ class StyleResolution(TreeFiles):
         Raises:
             SearchStyleError: If the requested style is unknown or cannot run.
         """
+        self._refuse_in_a_fork()
         style = self._resolve_and_load(ranking)
         _ = self.embedding_client
         _ = self.indexes.faiss_index
@@ -116,6 +117,8 @@ class StyleResolution(TreeFiles):
                 view.nearest(np.zeros(view.dimension, dtype=np.float32), 1)
         if style.reranker:
             _ = self.reranker_client
+        if style.first_stage == "tree":
+            self.indexes.use_gpu()  # Last: the models need the memory more.
         return style
 
     def _resolve_and_load(self, ranking: str | None) -> SearchStyle:

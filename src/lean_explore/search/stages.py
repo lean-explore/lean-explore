@@ -11,9 +11,11 @@ Each stage reads indices and models through the engine, so adding a stage does
 not touch the others.
 """
 
+import asyncio
 import logging
 import time
-from typing import TYPE_CHECKING, Protocol
+from collections.abc import Awaitable
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 import numpy as np
 
@@ -39,8 +41,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+A = TypeVar("A")
+B = TypeVar("B")
+
 Ranked = list[tuple[Declaration, float]]
 """Declarations with their stage score, best first."""
+
+TextMatches = tuple[np.ndarray, np.ndarray]
+"""Positions and scores of the text channel, best first."""
 
 TREE_LOAD_SLACK = 20
 """Extra declarations loaded beyond the pool, for those hidden from results."""
@@ -136,12 +144,30 @@ class FusionStage:
         ]
 
 
+async def _together(first: Awaitable[A], second: Awaitable[B]) -> tuple[A, B]:
+    """Await both; when one fails or the caller gives up, cancel the other.
+
+    Work that is still queued is then never started, so that a search that has
+    failed does not hold up others.
+    """
+    tasks = (asyncio.ensure_future(first), asyncio.ensure_future(second))
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()  # Does nothing to one that is done.
+        # A task takes note of it, and withdraws its work, when it runs next.
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 class TreeStage:
     """The tree model over dense, name BM25 and text BM25 candidates.
 
-    Only the query embedding and the database read are awaited on the event
-    loop. Retrieval, features and scoring are CPU work and run in the engine's
-    worker threads, so a search never holds the loop while it computes.
+    Everything runs in worker threads, so a search never holds the event loop
+    while it computes. The two BM25 channels need no embedding and run while
+    the query is embedded, in threads of their own: they spend their time
+    outside Python and many can run at once, while features and scoring share
+    the few threads of the engine's main pool.
     """
 
     name = "tree"
@@ -152,9 +178,54 @@ class TreeStage:
 
     async def _query_vector(self, query: str) -> np.ndarray:
         """The normalized embedding of the query."""
-        response = await self.engine.embedding_client.embed([query], is_query=True)
+        client = await self.engine._loaded("embedding_client")
+        response = await self.engine._run_model(
+            lambda: client.embed([query], is_query=True)
+        )
         vector = np.asarray(response.embeddings[0], dtype=np.float32)
         return vector / max(float(np.linalg.norm(vector)), 1e-12)
+
+    def _name_channel(self, query: str, bm25_k: int) -> dict[int, float]:
+        """Name BM25 scores by position (worker thread)."""
+        try:
+            name = self.engine.indexes.name_candidates(query, bm25_k)
+        except Exception:  # As in training: a query the name indices reject
+            logger.warning("Name channel failed; continuing without it", exc_info=True)
+            name = {}
+        positions, scores = self._at_positions(name)
+        kept = scores > 0
+        return dict(zip(positions[kept].tolist(), scores[kept].tolist()))
+
+    def _at_positions(self, found: dict[int, float]) -> tuple[np.ndarray, np.ndarray]:
+        """Text index positions and scores of declarations found by id.
+
+        Declarations the text index does not have are left out.
+        """
+        ids = np.fromiter(found, dtype=np.int64, count=len(found))
+        scores = np.fromiter(found.values(), dtype=np.float64, count=len(found))
+        positions = self.engine.text_index.positions.find(ids)
+        known = positions >= 0
+        return positions[known], scores[known]
+
+    def _text_channel(self, query: str, bm25_k: int) -> TextMatches:
+        """Text BM25 positions and scores (worker thread)."""
+        words = set(tokens(query)) | {part.lower() for part in query.split()}
+        return self.engine.text_index.bm25(words, bm25_k)
+
+    async def _lexical_channels(
+        self, query: str, bm25_k: int
+    ) -> tuple[dict[int, float], TextMatches]:
+        """Run both BM25 channels at the same time."""
+        engine = self.engine
+        return await _together(
+            engine._in_lexical_worker(self._name_channel, query, bm25_k),
+            engine._in_lexical_worker(self._text_channel, query, bm25_k),
+        )
+
+    async def _query_vectors(self, query: str) -> tuple[np.ndarray, np.ndarray | None]:
+        """The query's embedding, and that in the embedding view if one is used."""
+        query_vector = await self._query_vector(query)
+        return query_vector, await self._view_vector(query, query_vector)
 
     def _channels(
         self,
@@ -163,34 +234,26 @@ class TreeStage:
         faiss_k: int,
         bm25_k: int,
         view_vector: np.ndarray | None = None,
+        lexical: tuple[dict[int, float], TextMatches] | None = None,
     ) -> Channels:
         """Run the channels (worker thread).
 
         The three channels always run. A tree model trained with candidates
         from its embedding view also gets that view's nearest declarations.
+        ``lexical`` is what the BM25 channels returned, if they have run.
         """
         engine = self.engine
-        text_index = engine.text_index
+        engine.indexes.use_gpu()  # The first search's models are loaded by now.
         dense_depth = engine.tree_dense_depth or faiss_k
         dense = engine.indexes.semantic_candidates(
             query_vector, dense_depth, nprobe=FAISS_PROBE_ALL
         )
-        position_of_id = text_index.position_of_id
-        dense_pairs = [
-            (position_of_id[i], s) for i, s in dense.items() if i in position_of_id
-        ]
-        try:
-            name = engine.indexes.name_candidates(query, bm25_k)
-        except Exception:  # As in training: a query the name indices reject
-            logger.warning("Name channel failed; continuing without it", exc_info=True)
-            name = {}
-        name_scores = {
-            position_of_id[i]: s
-            for i, s in name.items()
-            if s > 0 and i in position_of_id
-        }
-        words = set(tokens(query)) | {part.lower() for part in query.split()}
-        text_positions, text_scores = text_index.bm25(words, bm25_k)
+        dense_positions, dense_scores = self._at_positions(dense)
+        if lexical is None:
+            name_scores = self._name_channel(query, bm25_k)
+            text_positions, text_scores = self._text_channel(query, bm25_k)
+        else:
+            name_scores, (text_positions, text_scores) = lexical
         view_positions = None
         if view_vector is not None and engine.view_depth > 0:
             view_positions = engine.embedding_view.nearest(
@@ -198,8 +261,8 @@ class TreeStage:
             )
         return Channels(
             view_positions=view_positions,
-            dense_positions=np.array([p for p, _ in dense_pairs], dtype=np.int64),
-            dense_scores=np.array([s for _, s in dense_pairs], dtype=np.float32),
+            dense_positions=dense_positions,
+            dense_scores=dense_scores.astype(np.float32),
             name_scores=name_scores,
             text_positions=text_positions,
             text_scores=text_scores,
@@ -207,10 +270,11 @@ class TreeStage:
 
     async def channels(self, query: str, faiss_k: int, bm25_k: int):
         """Run the channels; return them with the normalized query vector."""
-        query_vector = await self._query_vector(query)
-        view_vector = await self._view_vector(query, query_vector)
+        (query_vector, view_vector), lexical = await _together(
+            self._query_vectors(query), self._lexical_channels(query, bm25_k)
+        )
         channels = await self.engine._in_worker(
-            self._channels, query, query_vector, faiss_k, bm25_k, view_vector
+            self._channels, query, query_vector, faiss_k, bm25_k, view_vector, lexical
         )
         return channels, query_vector
 
@@ -224,7 +288,7 @@ class TreeStage:
         client = engine.view_embedding_client
         if client is None:  # The view shares the engine's embedding model.
             return query_vector
-        response = await client.embed([query], is_query=True)
+        response = await engine._run_model(lambda: client.embed([query], is_query=True))
         vector = np.asarray(response.embeddings[0], dtype=np.float32)
         return vector / max(float(np.linalg.norm(vector)), 1e-12)
 
@@ -233,7 +297,7 @@ class TreeStage:
         engine = self.engine
         text_index = engine.text_index
         positions = candidate_positions(channels, text_index, packages)
-        ids = text_index.declaration_ids[positions].tolist()
+        ids = text_index.declaration_ids[positions]
         similarities = engine.indexes.semantic_vectors(ids) @ query_vector
         view_similarities = None
         if view_vector is not None:
@@ -259,6 +323,7 @@ class TreeStage:
         faiss_k: int,
         bm25_k: int,
         view_vector: np.ndarray | None = None,
+        lexical: tuple[dict[int, float], TextMatches] | None = None,
     ) -> tuple[int, list[int], list[float], tuple[float, float, float]]:
         """Retrieve, featurize and score (worker thread).
 
@@ -268,7 +333,9 @@ class TreeStage:
         """
         engine = self.engine
         started = time.perf_counter()
-        channels = self._channels(query, query_vector, faiss_k, bm25_k, view_vector)
+        channels = self._channels(
+            query, query_vector, faiss_k, bm25_k, view_vector, lexical
+        )
         retrieved = time.perf_counter()
         positions, x = self.features(
             query, channels, query_vector, packages, view_vector
@@ -297,8 +364,9 @@ class TreeStage:
         engine = self.engine
         trace = current_search_trace()
         started = time.perf_counter()
-        query_vector = await self._query_vector(query)
-        view_vector = await self._view_vector(query, query_vector)
+        (query_vector, view_vector), lexical = await _together(
+            self._query_vectors(query), self._lexical_channels(query, bm25_k)
+        )
         embedded = time.perf_counter()
         count, ids, scores, (retrieval, features, tree) = await engine._in_worker(
             self._score,
@@ -309,6 +377,7 @@ class TreeStage:
             faiss_k,
             bm25_k,
             view_vector,
+            lexical,
         )
         scored = time.perf_counter()
         declarations = await engine._load_declarations(ids)
@@ -340,7 +409,7 @@ class CrossEncoderReranker:
 
     async def scores(self, query: str, candidates: list[Declaration]) -> list[float]:
         """Combined rerank score of each candidate."""
-        response = await self.engine.reranker_client.rerank(
-            query, [rerank_document(d) for d in candidates]
-        )
+        documents = [rerank_document(d) for d in candidates]
+        client = await self.engine._loaded("reranker_client")
+        response = await self.engine._run_model(lambda: client.rerank(query, documents))
         return combine_rerank_scores(query, candidates, response.scores)
