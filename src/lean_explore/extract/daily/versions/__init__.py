@@ -38,6 +38,7 @@ from lean_explore.extract.daily.versions.records import (
     expect_all,
     expect_optional,
 )
+from lean_explore.extract.daily.versions.size import SIZE_NAME, write_size
 from lean_explore.extract.daily.versions.snapshot import (
     database_counts,
     describe_database,
@@ -54,6 +55,7 @@ __all__ = [
     "MANIFEST_NAME",
     "Manifest",
     "PackageRecord",
+    "SIZE_NAME",
     "STAGING_DIRECTORY",
     "VERSION_PATTERN",
     "check_version_name",
@@ -82,4 +84,5 @@ __all__ = [
     "version_time",
     "write_json_atomically",
     "write_manifest",
+    "write_size",
 ]
