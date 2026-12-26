@@ -3,6 +3,7 @@
 ``SentenceTransformer`` is replaced by a stub so no model is ever loaded.
 """
 
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -231,3 +232,67 @@ class TestEmbeddingClientIntegration:
         assert len(response.embeddings) == 2
         assert len(response.embeddings[0]) == 384
         assert response.embeddings[0] != response.embeddings[1]
+
+
+class TestConcurrentQueries:
+    """Tests for queries of several searches embedded together."""
+
+    async def test_waiting_queries_become_one_model_call(self, client):
+        """Queries that arrive while the model is busy share the next call."""
+        import asyncio
+        import threading
+
+        release = threading.Event()
+        client._model_thread.run(release.wait, 5)  # The model is busy.
+        texts = ["a" * length for length in range(1, 13)]
+        searches = [
+            asyncio.ensure_future(client.embed([text], is_query=True)) for text in texts
+        ]
+        await asyncio.sleep(0)  # Every query is waiting now.
+        release.set()
+        found = [await search for search in searches]
+
+        # The stub's first value is the text's length: each got its own.
+        assert [response.texts for response in found] == [[text] for text in texts]
+        assert [r.embeddings[0][0] for r in found] == [float(len(t)) for t in texts]
+        assert [r.embeddings[0][2] for r in found] == [0.5] * 12
+        ((batch, options),) = client.model.encode_calls
+        assert batch == texts
+        assert options["batch_size"] == 12 and options["prompt_name"] == "query"
+
+    @pytest.mark.parametrize(("chosen", "sizes"), [("4", [4, 4, 2]), ("64", [10])])
+    async def test_a_chosen_batch_size_is_kept_to(
+        self, stub_st, monkeypatch, chosen, sizes
+    ):
+        """Who lowers it has no memory for more queries than that either."""
+        import asyncio
+        import threading
+
+        monkeypatch.setenv("LEAN_EXPLORE_EMBEDDING_BATCH_SIZE", chosen)
+        client, release = EmbeddingClient("stub", device="cpu"), threading.Event()
+        client._model_thread.run(release.wait, 5)
+        searches = [
+            asyncio.ensure_future(client.embed(["a"], is_query=True)) for _ in range(10)
+        ]
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(*searches)
+
+        assert [len(batch) for batch, _ in client.model.encode_calls] == sizes
+
+    async def test_a_closed_client_gives_the_model_back(self, client):
+        """The weights are not kept by whoever still holds the client."""
+        await client.embed(["a"], is_query=True)
+        client.model.card_data = client.model  # As the library's models do.
+        model = weakref.ref(client.model)
+        client.close()
+
+        assert client.model is None and model() is None
+        with pytest.raises(RuntimeError):
+            await client.embed(["a"], is_query=True)
+
+    def test_a_negative_batch_size_is_refused(self, stub_st, monkeypatch):
+        """It is reported at once, not by a search that never ends."""
+        monkeypatch.setenv("LEAN_EXPLORE_EMBEDDING_BATCH_SIZE", "-1")
+        with pytest.raises(ValueError, match="must be positive"):
+            EmbeddingClient("stub", device="cpu")

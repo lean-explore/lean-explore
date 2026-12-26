@@ -165,6 +165,7 @@ class TestStyleResolution:
         await async_engine.dispose()
         engine = SearchEngine.__new__(SearchEngine)
         engine.db_url = url
+        engine._reading_engine = engine._make_reading_engine()
 
         recorded = TextIndex(tmp_path / "text_index").fingerprint
         assert recorded == engine._database_fingerprint()

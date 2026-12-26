@@ -18,8 +18,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from lean_explore.config import Config
 from lean_explore.models import Declaration, SearchResult
@@ -373,9 +372,9 @@ class SearchEngine(StyleResolution):
         Returns:
             SearchResult if found, None otherwise.
         """
-        async with AsyncSession(self.engine) as session:
-            declaration = await session.get(Declaration, declaration_id)
-            return _to_search_result(declaration) if declaration else None
+        found = await self._load_declarations([declaration_id])
+        declaration = found.get(declaration_id)
+        return _to_search_result(declaration) if declaration else None
 
     async def get_by_name(self, name: str) -> SearchResult | None:
         """Retrieve a declaration by its exact name.
@@ -386,9 +385,5 @@ class SearchEngine(StyleResolution):
         Returns:
             SearchResult if found, None otherwise.
         """
-        async with AsyncSession(self.engine) as session:
-            result = await session.execute(
-                select(Declaration).where(Declaration.name == name)
-            )
-            declaration = result.scalar_one_or_none()
-            return _to_search_result(declaration) if declaration else None
+        found = await self._find_declarations(Declaration.name == name)
+        return _to_search_result(found[0]) if found else None

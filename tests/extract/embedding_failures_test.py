@@ -41,7 +41,13 @@ class TestFailures:
                     raise RuntimeError("out of memory")
                 return await super().embed_array(texts)
 
-        monkeypatch.setattr(embeddings, "EmbeddingClient", lambda **kwargs: Failing())
+        clients = []
+
+        def create(**kwargs):
+            clients.append(Failing())
+            return clients[-1]
+
+        monkeypatch.setattr(embeddings, "EmbeddingClient", create)
 
         with pytest.raises(RuntimeError, match="out of memory"):
             await asyncio.wait_for(
@@ -53,6 +59,7 @@ class TestFailures:
                 ),
                 timeout=10,
             )
+        assert [client.closed for client in clients] == [True, True]
 
     async def test_write_failure_is_raised(
         self, tmp_path, previous_runs, embedders, monkeypatch

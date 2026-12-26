@@ -77,6 +77,10 @@ class _Encoder(Protocol):
         """Return the number of values in each embedding."""
         ...
 
+    def close(self) -> None:
+        """Give back what the client holds, such as a model in GPU memory."""
+        ...
+
 
 # --- Reading and Writing ---
 
@@ -459,4 +463,8 @@ async def generate_embeddings(
         encoders = _create_encoders(
             model_name, max_seq_length, embedding_server_url, devices
         )
-        await _embed_rows(session, hits, remaining, encoders, batch_size, limit)
+        try:
+            await _embed_rows(session, hits, remaining, encoders, batch_size, limit)
+        finally:
+            for encoder in encoders:  # What runs next may need the memory.
+                encoder.close()

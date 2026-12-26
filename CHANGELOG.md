@@ -8,11 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- One engine of a SQLite file can be searched from several threads and event
+  loops at once. The embedding and reranker models are used by one thread at a
+  time and loaded once, and declarations are read outside asyncio's connection
+  pool, which belongs to one event loop.
 - Embedding views and decision models no longer lose the statement of a
   declaration whose attribute, doc comment or default value holds a `:=`, such
   as `@[to_additive (attr := simp)]`. The next build embeds the whole view again.
 
 ### Changed
+- `ApiClient` waits 30 seconds for an answer by default instead of 10: a busy
+  server lets searches wait for their turn.
+- Concurrent searches with the tree styles are much faster: waiting queries are
+  embedded in one batch, the exact search over the embeddings is shortlisted on a
+  GPU that has room for them (`LEAN_EXPLORE_GPU_SEARCH`), the BM25 searches run while the query is embedded
+  (`LEAN_EXPLORE_LEXICAL_WORKERS`), and features are computed without Python
+  loops over the candidates. See "Many searches at once" in
+  `docs/search-styles.md`.
 - The MCP `search_summary` tool is now called `search`. Its `packages`
   argument also accepts the names of packages, e.g. "Lean core", and it no
   longer returns `processing_time_ms`.

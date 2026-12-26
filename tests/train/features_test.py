@@ -20,7 +20,7 @@ from lean_explore.train import __main__ as command_line
 from lean_explore.train.features import FeatureBuilder, FeatureSet
 from lean_explore.train.queries import JudgedQuery, write_queries
 from lean_explore.train.ranker import combine
-from tests.search.conftest import FakeEmbeddingClient
+from tests.search.conftest import FakeEmbeddingClient, fake_embed
 from tests.search.style_helpers import _engine
 from tests.search.view_helpers import ENGINE_MODEL, _build_view, _edit_meta, _view_model
 from tests.train.conftest import make_features
@@ -201,3 +201,32 @@ def test_command_line(
         run(["evaluate", model, str(tmp_path / "development")])
     with pytest.raises(ValueError, match="split 'test'"):
         run(["evaluate", model, str(tmp_path / "train"), "--split", "test"])
+
+
+async def test_the_views_model_takes_the_memory_of_the_vectors(
+    search_data,
+    tree_files,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """Building features gives the GPU's vectors up as a search does."""
+    _build_view(search_data, tree_files, tmp_path / "view", ENGINE_MODEL)
+    engine = _engine(search_data, tree_files, embedding_view_path=tmp_path / "view")
+    builder = FeatureBuilder(engine, True)
+    released = []
+
+    class Hungry(FakeEmbeddingClient):
+        async def embed(self, texts, is_query=False):
+            if not released:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 1.00 GiB")
+            return await super().embed(texts, is_query=is_query)
+
+    monkeypatch.setattr(type(engine), "view_embedding_client", Hungry())
+    monkeypatch.setattr(
+        engine.indexes, "release_gpu", lambda: released.append(1) or True
+    )
+
+    vector = await builder._view_vector("prime", None)
+
+    assert released == [1] and vector.shape == fake_embed("prime").shape
+    await engine.close()

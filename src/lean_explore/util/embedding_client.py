@@ -1,6 +1,7 @@
 """Embedding generation client using sentence transformers."""
 
 import asyncio
+import gc
 import logging
 import os
 from typing import Any
@@ -10,6 +11,7 @@ from pydantic import BaseModel
 from sentence_transformers import SentenceTransformer
 
 from lean_explore.util.device import select_device
+from lean_explore.util.query_batcher import MAX_QUERY_BATCH, QueryBatcher
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +59,10 @@ class EmbeddingClient:
         self.model_name = model_name
         self.device = device or self._select_device()
         self.max_length = max_length
-        self.batch_size = batch_size or int(
-            os.getenv("LEAN_EXPLORE_EMBEDDING_BATCH_SIZE", DEFAULT_BATCH_SIZE)
-        )
+        chosen = batch_size or int(os.getenv("LEAN_EXPLORE_EMBEDDING_BATCH_SIZE") or 0)
+        if chosen < 0:
+            raise ValueError("the embedding batch size must be positive")
+        self.batch_size = chosen or DEFAULT_BATCH_SIZE
         logger.info("Loading embedding model %s on %s", model_name, self.device)
         model_kwargs: dict[str, Any] = {}
         if half_precision and self.device.startswith("cuda"):
@@ -67,24 +70,59 @@ class EmbeddingClient:
 
             model_kwargs["torch_dtype"] = torch.float16
         options: dict[str, Any] = {"model_kwargs": model_kwargs} if model_kwargs else {}
-        self.model = SentenceTransformer(model_name, device=self.device, **options)
+        self.model: Any = SentenceTransformer(model_name, device=self.device, **options)
 
         # Set max sequence length if specified
         if max_length is not None:
             self.model.max_seq_length = max_length
             logger.info("Set max sequence length to %d", max_length)
 
+        # Queries are short, so more of them fit than of the documents that the
+        # default is for. A size that was chosen, for lack of memory, is kept to.
+        self._model_thread = QueryBatcher(
+            self._encode_queries, min(chosen or MAX_QUERY_BATCH, MAX_QUERY_BATCH)
+        )
+
+    def stop(self) -> None:
+        """Take no more work and cancel queries that wait, without waiting."""
+        self._model_thread.stop()
+
+    def close(self) -> None:
+        """Cancel queries that wait, and wait for the model to finish (blocking).
+
+        Nothing can be embedded afterwards, and the model's memory is given back.
+        """
+        self._model_thread.close()
+        self.model = None
+        gc.collect()  # Models of the library refer to themselves.
+        if self.device.startswith("cuda"):
+            import torch
+
+            torch.cuda.empty_cache()
+
     def _select_device(self) -> str:
         """Select best available device (CUDA, then MPS, then CPU)."""
         return select_device(allow_mps=True)
 
     def _encode(self, texts: list[str], is_query: bool) -> np.ndarray:
-        """Run the model on texts; called in a worker thread."""
+        """Run the model on texts and wait for the result (blocking)."""
+        return self._model_thread.run(
+            self._run_model, texts, is_query, self.batch_size
+        ).result()
+
+    def _encode_queries(self, texts: list[str]) -> np.ndarray:
+        """Run the model on queries of several searches, as one batch."""
+        return self._run_model(texts, True, max(self.batch_size, len(texts)))
+
+    def _run_model(
+        self, texts: list[str], is_query: bool, batch_size: int
+    ) -> np.ndarray:
+        """Run the model on texts, in the thread that uses it."""
         # Use query prompt for search queries, no prompt for documents
         encode_kwargs: dict[str, Any] = {
             "show_progress_bar": False,
             "convert_to_numpy": True,
-            "batch_size": self.batch_size,
+            "batch_size": batch_size,
         }
         if is_query and self._has_query_prompt():
             encode_kwargs["prompt_name"] = "query"
@@ -125,9 +163,16 @@ class EmbeddingClient:
         return np.asarray(await self._run(texts, is_query), dtype=np.float32)
 
     async def _run(self, texts: list[str], is_query: bool) -> np.ndarray:
-        """Run the model in a worker thread, keeping the event loop free."""
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._encode, texts, is_query)
+        """Run the model in its thread, keeping the event loop free.
+
+        Single queries that wait for the model are embedded together.
+        """
+        if is_query and len(texts) == 1:
+            query = self._model_thread.submit(texts[0])
+            return (await asyncio.wrap_future(query))[np.newaxis]
+        return await asyncio.wrap_future(
+            self._model_thread.run(self._run_model, texts, is_query, self.batch_size)
+        )
 
     async def embed(
         self, texts: list[str], is_query: bool = False

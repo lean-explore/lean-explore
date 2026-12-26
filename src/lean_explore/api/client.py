@@ -24,12 +24,13 @@ class ApiClient:
     and ignored so existing integrations continue to start without changes.
     """
 
-    def __init__(self, api_key: str | None = None, timeout: float = 10.0):
+    def __init__(self, api_key: str | None = None, timeout: float = 30.0):
         """Initialize the API client.
 
         Args:
             api_key: Deprecated compatibility argument. It is ignored.
-            timeout: Default timeout for HTTP requests in seconds.
+            timeout: Default timeout for HTTP requests in seconds. A busy server
+                lets a search wait for up to 15 seconds before it begins.
         """
         del api_key
         self.base_url: str = Config.API_BASE_URL

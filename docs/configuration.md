@@ -24,7 +24,7 @@ credentials. `LEANEXPLORE_API_KEY` is deprecated and ignored when present.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LEAN_EXPLORE_EMBEDDING_BATCH_SIZE` | `8` | Texts the sentence-transformer embeds at once, for search queries and for the extraction's embeddings step. Raise on GPUs with more VRAM. |
+| `LEAN_EXPLORE_EMBEDDING_BATCH_SIZE` | `8` | Texts the sentence-transformer embeds at once, for search queries and for the extraction's embeddings step. Raise on GPUs with more VRAM. Unset, up to 32 queries of concurrent searches are embedded at once; a lower value limits those too. |
 | `LEAN_EXPLORE_RERANKER_BATCH_SIZE` | `16` on CUDA, `32` on CPU | Batch size for the cross-encoder reranker. |
 | `LEAN_EXPLORE_FAISS_NPROBE` | `64` | Inverted lists searched per query in the FAISS index. `0` searches all of them, which is an exact search. |
 | `LEAN_EXPLORE_RRF_CONSTANT` | `0` | Constant added to every rank when the name and semantic rankings are fused. |
@@ -48,7 +48,9 @@ See [Search Styles](./search-styles.md).
 | `LEAN_EXPLORE_EMBEDDING_VIEW_MODEL` | unset | Extraction: embedding model of the view to build; unset builds none. |
 | `LEAN_EXPLORE_EMBEDDING_VIEW_NAME` | `combined` | Extraction: text the view embeds (`combined` or `formal`). |
 | `LEAN_EXPLORE_TREE_DENSE_DEPTH` | `faiss_k` (1000) | Embedding-search candidates in the tree styles. |
-| `LEAN_EXPLORE_SEARCH_WORKERS` | `4` | Worker threads for the tree styles' retrieval, features and scoring. |
+| `LEAN_EXPLORE_SEARCH_WORKERS` | `4` | Worker threads for the tree styles' features and scoring. |
+| `LEAN_EXPLORE_LEXICAL_WORKERS` | a quarter of the CPUs, 2 to 32 | Worker threads for the tree styles' two BM25 searches. |
+| `LEAN_EXPLORE_GPU_SEARCH` | `auto` | Shortlisting the tree styles' exact search on a GPU: `auto` when there is one with room for the embeddings, `0` never, `1` as `auto` but with a warning when it cannot. |
 | `JEV_OPENROUTER_API_KEY`, `OPENROUTER_API_KEY` | unset | OpenRouter key for `tree+jev`, in that order. |
 | `LEAN_EXPLORE_JEV_MODEL` | `jev-1.14` | Decision model of `tree+jev`. |
 | `LEAN_EXPLORE_JEV_ENDPOINT` | `https://openrouter.ai/api/v1/systemone` | Its endpoint. |

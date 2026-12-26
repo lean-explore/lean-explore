@@ -61,14 +61,14 @@ class TestApiClientInit:
         assert client._headers == {}
 
     def test_defaults(self):
-        """Base URL comes from Config and the timeout defaults to 10s."""
+        """Base URL comes from Config and the timeout defaults to 30s."""
         client = ApiClient()
         assert client.base_url == Config.API_BASE_URL
-        assert client.timeout == 10.0
+        assert client.timeout == 30.0
 
     def test_custom_timeout(self):
         """A custom timeout is stored."""
-        assert ApiClient(timeout=30.0).timeout == 30.0
+        assert ApiClient(timeout=5.0).timeout == 5.0
 
 
 class TestApiClientSearch:

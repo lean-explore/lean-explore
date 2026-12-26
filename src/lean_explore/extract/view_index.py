@@ -140,16 +140,19 @@ def _embed_view(
         max_length=EMBEDDING_VIEW_MAX_LENGTH,
         half_precision=True,
     )
-    write_embedding_view(
-        texts,
-        lambda batch: client._encode(batch, False),
-        directory,
-        model=model_name,
-        view=view,
-        max_length=EMBEDDING_VIEW_MAX_LENGTH,
-        fingerprint=fingerprint,
-        known=known,
-    )
+    try:
+        write_embedding_view(
+            texts,
+            lambda batch: client._encode(batch, False),
+            directory,
+            model=model_name,
+            view=view,
+            max_length=EMBEDDING_VIEW_MAX_LENGTH,
+            fingerprint=fingerprint,
+            known=known,
+        )
+    finally:
+        client.close()
 
 
 async def build_embedding_view(
