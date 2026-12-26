@@ -198,7 +198,7 @@ class RerankerClient:
         query: str,
         documents: list[str],
     ) -> RerankerResponse:
-        """Rerank documents synchronously (faster for small batches).
+        """Rerank documents synchronously (blocking).
 
         Args:
             query: The search query.
@@ -236,14 +236,11 @@ class RerankerClient:
         if batch_size is None:
             batch_size = self.batch_size
 
-        # For small batches, run synchronously to avoid executor overhead
-        if len(documents) <= batch_size:
-            return self.rerank_sync(query, documents)
-
         # Format all pairs
         pairs = [self._format_pair(query, doc) for doc in documents]
 
-        # Process in batches
+        # Process in batches, never on the event loop: another search may be
+        # using the model, however small this one's batch is.
         loop = asyncio.get_running_loop()
         all_scores: list[float] = []
 

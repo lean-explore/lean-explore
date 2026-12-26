@@ -51,7 +51,7 @@ def _channel_features_by_loop(x, channels, positions, similarities) -> None:
 def test_overlap_is_the_loops(seed: int):
     """Counts and weighted sums, with empty rows and absent columns."""
     generator = np.random.default_rng(seed)
-    matrix = sparse.random(200, 50, density=0.1, format="csr", rng=generator)
+    matrix = sparse.random(200, 50, density=0.1, format="csr", random_state=generator)
     matrix.sort_indices()
     index = TextIndex.__new__(TextIndex)
     index.token_sets = {"name": matrix}

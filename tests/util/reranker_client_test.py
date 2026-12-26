@@ -314,3 +314,14 @@ class TestRerankerClientIntegration:
         assert len(response.scores) == 3
         assert response.scores[0] > response.scores[1]
         assert response.scores[0] > response.scores[2]
+
+
+async def test_a_small_rerank_does_not_block_the_event_loop(fakes, client):
+    """While another search uses the model, the loop goes on."""
+    import asyncio
+
+    with client._model_lock:
+        waiting = asyncio.ensure_future(client.rerank("query", ["a"]))
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(waiting), timeout=0.05)
+    assert len((await waiting).scores) == 1

@@ -47,8 +47,12 @@ FAISS_PROBE_ALL = 0
 SHORTLIST_MARGIN = 100
 """Vectors a GPU shortlist holds beyond the number wanted."""
 
-SHORTLIST_ROUNDING = 1e-5
-"""More than a similarity of normalized vectors differs between GPU and CPU."""
+SHORTLIST_ROUNDING = 2**-22
+"""Per dimension, more than a similarity can differ between GPU and CPU.
+
+In single precision, a sum of n products of normalized vectors is off by at most
+about n * 2**-24, in whatever order it is made. Here two such sums are compared,
+and as much again is allowed for."""
 
 SHORTLIST_LIMIT = 65536
 """Longest shortlist; past it FAISS searches everything."""
@@ -140,8 +144,6 @@ class SearchIndexes:
         # Searches may run in worker threads: loading happens once, and
         # nothing shared is changed per query.
         self._lock = threading.RLock()
-        self._exhaustive_lock = threading.Lock()
-        """Held while FAISS reads every vector, which takes all cores."""
 
         self._validate_paths()
 
@@ -225,7 +227,7 @@ class SearchIndexes:
             self._bm25_ids[positions], return_index=True, return_inverse=True
         )
         best = np.zeros(len(ids), dtype=np.float64)
-        np.maximum.at(best, row, scores)
+        np.fmax.at(best, row, scores)
         order = np.argsort(first)  # As the indices returned them.
         scores_by_id = dict(zip(ids[order].tolist(), best[order].tolist()))
 
@@ -300,9 +302,10 @@ class SearchIndexes:
         self, query_vector: np.ndarray, k: int
     ) -> tuple[np.ndarray, np.ndarray]:
         """The nearest of all vectors, by way of a GPU's shortlist if there is one."""
-        if self._gpu_vectors is not None:
+        vectors = self._gpu_vectors  # Read once: release_gpu may take them away.
+        if vectors is not None:
             try:
-                found = self._search_shortlist(self._gpu_vectors, query_vector, k)
+                found = self._search_shortlist(vectors, query_vector, k)
                 if found is not None:
                     return found
             except Exception as error:  # The device failed: FAISS alone.
@@ -310,8 +313,7 @@ class SearchIndexes:
                     "GPU search failed (%s); searching on the CPU",
                     type(error).__name__,
                 )
-        with self._exhaustive_lock:
-            return self._search_faiss(query_vector, k, FAISS_PROBE_ALL)
+        return self._search_faiss(query_vector, k, FAISS_PROBE_ALL)
 
     def _search_shortlist(
         self, vectors: GpuVectors, query_vector: np.ndarray, k: int
@@ -327,15 +329,13 @@ class SearchIndexes:
             too long a shortlist.
         """
         index = self.faiss_index
+        rounding = SHORTLIST_ROUNDING * index.d
         count = k + SHORTLIST_MARGIN
         while count <= SHORTLIST_LIMIT:
             count = min(count, len(vectors))
             rows, lowest = vectors.nearest(query_vector[0], count)
             similarities, positions = self._search_among(index, query_vector, k, rows)
-            if (
-                count == len(vectors)
-                or similarities[0][-1] - lowest > SHORTLIST_ROUNDING
-            ):
+            if count == len(vectors) or similarities[0][-1] - lowest > rounding:
                 return similarities, positions
             count *= 4
         return None
@@ -356,24 +356,39 @@ class SearchIndexes:
             parameters = library.SearchParametersIVF(sel=selector, nprobe=index.nlist)
         else:
             parameters = library.SearchParameters(sel=selector)
-        with _one_faiss_thread():
-            return index.search(query_vector, k, params=parameters)
+        return index.search(query_vector, k, params=parameters)
 
     def use_gpu(self) -> bool:
         """Copy the embeddings to a GPU for exact searches, if one can hold them.
 
-        Decided on the first call. Searches that probe only some lists stay
-        with FAISS.
+        Decided on the first call, which should come after the models are
+        loaded: they need the memory more. Searches that probe only some lists
+        stay with FAISS.
 
         Returns:
             Whether exact searches use a GPU.
         """
-        with self._lock:
-            if not self._gpu_checked:
-                self._positions_of_ids()  # Also lets vectors be read by position.
-                self._gpu_vectors = load_gpu_vectors(self.faiss_index)
-                self._gpu_checked = True
+        if not self._gpu_checked:
+            with self._lock:
+                if not self._gpu_checked:
+                    self._positions_of_ids()  # Lets vectors be read by position.
+                    self._gpu_vectors = load_gpu_vectors(self.faiss_index)
+                    self._gpu_checked = True
         return self._gpu_vectors is not None
+
+    def release_gpu(self) -> bool:
+        """Give the embeddings' GPU memory back; FAISS then searches alone.
+
+        Returns:
+            Whether there was anything to give back.
+        """
+        with self._lock:
+            vectors, self._gpu_vectors = self._gpu_vectors, None
+            self._gpu_checked = True
+        if vectors is None:
+            return False
+        vectors.release()
+        return True
 
     def _positions_of_ids(self) -> IdPositions:
         """FAISS position of each declaration id."""

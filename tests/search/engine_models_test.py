@@ -1,0 +1,213 @@
+"""Tests for how an engine loads, protects and closes its models."""
+
+import asyncio
+import threading
+from pathlib import Path
+
+import pytest
+
+from lean_explore import util
+from lean_explore.search import gpu_vectors
+from lean_explore.search.engine import SearchEngine
+from tests.search.conftest import FakeEmbeddingClient, fake_embed
+from tests.search.style_fixtures import (  # noqa: F401  (autouse fixtures)
+    _clean_environment,
+    _tree_model_source,
+)
+from tests.search.style_helpers import _engine, _names
+
+
+class ClosableClient(FakeEmbeddingClient):
+    """An embedding client that records that it was closed."""
+
+    closed = False
+
+    def __init__(self, **options):
+        """Accept the options of the real client."""
+        super().__init__()
+
+    def close(self) -> None:
+        """Record the call."""
+        self.closed = True
+
+
+def _plain_engine(search_data, **options) -> SearchEngine:
+    """An engine that has to load its own models."""
+    return SearchEngine(
+        db_url=search_data.db_url, data_directory=search_data.directory, **options
+    )
+
+
+async def test_close_closes_the_engines_own_model_only(search_data, monkeypatch):
+    """A client the engine was given belongs to whoever made it."""
+    monkeypatch.setattr(util, "EmbeddingClient", ClosableClient)
+    given = ClosableClient()
+    owner = _plain_engine(search_data)
+    borrower = _plain_engine(search_data, embedding_client=given)
+    own = owner.embedding_client
+    assert borrower.embedding_client is given
+
+    await owner.close()
+    await borrower.close()
+
+    assert own.closed and not given.closed
+
+
+async def test_close_gives_the_gpu_memory_back(search_data, tree_files, monkeypatch):
+    """A closed engine holds no vectors on the device."""
+    monkeypatch.setattr(gpu_vectors, "_device_with", lambda needed: "cpu")
+    engine = _engine(search_data, tree_files)
+    await _names(engine, "Nat.add", ranking="tree")
+    held = engine.indexes._gpu_vectors
+    assert held is not None
+
+    await engine.close()
+
+    assert engine.indexes._gpu_vectors is None and held._matrix is None
+
+
+@pytest.mark.parametrize("model", ["EmbeddingClient", "RerankerClient"])
+def test_a_model_takes_the_memory_of_the_vectors(search_data, monkeypatch, model):
+    """A model that does not fit on the GPU is loaded once more without them."""
+    monkeypatch.setattr(gpu_vectors, "_device_with", lambda needed: "cpu")
+    engine = _plain_engine(search_data)
+    assert engine.indexes.use_gpu()
+    held = []
+
+    class Hungry(ClosableClient):
+        def __init__(self, **options):
+            super().__init__()
+            held.append(engine.indexes._gpu_vectors is not None)
+            if held[-1]:
+                raise RuntimeError("CUDA out of memory. Tried to allocate 3.00 GiB")
+
+    monkeypatch.setattr(util, model, Hungry)
+    wanted = "embedding_client" if model == "EmbeddingClient" else "reranker_client"
+
+    assert isinstance(getattr(engine, wanted), Hungry) and held == [True, False]
+
+
+def test_other_errors_of_a_model_are_not_retried(search_data, monkeypatch):
+    """Without vectors to give back, or for another reason, loading fails."""
+    engine, attempts = _plain_engine(search_data), []
+
+    class Broken:
+        def __init__(self, **options):
+            attempts.append(options)
+            raise RuntimeError(message)
+
+    monkeypatch.setattr(util, "EmbeddingClient", Broken)
+    for message in ("CUDA out of memory", "no such model"):
+        with pytest.raises(RuntimeError, match=message):
+            _ = engine.embedding_client
+    assert len(attempts) == 2
+
+
+async def test_models_are_loaded_before_the_vectors(
+    search_data, tree_files, monkeypatch
+):
+    """The first search, or preload, leaves the models their memory."""
+    events = []
+
+    class Loading(ClosableClient):
+        def __init__(self, **options):
+            super().__init__()
+            events.append("model")
+
+    def device(needed):
+        events.append("vectors")
+        return None
+
+    monkeypatch.setattr(util, "EmbeddingClient", Loading)
+    monkeypatch.setattr(gpu_vectors, "_device_with", device)
+    options = {
+        "text_index_path": tree_files / "text_index",
+        "tree_model_path": tree_files / "tree_ranker.txt",
+        "default_ranking": "tree",
+    }
+    for preload in (True, False):
+        engine = _plain_engine(search_data, **options)
+        if preload:
+            await asyncio.to_thread(engine.preload)
+        await _names(engine, "Nat.add")
+        await engine.close()
+
+    assert events == ["model", "vectors"] * 2
+
+
+async def test_a_failed_search_leaves_no_work_behind(
+    search_data, tree_files, monkeypatch
+):
+    """When the embedding fails, name and text searches still queued are dropped."""
+    monkeypatch.setenv("LEAN_EXPLORE_LEXICAL_WORKERS", "1")
+    engine = _engine(search_data, tree_files)
+    stage, ran, release = engine._first_stages["tree"], [], threading.Event()
+    await _names(engine, "Nat.add", ranking="tree")  # Load everything.
+    busy = asyncio.ensure_future(engine._in_lexical_worker(release.wait, 5))
+    await asyncio.sleep(0.05)
+
+    async def fail(texts, is_query=False):
+        await asyncio.sleep(0.05)  # Both searches are queued by now.
+        raise RuntimeError("no embedding")
+
+    monkeypatch.setattr(engine.embedding_client, "embed", fail)
+    monkeypatch.setattr(stage, "_name_channel", lambda *a: ran.append("name"))
+    monkeypatch.setattr(stage, "_text_channel", lambda *a: ran.append("text"))
+    with pytest.raises(RuntimeError, match="no embedding"):
+        await _names(engine, "Nat.add", ranking="tree")
+    await asyncio.sleep(0)
+    release.set()
+    await busy
+    await engine._in_lexical_worker(int)  # After anything queued before it.
+    await engine.close()
+
+    assert ran == []
+
+
+async def test_a_database_in_memory_is_read_through_its_own_engine(search_data):
+    """A URI can name a database that no second connection pool would see."""
+    from lean_explore.models import Declaration
+    from lean_explore.models.search_db import Base
+
+    engine = SearchEngine(
+        db_url="sqlite+aiosqlite:///file:shared?mode=memory&uri=true",
+        data_directory=search_data.directory,
+        embedding_client=FakeEmbeddingClient(),
+    )
+    async with engine.engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+        await connection.execute(
+            Declaration.__table__.insert().values(
+                id=1, name="Nat.add", module="Nat", source_text="", source_link=""
+            )
+        )
+        await connection.commit()
+
+    found = await engine.get_by_name("Nat.add")
+    await engine.close()
+
+    assert found is not None and found.id == 1
+
+
+def test_fake_vectors_are_normalized():
+    """The stand-in embeddings behave like the model's."""
+    assert abs(float(fake_embed("prime") @ fake_embed("prime")) - 1) < 1e-5
+
+
+async def test_a_relative_database_path_stays_where_it_was(
+    search_data, tmp_path, monkeypatch
+):
+    """Changing the working directory does not change the database."""
+    file = search_data.db_url.split("///", 1)[1]
+    monkeypatch.chdir(Path(file).parent)
+    engine = SearchEngine(
+        db_url=f"sqlite+aiosqlite:///{Path(file).name}",
+        data_directory=search_data.directory,
+        embedding_client=FakeEmbeddingClient(),
+    )
+    monkeypatch.chdir(tmp_path)
+
+    found = await engine.get_by_name("Nat.add")
+    await engine.close()
+
+    assert found is not None

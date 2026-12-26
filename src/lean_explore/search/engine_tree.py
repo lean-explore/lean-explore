@@ -88,9 +88,7 @@ class TreeFiles(Lifecycle):
         if self._view_embedding_client is None:
             with self._tree_lock:
                 if self._view_embedding_client is None:
-                    from lean_explore.util import EmbeddingClient
-
-                    self._view_embedding_client = EmbeddingClient(
+                    self._view_embedding_client = self._load_embedding_client(
                         model_name=view.model,
                         max_length=view.max_length,
                         half_precision=True,
@@ -185,7 +183,6 @@ class TreeFiles(Lifecycle):
                     self.indexes.semantic_vectors([])
                     if model.uses_view:
                         self._load_embedding_view()
-                    self.indexes.use_gpu()
                     self._tree_loaded = True
                 except Exception as error:
                     self._tree_load_problem = (

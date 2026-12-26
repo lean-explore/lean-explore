@@ -5,12 +5,16 @@ it is what concurrent searches queue for: a batch of 32 queries takes a model
 on a GPU about twice as long as a single one, not 32 times.
 """
 
+import logging
+import os
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TypeVar
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
 
@@ -40,12 +44,33 @@ class QueryBatcher:
         """
         self._encode = encode
         self._max_batch = max_batch
+        self._start()
+
+    def _start(self) -> None:
+        """Set up a thread with nothing waiting for it."""
         self._waiting: deque[tuple[str, Future[np.ndarray]]] = deque()
         self._thread = ThreadPoolExecutor(1, thread_name_prefix="lean-explore-embed")
+        self._process = os.getpid()
+
+    def _start_if_forked(self) -> None:
+        """Start over in a forked process: threads stay behind in the parent."""
+        if self._process != os.getpid():
+            self._start()
 
     def run(self, function: Callable[..., T], *arguments) -> "Future[T]":
-        """Run other work with the model, in turn with the queries."""
+        """Run other work with the model, in turn with the queries.
+
+        Raises:
+            RuntimeError: If the batcher is closed.
+        """
+        self._start_if_forked()
         return self._thread.submit(function, *arguments)
+
+    def close(self) -> None:
+        """Cancel what is waiting, and wait for what is running (blocking)."""
+        self._thread.shutdown(wait=True, cancel_futures=True)
+        while self._waiting:
+            self._waiting.popleft()[1].cancel()
 
     def submit(self, text: str) -> "Future[np.ndarray]":
         """Embed a query, together with others that are waiting.
@@ -55,8 +80,12 @@ class QueryBatcher:
 
         Returns:
             Its embedding, or the error the model raised for this very query.
+
+        Raises:
+            RuntimeError: If the batcher is closed.
         """
         future: Future[np.ndarray] = Future()
+        self._start_if_forked()
         self._waiting.append((text, future))  # Atomic, as is popleft below.
         # One call per query, so that none is forgotten. Those that find
         # nothing waiting, because an earlier one took it along, do nothing.
@@ -72,23 +101,32 @@ class QueryBatcher:
                 batch.append((text, future))
         if not batch:
             return
+        if len(batch) == 1 or not self._embed_together(batch):
+            self._embed_one_by_one(batch)
+
+    def _embed_together(self, batch: "list[tuple[str, Future[np.ndarray]]]") -> bool:
+        """Embed several queries in one call; whether that worked."""
         try:
             vectors = self._embed([text for text, _ in batch])
-        except Exception as error:
-            if len(batch) == 1:
-                batch[0][1].set_exception(error)
-            else:
-                self._embed_one_by_one(batch)
-            return
+        except BaseException as error:
+            # One query must not fail the others: each is tried on its own,
+            # once this error no longer holds on to the batch's memory.
+            logger.warning(
+                "Embedding %d queries together failed (%s); trying one by one",
+                len(batch),
+                type(error).__name__,
+            )
+            return False
         for (_, future), vector in zip(batch, vectors):
             future.set_result(vector)
+        return True
 
     def _embed_one_by_one(self, batch: "list[tuple[str, Future[np.ndarray]]]") -> None:
-        """After a batch failed: one query must not fail the others."""
+        """Embed each query in a call of its own."""
         for text, future in batch:
             try:
                 future.set_result(self._embed([text])[0])
-            except Exception as error:
+            except BaseException as error:  # Whatever it is, somebody waits.
                 future.set_exception(error)
 
     def _embed(self, texts: list[str]) -> np.ndarray:

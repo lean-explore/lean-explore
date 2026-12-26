@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- One engine can be searched from several threads and event loops at once. The
+- One engine of a SQLite file can be searched from several threads and event
+  loops at once. The
   embedding and reranker models are used by one thread at a time and loaded
   once, and declarations are read outside asyncio's connection pool, which
   belongs to one event loop.
@@ -17,8 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as `@[to_additive (attr := simp)]`. The next build embeds the whole view again.
 
 ### Changed
-- Concurrent searches with the tree styles are much faster, with the same
-  results: waiting queries are embedded in one batch, the exact search over the
+- Concurrent searches with the tree styles are much faster: waiting queries are embedded in one batch, the exact search over the
   embeddings is shortlisted on a GPU that has room for them
   (`LEAN_EXPLORE_GPU_SEARCH`), the BM25 searches run while the query is embedded
   (`LEAN_EXPLORE_LEXICAL_WORKERS`), and features are computed without Python

@@ -14,7 +14,8 @@ not touch the others.
 import asyncio
 import logging
 import time
-from typing import TYPE_CHECKING, Protocol
+from collections.abc import Awaitable
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 import numpy as np
 
@@ -39,6 +40,9 @@ if TYPE_CHECKING:
     from lean_explore.search.engine import SearchEngine
 
 logger = logging.getLogger(__name__)
+
+A = TypeVar("A")
+B = TypeVar("B")
 
 Ranked = list[tuple[Declaration, float]]
 """Declarations with their stage score, best first."""
@@ -140,6 +144,20 @@ class FusionStage:
         ]
 
 
+async def _together(first: Awaitable[A], second: Awaitable[B]) -> tuple[A, B]:
+    """Await both; when one fails or the caller gives up, cancel the other.
+
+    Work that is still queued is then never started, so that a search that has
+    failed does not hold up others.
+    """
+    tasks = (asyncio.ensure_future(first), asyncio.ensure_future(second))
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()  # Does nothing to one that is done.
+
+
 class TreeStage:
     """The tree model over dense, name BM25 and text BM25 candidates.
 
@@ -194,11 +212,10 @@ class TreeStage:
     ) -> tuple[dict[int, float], TextMatches]:
         """Run both BM25 channels at the same time."""
         engine = self.engine
-        name_scores, text_matches = await asyncio.gather(
+        return await _together(
             engine._in_lexical_worker(self._name_channel, query, bm25_k),
             engine._in_lexical_worker(self._text_channel, query, bm25_k),
         )
-        return name_scores, text_matches
 
     async def _query_vectors(self, query: str) -> tuple[np.ndarray, np.ndarray | None]:
         """The query's embedding, and that in the embedding view if one is used."""
@@ -221,6 +238,7 @@ class TreeStage:
         ``lexical`` is what the BM25 channels returned, if they have run.
         """
         engine = self.engine
+        engine.indexes.use_gpu()  # The first search's models are loaded by now.
         dense_depth = engine.tree_dense_depth or faiss_k
         dense = engine.indexes.semantic_candidates(
             query_vector, dense_depth, nprobe=FAISS_PROBE_ALL
@@ -247,7 +265,7 @@ class TreeStage:
 
     async def channels(self, query: str, faiss_k: int, bm25_k: int):
         """Run the channels; return them with the normalized query vector."""
-        (query_vector, view_vector), lexical = await asyncio.gather(
+        (query_vector, view_vector), lexical = await _together(
             self._query_vectors(query), self._lexical_channels(query, bm25_k)
         )
         channels = await self.engine._in_worker(
@@ -341,7 +359,7 @@ class TreeStage:
         engine = self.engine
         trace = current_search_trace()
         started = time.perf_counter()
-        (query_vector, view_vector), lexical = await asyncio.gather(
+        (query_vector, view_vector), lexical = await _together(
             self._query_vectors(query), self._lexical_channels(query, bm25_k)
         )
         embedded = time.perf_counter()

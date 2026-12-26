@@ -16,18 +16,20 @@ class IdPositions:
         """Index the ids.
 
         Args:
-            ids: Declaration ids (not negative); of a repeated id the first
-                position counts.
+            ids: Declaration ids; of a repeated id the first position counts.
         """
         array = np.asarray(ids, dtype=np.int64)
-        self._position = np.full(int(array.max(initial=-1)) + 1, -1, dtype=np.int64)
-        # Backwards, so that an id's first position is what stays.
-        self._position[array[::-1]] = np.arange(len(array) - 1, -1, -1)
+        self._order = np.argsort(array, kind="stable")
+        self._sorted = array[self._order]
 
     def find(self, ids: Sequence[int] | np.ndarray) -> np.ndarray:
         """The position of each id, or -1 for an id that is not there."""
         wanted = np.asarray(ids, dtype=np.int64)
         positions = np.full(len(wanted), -1, dtype=np.int64)
-        in_range = (wanted >= 0) & (wanted < len(self._position))
-        positions[in_range] = self._position[wanted[in_range]]
+        if len(self._sorted) == 0:
+            return positions
+        places = np.searchsorted(self._sorted, wanted)
+        places[places == len(self._sorted)] = 0
+        known = self._sorted[places] == wanted
+        positions[known] = self._order[places[known]]
         return positions

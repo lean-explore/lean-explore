@@ -231,17 +231,22 @@ earlier versions wrote, is still read. Run one build at a time per directory.
 ## Many searches at once
 
 One engine takes searches from any number of threads and event loops at the
-same time, and none of this changes a result:
+same time, if its database is a SQLite file, as it is unless configured
+otherwise; an engine of another database belongs to one event loop.
 
 - Queries that wait for the embedding model are embedded together, up to 32 in
-  one batch. A query that comes alone is embedded alone, at once.
+  one batch. A query that comes alone is embedded alone, at once. A batch rounds
+  the last digits of an embedding differently, which can swap results of nearly
+  equal score: of 1,000 queries searched 32 at a time, all had the same first 10
+  results as when searched alone, and 997 the same first 50.
 - The exact search over the embeddings is shortlisted on the GPU. The GPU names
   the nearest vectors and at least 100 more, and FAISS computes the scores and
-  the order among those, as it would among all. The shortlist grows when its
-  last vector is as near as the last result, up to rounding. The embeddings
+  the order among those, as it would among all, so the results are the same. The
+  shortlist grows when its last vector is as near as the last result, up to
+  rounding. The embeddings
   take 4 bytes per value (5.6 GB for 1.5 million at 1,024 dimensions); without
   a CUDA device that has 2 GB more than that free, or after an error, FAISS
-  searches all of them on the CPU, one search at a time.
+  searches all of them on the CPU, on one core per search.
   `LEAN_EXPLORE_GPU_SEARCH=0` switches this off.
 - The two BM25 searches run while the query is embedded, in threads of their
   own (`LEAN_EXPLORE_LEXICAL_WORKERS`). Features and scoring have few threads

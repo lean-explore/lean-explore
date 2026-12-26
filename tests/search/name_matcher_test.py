@@ -60,4 +60,5 @@ def test_id_positions():
     assert positions.find([10, 20, 30]).tolist() == [1, 2, 0]
     assert positions.find(np.array([0, 31, -1, 10])).tolist() == [-1, -1, -1, 1]
     assert positions.find([]).tolist() == []
+    assert IdPositions([-1, 2**62, 1]).find([1, 2**62, -1, 0]).tolist() == [2, 1, 0, -1]
     assert IdPositions([]).find([0, 5]).tolist() == [-1, -1]

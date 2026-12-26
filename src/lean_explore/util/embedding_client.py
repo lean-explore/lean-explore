@@ -77,6 +77,13 @@ class EmbeddingClient:
 
         self._model_thread = QueryBatcher(self._encode_queries)
 
+    def close(self) -> None:
+        """Cancel queries that wait, and wait for the model to finish (blocking).
+
+        Nothing can be embedded afterwards.
+        """
+        self._model_thread.close()
+
     def _select_device(self) -> str:
         """Select best available device (CUDA, then MPS, then CPU)."""
         return select_device(allow_mps=True)

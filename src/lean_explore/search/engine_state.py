@@ -13,7 +13,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from sqlalchemy import (
     ColumnElement,
@@ -251,8 +251,42 @@ class EngineState:
         self._worker_local = threading.local()
         self._client_lock = threading.Lock()
         """Held while a model client is created, so that it is created once."""
-        self._reading_engine: Engine | None = None
+        self._own_embedding_clients: list[EmbeddingClient] = []
+        """Those the engine created, and closes; a client it was given it leaves."""
+        self._reading_engine = self._make_reading_engine()
         """Used by the single thread that reads declarations."""
+
+    def _make_reading_engine(self) -> Engine | None:
+        """A synchronous engine for a SQLite file; None for other databases.
+
+        Made with the search engine, so that both understand a relative path
+        in the same way, and connected only when it is used.
+        """
+        url = make_url(self.db_url)
+        # A URI may name a database in memory, which only its own engine sees.
+        in_a_file = url.database not in (None, "", ":memory:") and not url.query
+        if url.get_backend_name() != "sqlite" or not in_a_file:
+            return None
+        return create_engine(url.set(drivername="sqlite"))
+
+    def _load_model(self, load: Callable[[], T]) -> T:
+        """Load a model; when the GPU is full, without the vectors held there."""
+        try:
+            return load()
+        except RuntimeError as error:
+            full = "out of memory" in str(error)
+            if not full or not self.indexes.release_gpu():
+                raise
+        logger.warning("The GPU is full: searching the embeddings on the CPU instead")
+        return load()
+
+    def _load_embedding_client(self, **options: Any) -> "EmbeddingClient":
+        """Load an embedding model that the engine closes when it is closed."""
+        from lean_explore.util import EmbeddingClient
+
+        client = self._load_model(lambda: EmbeddingClient(**options))
+        self._own_embedding_clients.append(client)
+        return client
 
     @property
     def embedding_client(self) -> "EmbeddingClient":
@@ -260,9 +294,7 @@ class EngineState:
         if self._embedding_client is None:
             with self._client_lock:
                 if self._embedding_client is None:
-                    from lean_explore.util import EmbeddingClient
-
-                    self._embedding_client = EmbeddingClient(
+                    self._embedding_client = self._load_embedding_client(
                         model_name=self._embedding_model_name,
                         max_length=EMBEDDING_MAX_LENGTH,
                     )
@@ -276,9 +308,11 @@ class EngineState:
                 if self._reranker_client is None:
                     from lean_explore.util import RerankerClient
 
-                    self._reranker_client = RerankerClient(
-                        model_name=self._reranker_model_name,
-                        max_length=RERANKER_MAX_LENGTH,
+                    self._reranker_client = self._load_model(
+                        lambda: RerankerClient(
+                            model_name=self._reranker_model_name,
+                            max_length=RERANKER_MAX_LENGTH,
+                        )
                     )
         return self._reranker_client
 
@@ -308,9 +342,7 @@ class EngineState:
     ) -> list[Declaration]:
         """Load the declarations that meet a condition."""
         query = select(Declaration).where(condition)
-        url = make_url(self.db_url)
-        in_a_file = url.database not in (None, "", ":memory:")
-        if url.get_backend_name() == "sqlite" and in_a_file:
+        if self._reading_engine is not None:
             return await self._in_pool(
                 "lean-explore-database", 1, self._read_declarations, query
             )
@@ -329,10 +361,5 @@ class EngineState:
         long as one. An ordinary connection is used, as asynchronous ones
         belong to an event loop and each search of a server may bring its own.
         """
-        if self._reading_engine is None:
-            url = make_url(self.db_url)
-            self._reading_engine = create_engine(
-                url.set(drivername=url.get_backend_name())
-            )
         with Session(self._reading_engine) as session:
             return list(session.scalars(query))

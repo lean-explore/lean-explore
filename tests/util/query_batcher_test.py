@@ -1,10 +1,14 @@
 """Tests for embedding concurrent queries together."""
 
+import asyncio
+import os
 import threading
+import weakref
 
 import numpy as np
 import pytest
 
+from lean_explore.util import query_batcher
 from lean_explore.util.query_batcher import QueryBatcher
 
 
@@ -71,6 +75,27 @@ def test_a_failing_query_does_not_fail_the_others():
     assert model.batcher.submit("15").result(timeout=5)[0] == 15.0
 
 
+def test_a_failed_batch_is_forgotten_before_the_queries_are_retried():
+    """A batch that ran out of memory does not keep that memory for the retry."""
+    batches = []
+
+    class Activations:
+        """What the model computes on the way."""
+
+    def encode(texts: list[str]) -> np.ndarray:
+        if len(texts) > 1:
+            activations = Activations()
+            batches.append(weakref.ref(activations))
+            raise MemoryError
+        assert batches[0]() is None, "the batch is still in memory"
+        return np.ones((1, 2))
+
+    model = Model()
+    model.batcher = QueryBatcher(encode)
+
+    assert [f.result()[0] for f in model.together(["1", "2"])] == [1.0, 1.0]
+
+
 def test_an_abandoned_query_is_not_embedded():
     """A search that is cancelled while it waits costs the model nothing."""
     model, release = Model(), threading.Event()
@@ -89,3 +114,55 @@ def test_a_model_that_returns_too_few_vectors_is_an_error():
 
     with pytest.raises(ValueError, match="0 vectors for 1 queries"):
         batcher.submit("1").result(timeout=5)
+
+
+def test_closing_cancels_waiting_queries_and_ends_the_thread():
+    """Nobody waits for a closed model, and nothing is embedded afterwards."""
+    model, started, release = Model(), threading.Event(), threading.Event()
+
+    def busy() -> str:
+        started.set()
+        release.wait(5)
+        return "finished"
+
+    running = model.batcher.run(busy)
+    assert started.wait(5)
+    waiting = [model.batcher.submit("1"), model.batcher.submit("2")]
+    closing = threading.Thread(target=model.batcher.close)
+    closing.start()
+    release.set()
+    closing.join(5)
+
+    assert not closing.is_alive()
+    assert running.result(timeout=0) == "finished"
+    assert all(future.cancelled() for future in waiting) and model.calls == []
+    with pytest.raises(RuntimeError):
+        model.batcher.submit("3")
+
+
+@pytest.mark.parametrize("together", [False, True])
+def test_no_error_leaves_a_query_waiting(together: bool):
+    """Errors that are not Exceptions, such as a cancellation, arrive too."""
+
+    def encode(texts: list[str]) -> np.ndarray:
+        raise asyncio.CancelledError
+
+    model = Model()
+    model.batcher = QueryBatcher(encode)
+    futures = model.together(["1", "2"] if together else ["1"])
+
+    for future in futures:
+        assert isinstance(future.exception(timeout=5), asyncio.CancelledError)
+
+
+def test_a_forked_process_gets_a_thread_of_its_own(monkeypatch):
+    """After a fork the parent's thread is missing: another one is started."""
+    model = Model()
+    model.batcher.submit("1").result(timeout=5)
+    parents_thread = model.batcher._thread
+    process = os.getpid()
+    monkeypatch.setattr(query_batcher.os, "getpid", lambda: process + 1)
+
+    assert model.batcher.submit("2").result(timeout=5)[0] == 2.0
+    assert model.batcher._thread is not parents_thread
+    assert model.batcher.run(int).result(timeout=5) == 0

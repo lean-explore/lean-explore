@@ -1,8 +1,8 @@
 """The stored embeddings on a GPU, to shortlist an exact search.
 
-The tree styles compare the query with every stored embedding. FAISS does so
-on the CPU, reading several gigabytes and using every core for each search. On
-a GPU it is one matrix product of a few milliseconds, but rounded differently.
+The tree styles compare the query with every stored embedding. FAISS does so on
+one CPU core, reading several gigabytes, which takes a few tenths of a second.
+On a GPU it is a matrix product of milliseconds, but rounded differently.
 So the GPU only names the vectors that can be among the nearest, a few more
 than are wanted, and FAISS scores and orders those: the results are the ones
 FAISS finds by itself (see SearchIndexes).
@@ -23,6 +23,9 @@ logger = logging.getLogger(__name__)
 GPU_SEARCH_VARIABLE = "LEAN_EXPLORE_GPU_SEARCH"
 GPU_MEMORY_MARGIN = 2 * 2**30
 """Free GPU memory, in bytes, that must be left once the vectors are loaded."""
+NORM_TOLERANCE = 0.01
+"""How far from 1 the length of a stored vector may be. The shortlist allows for
+the rounding of normalized vectors; that of longer ones can be anything."""
 _BLOCK_ROWS = 65536
 """Vectors copied to the device at a time."""
 _OFF = {"0", "false", "no", "off"}
@@ -45,22 +48,34 @@ class GpuVectors:
             count: Number of vectors.
             dimension: Values in each vector.
             device: A torch device name.
+
+        Raises:
+            ValueError: If a vector is not normalized.
         """
         import torch
 
         self._torch: Any = torch
         self._device = device
-        self._matrix = torch.empty(
+        self._matrix: Any = torch.empty(
             (count, dimension), dtype=torch.float32, device=device
         )
         for start in range(0, count, _BLOCK_ROWS):
             length = min(_BLOCK_ROWS, count - start)
-            block = torch.from_numpy(np.ascontiguousarray(read(start, length)))
-            self._matrix[start : start + length] = block.to(device)
+            rows = torch.from_numpy(np.ascontiguousarray(read(start, length)))
+            block = rows.to(device)
+            if not bool(((block.norm(dim=1) - 1).abs() < NORM_TOLERANCE).all()):
+                raise ValueError("the stored vectors are not normalized")
+            self._matrix[start : start + length] = block
 
     def __len__(self) -> int:
         """Number of vectors."""
         return int(self._matrix.shape[0])
+
+    def release(self) -> None:
+        """Free the device's memory. A search still running then fails."""
+        self._matrix = None
+        if self._device.startswith("cuda"):
+            self._torch.cuda.empty_cache()
 
     def nearest(self, query: np.ndarray, count: int) -> tuple[np.ndarray, float]:
         """The rows of the vectors nearest the query.
@@ -118,6 +133,7 @@ def load_gpu_vectors(index: Any) -> GpuVectors | None:
         not isinstance(index, exact_types)
         or index.metric_type != faiss.METRIC_INNER_PRODUCT
         or index.ntotal == 0
+        or getattr(index, "parallel_mode", 0) != 0  # Orders equal scores its own way.
     ):
         return None
     try:
@@ -126,7 +142,7 @@ def load_gpu_vectors(index: Any) -> GpuVectors | None:
             return None
         vectors = GpuVectors(index.reconstruct_n, index.ntotal, index.d, device)
     except Exception as error:  # No torch, or a device that fails.
-        logger.warning("Exact search runs on the CPU: %s", type(error).__name__)
+        logger.warning("Exact search runs on the CPU: %r", error)
         return None
     logger.info("Holding %d embeddings on the GPU for exact search", len(vectors))
     return vectors

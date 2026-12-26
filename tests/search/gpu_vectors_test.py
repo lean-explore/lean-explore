@@ -4,7 +4,6 @@ torch's CPU device stands in for a GPU: the code is the same.
 """
 
 import logging
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -57,14 +56,14 @@ def cpu_as_gpu(monkeypatch):
 
 @pytest.mark.parametrize("kind", ["flat", "ivf"])
 def test_shortlisted_results_are_the_ones_faiss_finds(
-    search_data: SearchData, cpu_as_gpu, kind: str
+    search_data: SearchData, cpu_as_gpu, monkeypatch, kind: str
 ):
     """Ids, scores and order equal an exhaustive search, ties included."""
     vectors = _random_vectors(3000)
     plain = _indexes(search_data, _index(vectors, kind))
     shortlisted = _indexes(search_data, _index(vectors, kind))
     assert shortlisted.use_gpu() and not plain._gpu_vectors
-    shortlisted._exhaustive_lock = None  # Any use of the CPU path fails.
+    monkeypatch.setattr(shortlisted, "_search_faiss", None)  # No other way is used.
 
     queries = [vectors[0], *_random_vectors(50)[1:10]]
     for query in queries:
@@ -125,7 +124,7 @@ def test_a_failing_device_leaves_the_search_to_the_cpu(search_data, cpu_as_gpu, 
     with caplog.at_level(logging.WARNING):
         found = indexes.semantic_candidates(vectors[3], 20, FAISS_PROBE_ALL)
 
-    assert found == expected
+    assert list(found.items()) == list(expected.items())
     assert "searching on the CPU" in caplog.text
 
 
@@ -148,37 +147,8 @@ def test_concurrent_searches_find_their_own_results(search_data, cpu_as_gpu):
             )
         )
 
-    assert found == expected
+    assert [list(f.items()) for f in found] == [list(e.items()) for e in expected]
     assert faiss.omp_get_max_threads() == threads
-
-
-def test_exhaustive_cpu_searches_take_turns(search_data):
-    """Without a GPU, one search at a time reads every vector."""
-    indexes = _indexes(search_data, _index(_random_vectors(100), "flat"))
-    search, running, most = indexes._search_faiss, [], []
-    guard = threading.Lock()
-
-    def counting(*arguments):
-        with guard:
-            running.append(1)
-            most.append(len(running))
-        try:
-            return search(*arguments)
-        finally:
-            with guard:
-                running.pop()
-
-    indexes._search_faiss = counting
-    query = _random_vectors(1)[0]
-    with ThreadPoolExecutor(8) as pool:
-        list(
-            pool.map(
-                lambda _: indexes.semantic_candidates(query, 5, FAISS_PROBE_ALL),
-                range(40),
-            )
-        )
-
-    assert max(most) == 1
 
 
 def test_blocks_are_copied_in_order(monkeypatch):
@@ -230,6 +200,24 @@ def test_other_indices_stay_on_the_cpu(cpu_as_gpu):
     assert load_gpu_vectors(faiss.IndexFlatIP(DIMENSION)) is None  # Empty.
 
 
+def test_vectors_that_are_not_normalized_stay_on_the_cpu(cpu_as_gpu, caplog):
+    """The shortlist's allowance for rounding holds for normalized ones only."""
+    vectors = _random_vectors(300)
+    vectors[200] *= 1.5
+    with caplog.at_level(logging.WARNING):
+        assert load_gpu_vectors(_index(vectors, "flat")) is None
+    assert "not normalized" in caplog.text
+
+
+def test_an_index_with_another_parallel_mode_stays_on_the_cpu(cpu_as_gpu):
+    """Its threads merge their results, which orders equal scores differently."""
+    index = _index(_random_vectors(300), "ivf")
+    index.make_direct_map()
+    assert load_gpu_vectors(index) is not None
+    index.parallel_mode = 1
+    assert load_gpu_vectors(index) is None
+
+
 def test_a_device_that_cannot_be_loaded_is_not_used(cpu_as_gpu, monkeypatch, caplog):
     """Running out of memory while copying leaves searches on the CPU."""
 
@@ -239,4 +227,20 @@ def test_a_device_that_cannot_be_loaded_is_not_used(cpu_as_gpu, monkeypatch, cap
     monkeypatch.setattr(gpu_vectors, "GpuVectors", fail)
     with caplog.at_level(logging.WARNING):
         assert load_gpu_vectors(_index(_random_vectors(300), "ivf")) is None
-    assert "runs on the CPU: MemoryError" in caplog.text
+    assert "runs on the CPU: MemoryError()" in caplog.text
+
+
+def test_released_vectors_leave_the_search_to_the_cpu(search_data, cpu_as_gpu):
+    """Giving the memory back changes no result, not even of a running search."""
+    vectors = _random_vectors(500)
+    indexes = _indexes(search_data, _index(vectors, "ivf"))
+    indexes.use_gpu()
+    held = indexes._gpu_vectors
+    expected = indexes.semantic_candidates(vectors[3], 20, FAISS_PROBE_ALL)
+
+    assert indexes.release_gpu() and not indexes.release_gpu()
+    assert indexes.semantic_candidates(vectors[3], 20, FAISS_PROBE_ALL) == expected
+    assert not indexes.use_gpu()  # They are not loaded again.
+
+    indexes._gpu_vectors = held  # As a search that had already begun sees it.
+    assert indexes.semantic_candidates(vectors[3], 20, FAISS_PROBE_ALL) == expected

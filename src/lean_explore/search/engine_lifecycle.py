@@ -73,6 +73,9 @@ class Lifecycle(EngineState):
                 pool.shutdown(wait=False, cancel_futures=True)
             for pool in pools:
                 pool.shutdown(wait=True)
+            for client in self._own_embedding_clients:
+                client.close()
+            self.indexes.release_gpu()
             for decider in deciders:
                 close = getattr(decider, "close", None) or getattr(
                     decider, "aclose", None
