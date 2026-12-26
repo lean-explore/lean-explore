@@ -33,6 +33,9 @@ class RemoteEmbeddingClient:
         self._dimension: int | None = None
         logger.info("Using remote embedding server at %s", self.endpoint)
 
+    def close(self) -> None:
+        """Do nothing, as nothing is held (see ``EmbeddingClient.close``)."""
+
     async def embed(
         self, texts: list[str], is_query: bool = False
     ) -> EmbeddingResponse:

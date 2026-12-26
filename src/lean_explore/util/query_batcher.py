@@ -81,7 +81,12 @@ class QueryBatcher:
         return self._thread.submit(function, *arguments)
 
     def stop(self) -> None:
-        """Take no more work, and cancel what is waiting."""
+        """Take no more work, and cancel what is waiting.
+
+        Raises:
+            RuntimeError: If the thread belongs to a parent process.
+        """
+        self._refuse_in_a_fork()
         with self._waiting_lock:
             self._stopped = True
             waiting = list(self._waiting)

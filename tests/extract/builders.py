@@ -175,6 +175,11 @@ class FakeEmbeddingClient:
         self.init_kwargs: dict = {}
         self.delay = delay
         self.finished = 0
+        self.closed = False
+
+    def close(self) -> None:
+        """Record that the model was given back."""
+        self.closed = True
 
     async def embed(self, texts: list[str]) -> SimpleNamespace:
         """Return fake_vector() for each text."""

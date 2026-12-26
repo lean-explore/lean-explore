@@ -1,6 +1,7 @@
 """Tests for reusing the vectors of an earlier embedding view."""
 
 import json
+from collections.abc import Iterator
 
 import numpy as np
 import pytest
@@ -26,20 +27,25 @@ def _declaration(number: int, name: str, text: str) -> Declaration:
 
 
 @pytest.fixture
-def embedded(monkeypatch) -> list[str]:
+def embedded(monkeypatch) -> Iterator[list[str]]:
     """Replace the embedding model; record the names it embeds."""
     names: list[str] = []
+    closed: list[object] = []
 
     class Client:
         def __init__(self, **options):
             pass
+
+        def close(self):
+            closed.append(self)
 
         def _encode(self, texts, is_query):
             names.extend(text.split("\n")[0] for text in texts)
             return np.array([[len(text), sum(map(ord, text)), 1.0] for text in texts])
 
     monkeypatch.setattr(util, "EmbeddingClient", Client)
-    return names
+    yield names
+    assert closed or not names, "the model was not given back"
 
 
 async def _build(directory, declarations, earlier=None, **options):

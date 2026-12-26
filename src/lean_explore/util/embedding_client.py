@@ -1,6 +1,7 @@
 """Embedding generation client using sentence transformers."""
 
 import asyncio
+import gc
 import logging
 import os
 from typing import Any
@@ -93,6 +94,7 @@ class EmbeddingClient:
         """
         self._model_thread.close()
         self.model = None
+        gc.collect()  # Models of the library refer to themselves.
         if self.device.startswith("cuda"):
             import torch
 

@@ -190,6 +190,9 @@ def test_a_forked_process_is_refused_and_not_left_waiting(monkeypatch):
         model.batcher.submit("2")
     with pytest.raises(RuntimeError, match="forked"):
         model.batcher.run(int)
+    with model.batcher._waiting_lock:  # As the parent may have left it.
+        with pytest.raises(RuntimeError, match="forked"):
+            model.batcher.close()
     assert unused.batcher.submit("2").result(timeout=5)[0] == 2.0
 
 

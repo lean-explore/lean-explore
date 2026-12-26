@@ -69,6 +69,7 @@ class TestGenerateEmbeddings:
         )
 
         assert [len(batch) for batch in embedder.batches] == [2, 1]
+        assert embedder.closed  # The next step may load another model.
         assert embedder.init_kwargs == {
             "model_name": "test-model",
             "max_length": 64,

@@ -3,6 +3,7 @@
 ``SentenceTransformer`` is replaced by a stub so no model is ever loaded.
 """
 
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -282,9 +283,11 @@ class TestConcurrentQueries:
     async def test_a_closed_client_gives_the_model_back(self, client):
         """The weights are not kept by whoever still holds the client."""
         await client.embed(["a"], is_query=True)
+        client.model.card_data = client.model  # As the library's models do.
+        model = weakref.ref(client.model)
         client.close()
 
-        assert client.model is None
+        assert client.model is None and model() is None
         with pytest.raises(RuntimeError):
             await client.embed(["a"], is_query=True)
 
