@@ -5,6 +5,7 @@ import os
 import threading
 import time
 import weakref
+from concurrent.futures import wait
 
 import numpy as np
 import pytest
@@ -36,8 +37,7 @@ class Model:
         self.batcher.run(release.wait, 5)
         futures = [self.batcher.submit(text) for text in texts]
         release.set()
-        self.batcher.run(int).result(timeout=5)  # After everything before it.
-        assert all(future.done() for future in futures)
+        assert not wait(futures, timeout=5).not_done
         return futures
 
 
