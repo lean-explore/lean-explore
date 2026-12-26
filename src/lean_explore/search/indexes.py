@@ -141,6 +141,8 @@ class SearchIndexes:
         self._faiss_positions: IdPositions | None = None
         self._gpu_vectors: GpuVectors | None = None
         self._gpu_checked = False
+        self._gpu_released = False
+        self._gpu_release_lock = threading.Lock()
         # Searches may run in worker threads: loading happens once, and
         # nothing shared is changed per query.
         self._lock = threading.RLock()
@@ -380,15 +382,17 @@ class SearchIndexes:
         """Give the embeddings' GPU memory back; FAISS then searches alone.
 
         Returns:
-            Whether there was anything to give back.
+            Whether they held any, now or before an earlier call: that memory is
+            free by now, so what did not fit may fit.
         """
-        with self._lock:
-            vectors, self._gpu_vectors = self._gpu_vectors, None
-            self._gpu_checked = True
-        if vectors is None:
-            return False
-        vectors.release()
-        return True
+        with self._gpu_release_lock:
+            with self._lock:
+                vectors, self._gpu_vectors = self._gpu_vectors, None
+                self._gpu_checked = True
+            if vectors is not None:
+                vectors.release()
+                self._gpu_released = True
+            return self._gpu_released
 
     def _positions_of_ids(self) -> IdPositions:
         """FAISS position of each declaration id."""

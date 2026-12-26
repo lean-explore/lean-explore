@@ -178,14 +178,21 @@ def test_no_error_leaves_a_query_waiting(together: bool):
         assert isinstance(future.exception(timeout=5), asyncio.CancelledError)
 
 
-def test_a_forked_process_gets_a_thread_of_its_own(monkeypatch):
-    """After a fork the parent's thread is missing: another one is started."""
-    model = Model()
+def test_a_forked_process_is_refused_and_not_left_waiting(monkeypatch):
+    """After a fork the thread is missing; before its first use there is none."""
+    model, unused = Model(), Model()
     model.batcher.submit("1").result(timeout=5)
-    parents_thread = model.batcher._thread
     process = os.getpid()
     monkeypatch.setattr(query_batcher.os, "getpid", lambda: process + 1)
 
-    assert model.batcher.submit("2").result(timeout=5)[0] == 2.0
-    assert model.batcher._thread is not parents_thread
-    assert model.batcher.run(int).result(timeout=5) == 0
+    with pytest.raises(RuntimeError, match="forked"):
+        model.batcher.submit("2")
+    with pytest.raises(RuntimeError, match="forked"):
+        model.batcher.run(int)
+    assert unused.batcher.submit("2").result(timeout=5)[0] == 2.0
+
+
+def test_a_batch_without_room_is_refused():
+    """It would leave every query waiting."""
+    with pytest.raises(ValueError, match="at least one"):
+        QueryBatcher(lambda texts: np.zeros((1, 2)), 0)

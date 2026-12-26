@@ -278,3 +278,18 @@ class TestConcurrentQueries:
         await asyncio.gather(*searches)
 
         assert [len(batch) for batch, _ in client.model.encode_calls] == sizes
+
+    async def test_a_closed_client_gives_the_model_back(self, client):
+        """The weights are not kept by whoever still holds the client."""
+        await client.embed(["a"], is_query=True)
+        client.close()
+
+        assert client.model is None
+        with pytest.raises(RuntimeError):
+            await client.embed(["a"], is_query=True)
+
+    def test_a_negative_batch_size_is_refused(self, stub_st, monkeypatch):
+        """It is reported at once, not by a search that never ends."""
+        monkeypatch.setenv("LEAN_EXPLORE_EMBEDDING_BATCH_SIZE", "-1")
+        with pytest.raises(ValueError, match="must be positive"):
+            EmbeddingClient("stub", device="cpu")

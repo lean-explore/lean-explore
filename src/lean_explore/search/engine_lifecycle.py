@@ -52,8 +52,13 @@ class Lifecycle(EngineState):
         with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("The search engine is closed")
-            if self._pools_process != os.getpid():
-                self._start_again_in_a_fork()
+            if self._process is None:
+                self._process = os.getpid()
+            elif self._process != os.getpid():
+                raise RuntimeError(
+                    "The search engine was used before this process was forked, "
+                    "and its threads stayed behind; create it afterwards"
+                )
             pool = self._pools.get(name)
             if pool is None:
                 pool = self._pools[name] = ThreadPoolExecutor(
@@ -63,13 +68,6 @@ class Lifecycle(EngineState):
                 )
             future = pool.submit(partial(function, *arguments))
         return await asyncio.wrap_future(future)
-
-    def _start_again_in_a_fork(self) -> None:
-        """Forget the threads and connections that belong to the parent process."""
-        self._pools = {}
-        self._pools_process = os.getpid()
-        if self._reading_engine is not None:
-            self._reading_engine.dispose(close=False)
 
     def _release(
         self, done: Future, pools: list[ThreadPoolExecutor], deciders: list
@@ -81,10 +79,13 @@ class Lifecycle(EngineState):
         try:
             for pool in pools:
                 pool.shutdown(wait=False, cancel_futures=True)
+            for client in self._own_embedding_clients:
+                client.close()  # Before the wait: queries queued are not embedded.
             for pool in pools:
                 pool.shutdown(wait=True)
-            for client in self._own_embedding_clients:
-                client.close()
+            for loading in (self._client_lock, self._tree_lock):
+                with loading:  # Wait for a model being loaded, which is then closed.
+                    pass
             self.indexes.release_gpu()
             for decider in deciders:
                 close = getattr(decider, "close", None) or getattr(
@@ -146,7 +147,9 @@ class Lifecycle(EngineState):
 
     async def _semantic_candidates(self, query: str, k: int) -> dict[int, float]:
         """Embed the query, then retrieve candidates from the FAISS index."""
-        response = await self.embedding_client.embed([query], is_query=True)
+        response = await self._run_model(
+            lambda: self.embedding_client.embed([query], is_query=True)
+        )
         return await self._in_worker(
             self.indexes.semantic_candidates, response.embeddings[0], k
         )

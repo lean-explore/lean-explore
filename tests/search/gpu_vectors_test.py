@@ -6,6 +6,7 @@ torch's CPU device stands in for a GPU: the code is the same.
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from types import SimpleNamespace
 
 import faiss
@@ -239,7 +240,9 @@ def test_released_vectors_leave_the_search_to_the_cpu(search_data, cpu_as_gpu):
     held = indexes._gpu_vectors
     expected = indexes.semantic_candidates(vectors[3], 20, FAISS_PROBE_ALL)
 
-    assert indexes.release_gpu() and not indexes.release_gpu()
+    assert not _indexes(search_data, _index(vectors, "ivf")).release_gpu()
+    assert indexes.release_gpu() and indexes.release_gpu()  # Free either way.
+    assert indexes._gpu_vectors is None and held._matrix is None
     assert indexes.semantic_candidates(vectors[3], 20, FAISS_PROBE_ALL) == expected
     assert not indexes.use_gpu()  # They are not loaded again.
 
@@ -265,7 +268,7 @@ def test_the_memory_is_free_once_released(cpu_as_gpu, monkeypatch):
         search = pool.submit(held.nearest, query, 5)
         assert searching.wait(5)
         release = pool.submit(held.release)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(FutureTimeoutError):
             release.result(timeout=0.1)
         go_on.set()
         release.result(timeout=5)

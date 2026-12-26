@@ -42,29 +42,36 @@ class QueryBatcher:
         Args:
             encode: Embeds a list of queries, one row each.
             max_batch: Most queries embedded in one call.
+
+        Raises:
+            ValueError: If a batch could hold no query.
         """
+        if max_batch < 1:
+            raise ValueError("a batch must hold at least one query")
         self._encode = encode
         self._max_batch = max_batch
-        self._start()
-
-    def _start(self) -> None:
-        """Set up a thread with nothing waiting for it."""
         self._waiting: deque[tuple[str, Future[np.ndarray]]] = deque()
         self._thread = ThreadPoolExecutor(1, thread_name_prefix="lean-explore-embed")
-        self._process = os.getpid()
+        self._process: int | None = None
+        """The process that has started the thread, once one has."""
 
-    def _start_if_forked(self) -> None:
-        """Start over in a forked process: threads stay behind in the parent."""
-        if self._process != os.getpid():
-            self._start()
+    def _refuse_in_a_fork(self) -> None:
+        """Raise in a forked process: the thread has stayed behind in the parent."""
+        if self._process is None:
+            self._process = os.getpid()
+        elif self._process != os.getpid():
+            raise RuntimeError(
+                "The embedding model was used before this process was forked; "
+                "load it afterwards"
+            )
 
     def run(self, function: Callable[..., T], *arguments) -> "Future[T]":
         """Run other work with the model, in turn with the queries.
 
         Raises:
-            RuntimeError: If the batcher is closed.
+            RuntimeError: If the batcher is closed, or belongs to a parent process.
         """
-        self._start_if_forked()
+        self._refuse_in_a_fork()
         return self._thread.submit(function, *arguments)
 
     def close(self) -> None:
@@ -83,10 +90,10 @@ class QueryBatcher:
             Its embedding, or the error the model raised for this very query.
 
         Raises:
-            RuntimeError: If the batcher is closed.
+            RuntimeError: If the batcher is closed, or belongs to a parent process.
         """
+        self._refuse_in_a_fork()
         future: Future[np.ndarray] = Future()
-        self._start_if_forked()
         self._waiting.append((text, future))  # Atomic, as is popleft below.
         # One call per query, so that none is forgotten. Those that find
         # nothing waiting, because an earlier one took it along, do nothing.

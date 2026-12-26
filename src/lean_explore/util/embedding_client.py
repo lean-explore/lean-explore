@@ -59,6 +59,8 @@ class EmbeddingClient:
         self.device = device or self._select_device()
         self.max_length = max_length
         chosen = batch_size or int(os.getenv("LEAN_EXPLORE_EMBEDDING_BATCH_SIZE") or 0)
+        if chosen < 0:
+            raise ValueError("the embedding batch size must be positive")
         self.batch_size = chosen or DEFAULT_BATCH_SIZE
         logger.info("Loading embedding model %s on %s", model_name, self.device)
         model_kwargs: dict[str, Any] = {}
@@ -67,7 +69,7 @@ class EmbeddingClient:
 
             model_kwargs["torch_dtype"] = torch.float16
         options: dict[str, Any] = {"model_kwargs": model_kwargs} if model_kwargs else {}
-        self.model = SentenceTransformer(model_name, device=self.device, **options)
+        self.model: Any = SentenceTransformer(model_name, device=self.device, **options)
 
         # Set max sequence length if specified
         if max_length is not None:
@@ -83,9 +85,14 @@ class EmbeddingClient:
     def close(self) -> None:
         """Cancel queries that wait, and wait for the model to finish (blocking).
 
-        Nothing can be embedded afterwards.
+        Nothing can be embedded afterwards, and the model's memory is given back.
         """
         self._model_thread.close()
+        self.model = None
+        if self.device.startswith("cuda"):
+            import torch
+
+            torch.cuda.empty_cache()
 
     def _select_device(self) -> str:
         """Select best available device (CUDA, then MPS, then CPU)."""

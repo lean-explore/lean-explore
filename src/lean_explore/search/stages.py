@@ -178,7 +178,9 @@ class TreeStage:
 
     async def _query_vector(self, query: str) -> np.ndarray:
         """The normalized embedding of the query."""
-        response = await self.engine.embedding_client.embed([query], is_query=True)
+        response = await self.engine._run_model(
+            lambda: self.engine.embedding_client.embed([query], is_query=True)
+        )
         vector = np.asarray(response.embeddings[0], dtype=np.float32)
         return vector / max(float(np.linalg.norm(vector)), 1e-12)
 
@@ -285,7 +287,7 @@ class TreeStage:
         client = engine.view_embedding_client
         if client is None:  # The view shares the engine's embedding model.
             return query_vector
-        response = await client.embed([query], is_query=True)
+        response = await engine._run_model(lambda: client.embed([query], is_query=True))
         vector = np.asarray(response.embeddings[0], dtype=np.float32)
         return vector / max(float(np.linalg.norm(vector)), 1e-12)
 
@@ -406,7 +408,8 @@ class CrossEncoderReranker:
 
     async def scores(self, query: str, candidates: list[Declaration]) -> list[float]:
         """Combined rerank score of each candidate."""
-        response = await self.engine.reranker_client.rerank(
-            query, [rerank_document(d) for d in candidates]
+        documents = [rerank_document(d) for d in candidates]
+        response = await self.engine._run_model(
+            lambda: self.engine.reranker_client.rerank(query, documents)
         )
         return combine_rerank_scores(query, candidates, response.scores)

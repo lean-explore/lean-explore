@@ -244,19 +244,69 @@ async def test_a_read_only_uri_is_read_by_the_one_thread(search_data):
     await engine.close()
 
 
-async def test_a_forked_process_gets_threads_of_its_own(search_data, monkeypatch):
-    """After a fork the parent's threads are missing: others are started."""
-    engine = _plain_engine(search_data, embedding_client=FakeEmbeddingClient())
-    assert await engine.get_by_name("Nat.add") is not None
-    parents_pools = engine._pools
+async def test_a_forked_process_is_refused_and_not_left_waiting(
+    search_data, monkeypatch
+):
+    """An engine used before the fork has no threads in the child; a new one does."""
+    used, unused = (
+        _plain_engine(search_data, embedding_client=FakeEmbeddingClient())
+        for _ in range(2)
+    )
+    assert await used.get_by_name("Nat.add") is not None
     process = os.getpid()
     monkeypatch.setattr(os, "getpid", lambda: process + 1)
 
-    assert await engine.get_by_name("Nat.add") is not None
-    assert engine._pools is not parents_pools
+    with pytest.raises(RuntimeError, match="forked"):
+        await used.get_by_name("Nat.add")
+    assert await unused.get_by_name("Nat.add") is not None
+    await used.close()
+    await unused.close()
+
+
+@pytest.mark.parametrize("ranking", ["tree", "reranker"])
+async def test_a_search_takes_the_memory_of_the_vectors(
+    search_data, tree_files, monkeypatch, ranking
+):
+    """A model that runs out of memory while it works runs again without them."""
+    monkeypatch.setattr(gpu_vectors, "_device_with", lambda needed: "cpu")
+    engine = _engine(search_data, tree_files)
+    expected = await _names(engine, "Nat.add", ranking=ranking)
+    engine.indexes.use_gpu()
+    name = "embed" if ranking == "tree" else "rerank"
+    client = engine.embedding_client if name == "embed" else engine.reranker_client
+    work, failures = getattr(client, name), []
+
+    async def hungry(*arguments, **options):
+        if engine.indexes._gpu_vectors is not None:
+            failures.append(1)
+            raise RuntimeError("CUDA out of memory. Tried to allocate 1.00 GiB")
+        return await work(*arguments, **options)
+
+    monkeypatch.setattr(client, name, hungry)
+
+    assert await _names(engine, "Nat.add", ranking=ranking) == expected
+    assert failures == [1]
     await engine.close()
-    for pool in parents_pools.values():
-        pool.shutdown()
+
+
+async def test_close_cancels_queued_queries_before_it_waits(search_data, monkeypatch):
+    """The model is closed at once, not after the last busy worker."""
+    monkeypatch.setattr(util, "EmbeddingClient", ClosableClient)
+    engine, release = _plain_engine(search_data), threading.Event()
+    client = engine.embedding_client
+    busy = asyncio.ensure_future(engine._in_worker(release.wait, 5))
+    await asyncio.sleep(0.05)
+    closing = asyncio.ensure_future(engine.close())
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if client.closed:
+            break
+    closed_while_busy = client.closed and not busy.done()
+    release.set()
+    await closing
+    await busy
+
+    assert closed_while_busy
 
 
 async def test_a_model_that_loads_during_close_is_closed(search_data, monkeypatch):
@@ -274,8 +324,11 @@ async def test_a_model_that_loads_during_close_is_closed(search_data, monkeypatc
     engine = _plain_engine(search_data)
     client = asyncio.ensure_future(asyncio.to_thread(lambda: engine.embedding_client))
     await asyncio.to_thread(loading.wait, 5)
-    await engine.close()
+    closing = asyncio.ensure_future(engine.close())
+    await asyncio.sleep(0.1)
+    assert not closing.done()  # It waits for the model, to close it.
     go_on.set()
+    await closing
 
     with pytest.raises(RuntimeError, match="closed"):
         await client

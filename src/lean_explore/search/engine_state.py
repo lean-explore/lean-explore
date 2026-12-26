@@ -9,7 +9,8 @@ import asyncio
 import logging
 import os
 import threading
-from collections.abc import Callable
+import traceback
+from collections.abc import Awaitable, Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -163,6 +164,14 @@ class PendingSearch:
     score_kind: str | None = None
 
 
+GPU_FULL_MESSAGE = "The GPU is full: searching the embeddings on the CPU instead"
+
+
+def _is_out_of_memory(error: RuntimeError) -> bool:
+    """Whether a GPU had no memory left (torch's error, which it may wrap)."""
+    return "out of memory" in str(error)
+
+
 class EngineState:
     """The engine's settings and state, and its lazily created clients."""
 
@@ -242,8 +251,8 @@ class EngineState:
         )
         """Threads for BM25 searches, which work outside the interpreter lock."""
         self._pools: dict[str, ThreadPoolExecutor] = {}
-        self._pools_process = os.getpid()
-        """The process whose threads they are: a forked one gets none of them."""
+        self._process: int | None = None
+        """The process that has started them, once one has."""
         self._lifecycle_lock = threading.Lock()
         """Guards the closed flag and what close() owns: the worker pools
         and the deciders. Held for an instant, never while working."""
@@ -278,14 +287,31 @@ class EngineState:
 
     def _load_model(self, load: Callable[[], T]) -> T:
         """Load a model; when the GPU is full, without the vectors held there."""
+        if self._closed:
+            raise RuntimeError("The search engine is closed")
         try:
             return load()
         except RuntimeError as error:
-            full = "out of memory" in str(error)
-            if not full or not self.indexes.release_gpu():
+            if not _is_out_of_memory(error) or not self.indexes.release_gpu():
                 raise
-        logger.warning("The GPU is full: searching the embeddings on the CPU instead")
+        logger.warning(GPU_FULL_MESSAGE)
         return load()
+
+    async def _run_model(self, run: Callable[[], Awaitable[T]]) -> T:
+        """Run a model; when the GPU is full, again without the vectors held there."""
+        try:
+            return await run()
+        except RuntimeError as error:
+            if not _is_out_of_memory(error):
+                raise
+            traceback.clear_frames(error.__traceback__)  # They hold memory too.
+            problem = error
+        if not await self._in_pool(
+            "lean-explore-search", self._worker_count, self.indexes.release_gpu
+        ):
+            raise problem
+        logger.warning(GPU_FULL_MESSAGE)
+        return await run()
 
     def _load_embedding_client(self, **options: Any) -> "EmbeddingClient":
         """Load an embedding model that the engine closes when it is closed."""
