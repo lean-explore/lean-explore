@@ -15,12 +15,16 @@ import json
 import logging
 import os
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import bm25s
 import numpy as np
 
+from lean_explore.search.gpu_vectors import GpuVectors, load_gpu_vectors
+from lean_explore.search.id_positions import IdPositions
 from lean_explore.search.tokenization import tokenize_raw, tokenize_spaced
 
 if TYPE_CHECKING:
@@ -39,6 +43,32 @@ FAISS_NPROBE = 64
 
 FAISS_PROBE_ALL = 0
 """nprobe value that searches every inverted list, which is an exact search."""
+
+SHORTLIST_MARGIN = 100
+"""Vectors a GPU shortlist holds beyond the number wanted."""
+
+SHORTLIST_ROUNDING = 1e-5
+"""More than a similarity of normalized vectors differs between GPU and CPU."""
+
+SHORTLIST_LIMIT = 65536
+"""Longest shortlist; past it FAISS searches everything."""
+
+
+@contextmanager
+def _one_faiss_thread() -> Iterator[None]:
+    """Run small FAISS calls of this thread without OpenMP helpers.
+
+    Starting a thread per core costs more than such a call takes, and with
+    many searches at once the cores are busy. The setting is per thread.
+    """
+    import faiss
+
+    threads = faiss.omp_get_max_threads()
+    faiss.omp_set_num_threads(1)
+    try:
+        yield
+    finally:
+        faiss.omp_set_num_threads(threads)
 
 
 def faiss_nprobe_from_env(default: int = FAISS_NPROBE) -> int:
@@ -103,11 +133,15 @@ class SearchIndexes:
         self._faiss_id_map: list[int] = []
         self._bm25_spaced: bm25s.BM25 | None = None
         self._bm25_raw: bm25s.BM25 | None = None
-        self._bm25_id_map: list[int] = []
-        self._faiss_position_of_id: dict[int, int] | None = None
+        self._bm25_ids = np.zeros(0, dtype=np.int64)
+        self._faiss_positions: IdPositions | None = None
+        self._gpu_vectors: GpuVectors | None = None
+        self._gpu_checked = False
         # Searches may run in worker threads: loading happens once, and
         # nothing shared is changed per query.
         self._lock = threading.RLock()
+        self._exhaustive_lock = threading.Lock()
+        """Held while FAISS reads every vector, which takes all cores."""
 
         self._validate_paths()
 
@@ -154,12 +188,14 @@ class SearchIndexes:
                     logger.info(
                         "Loading BM25 indices from %s", self.bm25_spaced_path.parent
                     )
-                    self._bm25_id_map = json.loads(self.bm25_ids_map_path.read_text())
+                    self._bm25_ids = np.array(
+                        json.loads(self.bm25_ids_map_path.read_text()), dtype=np.int64
+                    )
                     raw = bm25s.BM25.load(str(self.bm25_raw_path))
                     self._bm25_spaced = bm25s.BM25.load(str(self.bm25_spaced_path))
                     self._bm25_raw = raw
                     logger.info(
-                        "BM25 indices loaded (%d declarations)", len(self._bm25_id_map)
+                        "BM25 indices loaded (%d declarations)", len(self._bm25_ids)
                     )
         return self._bm25_spaced, self._bm25_raw
 
@@ -176,17 +212,22 @@ class SearchIndexes:
             Map of declaration id to BM25 score.
         """
         bm25_spaced, bm25_raw = self._load_bm25()
-        scores_by_id: dict[int, float] = {}
-        for index, tokens in (
-            (bm25_spaced, tokenize_spaced(query)),
-            (bm25_raw, tokenize_raw(query)),
-        ):
-            positions, scores = index.retrieve([tokens], k=k)
-            for position, score in zip(positions[0], scores[0]):
-                declaration_id = self._bm25_id_map[position]
-                scores_by_id[declaration_id] = max(
-                    scores_by_id.get(declaration_id, 0.0), float(score)
-                )
+        found = [
+            index.retrieve([tokens], k=k, show_progress=False)
+            for index, tokens in (
+                (bm25_spaced, tokenize_spaced(query)),
+                (bm25_raw, tokenize_raw(query)),
+            )
+        ]
+        positions = np.concatenate([positions[0] for positions, _ in found])
+        scores = np.concatenate([scores[0] for _, scores in found])
+        ids, first, row = np.unique(
+            self._bm25_ids[positions], return_index=True, return_inverse=True
+        )
+        best = np.zeros(len(ids), dtype=np.float64)
+        np.maximum.at(best, row, scores)
+        order = np.argsort(first)  # As the indices returned them.
+        scores_by_id = dict(zip(ids[order].tolist(), best[order].tolist()))
 
         logger.info("BM25 name: %d candidates", len(scores_by_id))
         return scores_by_id
@@ -213,37 +254,142 @@ class SearchIndexes:
         query_vector = np.array([query_embedding], dtype=np.float32)
         faiss.normalize_L2(query_vector)
 
-        index = self.faiss_index
         probe = self.faiss_nprobe if nprobe is None else nprobe
-        if isinstance(index, faiss.IndexIVF) and hasattr(faiss, "SearchParametersIVF"):
-            # Per-query parameters: concurrent searches with different probe
-            # counts never change the shared index.
-            parameters = faiss.SearchParametersIVF()
-            parameters.nprobe = probe or index.nlist
-            similarities, positions = index.search(query_vector, k, params=parameters)
-        elif hasattr(index, "nprobe"):
-            # An index that only takes nprobe as an attribute: set and search
-            # under the lock, so a concurrent search cannot change it between.
-            with self._lock:
-                index.nprobe = probe or getattr(index, "nlist")
-                similarities, positions = index.search(query_vector, k)
+        if probe == FAISS_PROBE_ALL:
+            similarities, positions = self._search_everything(query_vector, k)
         else:
-            similarities, positions = index.search(query_vector, k)
+            similarities, positions = self._search_faiss(query_vector, k, probe)
 
         id_map = self.faiss_id_map
         scores_by_id: dict[int, float] = {}
-        for position, similarity in zip(positions[0], similarities[0]):
+        for position, similarity in zip(
+            positions[0].tolist(), similarities[0].tolist()
+        ):
             if position == -1 or position >= len(id_map):
                 continue
             declaration_id = id_map[position]
             scores_by_id[declaration_id] = max(
-                scores_by_id.get(declaration_id, 0.0), float(similarity)
+                scores_by_id.get(declaration_id, 0.0), similarity
             )
 
         logger.info("FAISS informal: %d candidates", len(scores_by_id))
         return scores_by_id
 
-    def semantic_vectors(self, declaration_ids: list[int]) -> np.ndarray:
+    def _search_faiss(
+        self, query_vector: np.ndarray, k: int, probe: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Similarities and positions FAISS finds, probing this many lists."""
+        import faiss
+
+        index = self.faiss_index
+        if isinstance(index, faiss.IndexIVF) and hasattr(faiss, "SearchParametersIVF"):
+            # Per-query parameters: concurrent searches with different probe
+            # counts never change the shared index.
+            parameters = faiss.SearchParametersIVF()
+            parameters.nprobe = probe or index.nlist
+            return index.search(query_vector, k, params=parameters)
+        if hasattr(index, "nprobe"):
+            # An index that only takes nprobe as an attribute: set and search
+            # under the lock, so a concurrent search cannot change it between.
+            with self._lock:
+                index.nprobe = probe or getattr(index, "nlist")
+                return index.search(query_vector, k)
+        return index.search(query_vector, k)
+
+    def _search_everything(
+        self, query_vector: np.ndarray, k: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The nearest of all vectors, by way of a GPU's shortlist if there is one."""
+        if self._gpu_vectors is not None:
+            try:
+                found = self._search_shortlist(self._gpu_vectors, query_vector, k)
+                if found is not None:
+                    return found
+            except Exception as error:  # The device failed: FAISS alone.
+                logger.warning(
+                    "GPU search failed (%s); searching on the CPU",
+                    type(error).__name__,
+                )
+        with self._exhaustive_lock:
+            return self._search_faiss(query_vector, k, FAISS_PROBE_ALL)
+
+    def _search_shortlist(
+        self, vectors: GpuVectors, query_vector: np.ndarray, k: int
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Let a GPU name the candidates, and FAISS score and order them.
+
+        The shortlist grows until its last vector is clearly further than the
+        k-th result, so that rounding cannot have kept a result out of it, not
+        even among many declarations with the same description.
+
+        Returns:
+            What FAISS finds among all vectors, or None when that would take
+            too long a shortlist.
+        """
+        index = self.faiss_index
+        count = k + SHORTLIST_MARGIN
+        while count <= SHORTLIST_LIMIT:
+            count = min(count, len(vectors))
+            rows, lowest = vectors.nearest(query_vector[0], count)
+            similarities, positions = self._search_among(index, query_vector, k, rows)
+            if (
+                count == len(vectors)
+                or similarities[0][-1] - lowest > SHORTLIST_ROUNDING
+            ):
+                return similarities, positions
+            count *= 4
+        return None
+
+    @staticmethod
+    def _search_among(
+        index: "faiss.Index", query_vector: np.ndarray, k: int, rows: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """An exact FAISS search among the vectors at these positions only."""
+        import faiss
+
+        library: Any = faiss  # Its type stubs lack these arguments.
+        chosen = np.zeros(index.ntotal, dtype=bool)
+        chosen[rows] = True
+        bitmap = np.packbits(chosen, bitorder="little")
+        selector = library.IDSelectorBitmap(bitmap)
+        if isinstance(index, faiss.IndexIVF):
+            parameters = library.SearchParametersIVF(sel=selector, nprobe=index.nlist)
+        else:
+            parameters = library.SearchParameters(sel=selector)
+        with _one_faiss_thread():
+            return index.search(query_vector, k, params=parameters)
+
+    def use_gpu(self) -> bool:
+        """Copy the embeddings to a GPU for exact searches, if one can hold them.
+
+        Decided on the first call. Searches that probe only some lists stay
+        with FAISS.
+
+        Returns:
+            Whether exact searches use a GPU.
+        """
+        with self._lock:
+            if not self._gpu_checked:
+                self._positions_of_ids()  # Also lets vectors be read by position.
+                self._gpu_vectors = load_gpu_vectors(self.faiss_index)
+                self._gpu_checked = True
+        return self._gpu_vectors is not None
+
+    def _positions_of_ids(self) -> IdPositions:
+        """FAISS position of each declaration id."""
+        import faiss
+
+        if self._faiss_positions is None:
+            with self._lock:
+                if self._faiss_positions is None:
+                    positions = IdPositions(self.faiss_id_map)
+                    ivf = faiss.try_extract_index_ivf(self.faiss_index)
+                    if ivf is not None:
+                        ivf.make_direct_map()
+                    self._faiss_positions = positions
+        return self._faiss_positions
+
+    def semantic_vectors(self, declaration_ids: "list[int] | np.ndarray") -> np.ndarray:
         """The stored informalization embeddings of these declarations.
 
         Declarations without an embedding get a zero vector.
@@ -254,25 +400,11 @@ class SearchIndexes:
         Returns:
             A float32 array with one row per id.
         """
-        import faiss
-
         index = self.faiss_index
-        if self._faiss_position_of_id is None:
-            with self._lock:
-                if self._faiss_position_of_id is None:
-                    position_of_id: dict[int, int] = {}
-                    for position, declaration_id in enumerate(self.faiss_id_map):
-                        position_of_id.setdefault(declaration_id, position)
-                    ivf = faiss.try_extract_index_ivf(index)
-                    if ivf is not None:
-                        ivf.make_direct_map()
-                    self._faiss_position_of_id = position_of_id
-        positions = np.array(
-            [self._faiss_position_of_id.get(i, -1) for i in declaration_ids],
-            dtype=np.int64,
-        )
-        vectors = np.zeros((len(declaration_ids), index.d), dtype=np.float32)
+        positions = self._positions_of_ids().find(declaration_ids)
+        vectors = np.zeros((len(positions), index.d), dtype=np.float32)
         known = positions >= 0
         if known.any():
-            vectors[known] = index.reconstruct_batch(positions[known])
+            with _one_faiss_thread():
+                vectors[known] = index.reconstruct_batch(positions[known])
         return vectors

@@ -30,28 +30,49 @@ class Lifecycle(EngineState):
         Raises:
             RuntimeError: If the engine is closed.
         """
+        return await self._in_pool(
+            "lean-explore-search", self._worker_count, function, *arguments
+        )
+
+    async def _in_lexical_worker(self, function: Callable[..., T], *arguments) -> T:
+        """Run a BM25 search of a tree style in the pool kept for them.
+
+        Raises:
+            RuntimeError: If the engine is closed.
+        """
+        return await self._in_pool(
+            "lean-explore-lexical", self._lexical_worker_count, function, *arguments
+        )
+
+    async def _in_pool(
+        self, name: str, size: int, function: Callable[..., T], *arguments
+    ) -> T:
+        """Run blocking work in the named pool, started on first use."""
         with self._lifecycle_lock:
             if self._closed:
                 raise RuntimeError("The search engine is closed")
-            if self._workers is None:
-                self._workers = ThreadPoolExecutor(
-                    max_workers=self._worker_count,
-                    thread_name_prefix="lean-explore-search",
+            pool = self._pools.get(name)
+            if pool is None:
+                pool = self._pools[name] = ThreadPoolExecutor(
+                    max_workers=size,
+                    thread_name_prefix=name,
                     initializer=partial(setattr, self._worker_local, "inside", True),
                 )
-            future = self._workers.submit(partial(function, *arguments))
+            future = pool.submit(partial(function, *arguments))
         return await asyncio.wrap_future(future)
 
     def _release(
-        self, done: Future, workers: ThreadPoolExecutor | None, deciders: list
+        self, done: Future, pools: list[ThreadPoolExecutor], deciders: list
     ) -> None:
         """Stop the workers, close the deciders and the database (blocking).
 
         Runs in a thread of its own, on behalf of every close() call.
         """
         try:
-            if workers is not None:
-                workers.shutdown(wait=True, cancel_futures=True)
+            for pool in pools:
+                pool.shutdown(wait=False, cancel_futures=True)
+            for pool in pools:
+                pool.shutdown(wait=True)
             for decider in deciders:
                 close = getattr(decider, "close", None) or getattr(
                     decider, "aclose", None
@@ -68,6 +89,8 @@ class Lifecycle(EngineState):
                 # Here rather than in close(): a caller that is cancelled
                 # while it waits must not leave the connections open.
                 asyncio.run(self.engine.dispose())
+                if self._reading_engine is not None:
+                    self._reading_engine.dispose()
             except Exception as error:  # Connections of loops that are gone.
                 logger.warning("Closing the database failed: %s", type(error).__name__)
         finally:
@@ -98,10 +121,10 @@ class Lifecycle(EngineState):
             if self._closing is None:
                 self._closing = Future()
                 self._closing.set_running_or_notify_cancel()  # Not cancellable.
-                workers, self._workers = self._workers, None
+                pools, self._pools = list(self._pools.values()), {}
                 threading.Thread(
                     target=self._release,
-                    args=(self._closing, workers, list(self._deciders.values())),
+                    args=(self._closing, pools, list(self._deciders.values())),
                     name="lean-explore-close",
                     daemon=True,
                 ).start()

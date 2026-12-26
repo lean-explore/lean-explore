@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import threading
 
 import torch
 from pydantic import BaseModel
@@ -115,6 +116,9 @@ class RerankerClient:
         self._token_yes_id = self.tokenizer.convert_tokens_to_ids("yes")
         self._token_no_id = self.tokenizer.convert_tokens_to_ids("no")
 
+        # Neither the model nor its tokenizer may be used by two threads at once.
+        self._model_lock = threading.Lock()
+
         logger.info("Reranker model loaded successfully")
 
     def _select_device(self) -> str:
@@ -172,21 +176,22 @@ class RerankerClient:
         Returns:
             List of relevance scores in [0, 1].
         """
-        inputs = self._prepare_inputs(pairs)
+        with self._model_lock:
+            inputs = self._prepare_inputs(pairs)
 
-        # Get logits for last token
-        # Only the assistant's next-token distribution is needed. Avoid a
-        # batch x sequence x vocabulary tensor for all earlier positions.
-        outputs = self.model(**inputs, logits_to_keep=1)
-        logits = outputs.logits[:, -1, :]
+            # Get logits for last token
+            # Only the assistant's next-token distribution is needed. Avoid a
+            # batch x sequence x vocabulary tensor for all earlier positions.
+            outputs = self.model(**inputs, logits_to_keep=1)
+            logits = outputs.logits[:, -1, :]
 
-        yes_logits = logits[:, self._token_yes_id]
-        no_logits = logits[:, self._token_no_id]
+            yes_logits = logits[:, self._token_yes_id]
+            no_logits = logits[:, self._token_no_id]
 
-        stacked = torch.stack([no_logits, yes_logits], dim=1)
-        scores = torch.softmax(stacked, dim=1)[:, 1]
+            stacked = torch.stack([no_logits, yes_logits], dim=1)
+            scores = torch.softmax(stacked, dim=1)[:, 1]
 
-        return scores.cpu().tolist()
+            return scores.cpu().tolist()
 
     def rerank_sync(
         self,

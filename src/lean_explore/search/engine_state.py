@@ -9,13 +9,22 @@ import asyncio
 import logging
 import os
 import threading
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
-from sqlalchemy import select
+from sqlalchemy import (
+    ColumnElement,
+    Engine,
+    Select,
+    create_engine,
+    make_url,
+    select,
+)
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.orm import Session
 
 from lean_explore.models import Declaration, SearchResult
 from lean_explore.search.deciders import Decider
@@ -45,7 +54,13 @@ logger = logging.getLogger("lean_explore.search.engine")
 EMBEDDING_MAX_LENGTH = 512
 RERANKER_MAX_LENGTH = 256
 SEARCH_WORKERS = 4
-"""Worker threads for a tree search's CPU work (LEAN_EXPLORE_SEARCH_WORKERS)."""
+"""Worker threads for a tree search's CPU work (LEAN_EXPLORE_SEARCH_WORKERS).
+
+Few on purpose: this work holds Python's interpreter lock for much of its time,
+and more threads only make each other wait."""
+
+MAX_LEXICAL_WORKERS = 32
+"""Most threads the tree styles' BM25 searches get without being asked for."""
 
 T = TypeVar("T")
 
@@ -222,37 +237,49 @@ class EngineState:
         self._tree_loaded = False
         self._tree_load_problem: str | None = None
         self._worker_count = _env_int("LEAN_EXPLORE_SEARCH_WORKERS") or SEARCH_WORKERS
-        self._workers: ThreadPoolExecutor | None = None
+        self._lexical_worker_count = _env_int("LEAN_EXPLORE_LEXICAL_WORKERS") or min(
+            MAX_LEXICAL_WORKERS, max(2, (os.cpu_count() or 1) // 4)
+        )
+        """Threads for BM25 searches, which work outside the interpreter lock."""
+        self._pools: dict[str, ThreadPoolExecutor] = {}
         self._lifecycle_lock = threading.Lock()
-        """Guards the closed flag and what close() owns: the worker pool and
-        the deciders. Held for an instant, never while working."""
+        """Guards the closed flag and what close() owns: the worker pools
+        and the deciders. Held for an instant, never while working."""
         self._closed = False
         self._closing: Future | None = None
         """Done when the one shutdown, started by the first close(), is."""
         self._worker_local = threading.local()
+        self._client_lock = threading.Lock()
+        """Held while a model client is created, so that it is created once."""
+        self._reading_engine: Engine | None = None
+        """Used by the single thread that reads declarations."""
 
     @property
     def embedding_client(self) -> "EmbeddingClient":
         """Lazily create the embedding client to avoid loading torch at import time."""
         if self._embedding_client is None:
-            from lean_explore.util import EmbeddingClient
+            with self._client_lock:
+                if self._embedding_client is None:
+                    from lean_explore.util import EmbeddingClient
 
-            self._embedding_client = EmbeddingClient(
-                model_name=self._embedding_model_name,
-                max_length=EMBEDDING_MAX_LENGTH,
-            )
+                    self._embedding_client = EmbeddingClient(
+                        model_name=self._embedding_model_name,
+                        max_length=EMBEDDING_MAX_LENGTH,
+                    )
         return self._embedding_client
 
     @property
     def reranker_client(self) -> "RerankerClient":
         """Lazily create the reranker client to avoid loading torch at import time."""
         if self._reranker_client is None:
-            from lean_explore.util import RerankerClient
+            with self._client_lock:
+                if self._reranker_client is None:
+                    from lean_explore.util import RerankerClient
 
-            self._reranker_client = RerankerClient(
-                model_name=self._reranker_model_name,
-                max_length=RERANKER_MAX_LENGTH,
-            )
+                    self._reranker_client = RerankerClient(
+                        model_name=self._reranker_model_name,
+                        max_length=RERANKER_MAX_LENGTH,
+                    )
         return self._reranker_client
 
     @property
@@ -265,10 +292,47 @@ class EngineState:
         """Get the informalization FAISS ID mapping."""
         return self.indexes.faiss_id_map
 
+    async def _in_pool(
+        self, name: str, size: int, function: Callable[..., T], *arguments
+    ) -> T:
+        """Run blocking work in the named thread pool (see engine_lifecycle)."""
+        raise NotImplementedError
+
     async def _load_declarations(self, ids: list[int]) -> dict[int, Declaration]:
         """Load declarations by id, keyed by id; missing ids are omitted."""
-        async with AsyncSession(self.engine) as session:
-            result = await session.execute(
-                select(Declaration).where(Declaration.id.in_(ids))
+        found = await self._find_declarations(Declaration.id.in_(ids))
+        return {declaration.id: declaration for declaration in found}
+
+    async def _find_declarations(
+        self, condition: ColumnElement[bool]
+    ) -> list[Declaration]:
+        """Load the declarations that meet a condition."""
+        query = select(Declaration).where(condition)
+        url = make_url(self.db_url)
+        in_a_file = url.database not in (None, "", ":memory:")
+        if url.get_backend_name() == "sqlite" and in_a_file:
+            return await self._in_pool(
+                "lean-explore-database", 1, self._read_declarations, query
             )
-            return {d.id: d for d in result.scalars().all()}
+        # A database that only the asynchronous engine can reach.
+        async with AsyncSession(self.engine) as session:
+            return list((await session.scalars(query)).all())
+
+    def _read_declarations(
+        self, query: Select[tuple[Declaration]]
+    ) -> list[Declaration]:
+        """Read declarations from the SQLite file, in the thread kept for it.
+
+        One thread reads for all searches. Python's SQLite module gives up the
+        interpreter lock for every value it reads, so many threads reading at
+        once spend their time handing it round: 32 took a hundred times as
+        long as one. An ordinary connection is used, as asynchronous ones
+        belong to an event loop and each search of a server may bring its own.
+        """
+        if self._reading_engine is None:
+            url = make_url(self.db_url)
+            self._reading_engine = create_engine(
+                url.set(drivername=url.get_backend_name())
+            )
+        with Session(self._reading_engine) as session:
+            return list(session.scalars(query))

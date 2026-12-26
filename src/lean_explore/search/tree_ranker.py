@@ -137,14 +137,13 @@ def candidate_positions(
     Returns:
         Candidate positions.
     """
-    union = (
-        set(channels.dense_positions.tolist())
-        | set(channels.text_positions.tolist())
-        | set(channels.name_scores)
+    names = np.fromiter(
+        channels.name_scores, dtype=np.int64, count=len(channels.name_scores)
     )
+    found = [channels.dense_positions, channels.text_positions, names]
     if channels.view_positions is not None:
-        union |= set(channels.view_positions.tolist())
-    positions = np.array(sorted(union), dtype=np.int64)
+        found.append(channels.view_positions)
+    positions = np.unique(np.concatenate(found)).astype(np.int64)
     if packages:
         allowed = [
             code
@@ -155,30 +154,47 @@ def candidate_positions(
     return positions
 
 
+def _at_positions(
+    positions: np.ndarray, found: np.ndarray, values: np.ndarray, missing: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """What a channel says of each candidate.
+
+    Args:
+        positions: The candidates, in ascending order.
+        found: Positions the channel returned.
+        values: The channel's value for each of them.
+        missing: Value of a candidate the channel did not return.
+
+    Returns:
+        A float64 value per candidate, and whether the channel returned it.
+    """
+    result = np.full(len(positions), missing, dtype=np.float64)
+    present = np.zeros(len(positions), dtype=bool)
+    rows = np.searchsorted(positions, found)
+    rows[rows == len(positions)] = 0
+    kept = positions[rows] == found  # A package filter leaves some out.
+    result[rows[kept]] = values[kept]
+    present[rows[kept]] = True
+    return result, present
+
+
 def _channel_features(
     x: np.ndarray, channels: Channels, positions: np.ndarray, similarities: np.ndarray
 ) -> None:
     """Columns 0-6 and 36-39: where each channel put the candidate."""
     depth = channels.depth
-    dense_rank = {int(p): r for r, p in enumerate(channels.dense_positions.tolist())}
-    text_score = dict(
-        zip(channels.text_positions.tolist(), channels.text_scores.tolist())
-    )
-    text_rank = {int(p): r for r, p in enumerate(channels.text_positions.tolist())}
-    name_scores = channels.name_scores
-    name_order = sorted(name_scores, key=lambda p: -name_scores[p])
-    name_rank = {p: r for r, p in enumerate(name_order)}
-    missing_name, missing_dense = len(name_scores) + 1, depth + 1
+    dense, text = channels.dense_positions, channels.text_positions
+    named = len(channels.name_scores)
+    name = np.fromiter(channels.name_scores, dtype=np.int64, count=named)
+    scores = np.fromiter(channels.name_scores.values(), dtype=np.float64, count=named)
+    name_order = name[np.argsort(-scores, kind="stable")]
+    missing_name, missing_dense = named + 1, depth + 1
 
-    plist = positions.tolist()
-    in_dense = np.array([p in dense_rank for p in plist])
-    dr = np.array([dense_rank.get(p, depth) for p in plist], dtype=np.float64)
-    in_text = np.array([p in text_score for p in plist])
-    br = np.array([text_rank.get(p, depth) for p in plist], dtype=np.float64)
-    bm = np.array([text_score.get(p, 0.0) for p in plist], dtype=np.float64)
-    in_name = np.array([p in name_rank for p in plist])
-    nr = np.array([name_rank.get(p, depth) for p in plist], dtype=np.float64)
-    nm = np.array([name_scores.get(p, 0.0) for p in plist], dtype=np.float64)
+    dr, in_dense = _at_positions(positions, dense, np.arange(len(dense)), depth)
+    br, in_text = _at_positions(positions, text, np.arange(len(text)), depth)
+    bm, _ = _at_positions(positions, text, channels.text_scores, 0.0)
+    nr, in_name = _at_positions(positions, name_order, np.arange(named), depth)
+    nm, _ = _at_positions(positions, name, scores, 0.0)
 
     x[:, 0] = similarities
     x[:, 1] = dr
@@ -218,8 +234,7 @@ def _text_features(
     set_size = max(len(query_set), 1)
     query_idf = sum(text_index.idf_of(t) for t in query_set) or 1.0
 
-    plist = positions.tolist()
-    names = [text_index.names[p].lower() for p in plist]
+    matcher = text_index.matcher
     query_columns = text_index.columns(query_set)
     name_hits = text_index.overlap("name", positions, query_columns)
     name_sizes = text_index.set_sizes["name"][positions]
@@ -230,11 +245,11 @@ def _text_features(
     informal_hits = text_index.overlap("informal", positions, query_columns)
     doc_hits = text_index.overlap("docstring", positions, query_columns)
 
-    x[:, 7] = [name == lowered for name in names]
-    x[:, 8] = [name.rsplit(".", 1)[-1] == lowered for name in names]
+    x[:, 7] = matcher.named(positions, lowered)
+    x[:, 8] = matcher.last_part_named(positions, lowered)
     x[:, 9] = name_hits / set_size
     x[:, 10] = name_hits / np.maximum(name_sizes, 1)
-    x[:, 11] = [lowered in name for name in names]
+    x[:, 11] = matcher.containing(positions, lowered)
     x[:, 12] = statement_hits / set_size
     x[:, 13] = statement_idf / query_idf
     x[:, 14] = informal_hits / set_size
@@ -252,15 +267,13 @@ def _title_features(
     form = FORMS.index(classify(query))
     symbols = sum(ch in _SYMBOLS for ch in query) / max(len(query), 1)
 
-    plist = positions.tolist()
-    titles = [text_index.titles[p] for p in plist]
     word_columns = text_index.columns(query_words)
     title_hits = text_index.overlap("title", positions, word_columns)
     title_sizes = text_index.set_sizes["title"][positions]
 
     x[:, 22:26] = (len(query_tokens), len(query), symbols, form)
     stripped = lowered.strip(" .?")
-    x[:, 26] = [t == stripped for t in titles]
+    x[:, 26] = text_index.matcher.titled(positions, stripped)
     x[:, 27] = title_hits / max(len(query_words), 1)
     x[:, 28] = title_hits / np.maximum(title_sizes, 1)
     x[:, 29] = title_sizes
@@ -284,7 +297,7 @@ def featurize(
     Args:
         query: The search query.
         channels: The channels' results.
-        positions: Candidate positions (from candidate_positions).
+        positions: Candidate positions, ascending (from candidate_positions).
         similarities: Dense similarity of the query to each candidate.
         text_index: The text index.
         package_map: The model's code for each of the text index's package

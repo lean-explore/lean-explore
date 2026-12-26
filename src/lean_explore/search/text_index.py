@@ -26,6 +26,8 @@ import numpy as np
 from scipy import sparse
 
 from lean_explore.search import generations
+from lean_explore.search.id_positions import IdPositions
+from lean_explore.search.name_matcher import NameMatcher
 from lean_explore.search.text_base import (  # noqa: F401  (re-exported)
     _ATTR,
     _DOC,
@@ -87,10 +89,7 @@ class TextIndex:
             )
         self.fingerprint: str | None = meta.get("declarations_fingerprint")
         self.declaration_ids = np.load(directory / "declaration_ids.npy")
-        self.position_of_id = {
-            int(declaration_id): position
-            for position, declaration_id in enumerate(self.declaration_ids)
-        }
+        self.positions = IdPositions(self.declaration_ids)
         self.bm25_weights = sparse.load_npz(directory / "bm25_weights.npz").tocsr()
         self.bm25_terms = int(meta["bm25_terms"])
         idf = np.load(directory / "bm25_idf.npy")
@@ -114,6 +113,7 @@ class TextIndex:
         strings = json.loads((directory / "strings.json").read_text())
         self.names: list[str] = strings["names"]
         self.titles: list[str] = strings["titles"]
+        self.matcher = NameMatcher(self.names, self.titles)
         logger.info(
             "Loaded the text index (%d declarations) in %.1f s",
             len(self.names),
@@ -189,13 +189,13 @@ class TextIndex:
         lengths = ends - starts
         if lengths.sum() == 0:
             return result
-        gathered = np.concatenate([matrix.indices[s:e] for s, e in zip(starts, ends)])
-        hit = np.isin(gathered, columns)
-        values = (
-            hit.astype(np.float64)
-            if weights is None
-            else np.where(hit, weights[gathered], 0.0)
-        )
-        owner = np.repeat(np.arange(len(positions)), lengths)
-        np.add.at(result, owner, values)
+        # Every token of every declaration, one after the other, without a
+        # Python loop: that would hold up all concurrent searches.
+        ends_gathered = np.cumsum(lengths, dtype=np.int64)
+        offsets = np.repeat(starts - (ends_gathered - lengths), lengths)
+        gathered = matrix.indices[offsets + np.arange(ends_gathered[-1])]
+        hits = np.flatnonzero(np.isin(gathered, columns))
+        owner = np.searchsorted(ends_gathered, hits, side="right")
+        values = None if weights is None else weights[gathered[hits]]
+        result += np.bincount(owner, weights=values, minlength=len(positions))
         return result

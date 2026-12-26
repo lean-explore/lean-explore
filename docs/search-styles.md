@@ -55,10 +55,10 @@ of declaration, how many declarations use it, and the form of the query) and
 scores them with a LightGBM ranking model. The features are those the model was
 trained with; `lean_explore.search.tree_ranker.FEATURES` lists them, and a
 model that names any other feature is refused. Retrieval, features and scoring
-run in the engine's own worker threads (`LEAN_EXPLORE_SEARCH_WORKERS`, default
-4), not on the event loop, in every style; the first tree search also checks
-and loads the tree's files there, and searches that arrive meanwhile wait for
-it in a worker, never on the event loop.
+run in the engine's own worker threads, not on the event loop, in every style;
+the first tree search also checks and loads the tree's files there, and searches
+that arrive meanwhile wait for it in a worker, never on the event loop. See
+[Many searches at once](#many-searches-at-once).
 
 An engine owns threads and connections: close it with `await engine.close()`
 or use it as `async with SearchEngine() as engine:` (`Service` has the same
@@ -227,6 +227,32 @@ generations are removed afterwards. An engine that has an index open keeps
 reading the generation it loaded, including memory-mapped vectors, and picks
 up a new one only when it is restarted. A directory without `CURRENT`, as
 earlier versions wrote, is still read. Run one build at a time per directory.
+
+## Many searches at once
+
+One engine takes searches from any number of threads and event loops at the
+same time, and none of this changes a result:
+
+- Queries that wait for the embedding model are embedded together, up to 32 in
+  one batch. A query that comes alone is embedded alone, at once.
+- The exact search over the embeddings is shortlisted on the GPU. The GPU names
+  the nearest vectors and at least 100 more, and FAISS computes the scores and
+  the order among those, as it would among all. The shortlist grows when its
+  last vector is as near as the last result, up to rounding. The embeddings
+  take 4 bytes per value (5.6 GB for 1.5 million at 1,024 dimensions); without
+  a CUDA device that has 2 GB more than that free, or after an error, FAISS
+  searches all of them on the CPU, one search at a time.
+  `LEAN_EXPLORE_GPU_SEARCH=0` switches this off.
+- The two BM25 searches run while the query is embedded, in threads of their
+  own (`LEAN_EXPLORE_LEXICAL_WORKERS`). Features and scoring have few threads
+  (`LEAN_EXPLORE_SEARCH_WORKERS`, default 4), because more of them only wait
+  for Python's interpreter lock. One thread reads the database.
+
+A server should limit how many searches it takes at once, as those beyond what
+the engine keeps up with only wait. On a machine with many cores, set
+`OPENBLAS_NUM_THREADS=1` before NumPy is imported: a search multiplies small
+matrices only, and a thread per core costs more than it gives. Where the
+kernel's memory is fragmented, `NUMPY_MADVISE_HUGEPAGE=0` helps as well.
 
 ## Calling the decision model outside a lock
 

@@ -48,7 +48,9 @@ See [Search Styles](./search-styles.md).
 | `LEAN_EXPLORE_EMBEDDING_VIEW_MODEL` | unset | Extraction: embedding model of the view to build; unset builds none. |
 | `LEAN_EXPLORE_EMBEDDING_VIEW_NAME` | `combined` | Extraction: text the view embeds (`combined` or `formal`). |
 | `LEAN_EXPLORE_TREE_DENSE_DEPTH` | `faiss_k` (1000) | Embedding-search candidates in the tree styles. |
-| `LEAN_EXPLORE_SEARCH_WORKERS` | `4` | Worker threads for the tree styles' retrieval, features and scoring. |
+| `LEAN_EXPLORE_SEARCH_WORKERS` | `4` | Worker threads for the tree styles' features and scoring. |
+| `LEAN_EXPLORE_LEXICAL_WORKERS` | a quarter of the CPUs, 2 to 32 | Worker threads for the tree styles' two BM25 searches. |
+| `LEAN_EXPLORE_GPU_SEARCH` | `auto` | Shortlisting the tree styles' exact search on a GPU: `auto` when there is one with room for the embeddings, `0` never, `1` as `auto` but with a warning when it cannot. |
 | `JEV_OPENROUTER_API_KEY`, `OPENROUTER_API_KEY` | unset | OpenRouter key for `tree+jev`, in that order. |
 | `LEAN_EXPLORE_JEV_MODEL` | `jev-1.14` | Decision model of `tree+jev`. |
 | `LEAN_EXPLORE_JEV_ENDPOINT` | `https://openrouter.ai/api/v1/systemone` | Its endpoint. |

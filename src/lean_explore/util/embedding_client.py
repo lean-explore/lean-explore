@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from sentence_transformers import SentenceTransformer
 
 from lean_explore.util.device import select_device
+from lean_explore.util.query_batcher import MAX_QUERY_BATCH, QueryBatcher
 
 logger = logging.getLogger(__name__)
 
@@ -74,17 +75,34 @@ class EmbeddingClient:
             self.model.max_seq_length = max_length
             logger.info("Set max sequence length to %d", max_length)
 
+        self._model_thread = QueryBatcher(self._encode_queries)
+
     def _select_device(self) -> str:
         """Select best available device (CUDA, then MPS, then CPU)."""
         return select_device(allow_mps=True)
 
     def _encode(self, texts: list[str], is_query: bool) -> np.ndarray:
-        """Run the model on texts; called in a worker thread."""
+        """Run the model on texts and wait for the result (blocking)."""
+        return self._model_thread.run(
+            self._run_model, texts, is_query, self.batch_size
+        ).result()
+
+    def _encode_queries(self, texts: list[str]) -> np.ndarray:
+        """Run the model on queries of several searches, as one batch."""
+        batch_size = self.batch_size
+        if len(texts) > 1:
+            batch_size = max(batch_size, MAX_QUERY_BATCH)
+        return self._run_model(texts, True, batch_size)
+
+    def _run_model(
+        self, texts: list[str], is_query: bool, batch_size: int
+    ) -> np.ndarray:
+        """Run the model on texts, in the thread that uses it."""
         # Use query prompt for search queries, no prompt for documents
         encode_kwargs: dict[str, Any] = {
             "show_progress_bar": False,
             "convert_to_numpy": True,
-            "batch_size": self.batch_size,
+            "batch_size": batch_size,
         }
         if is_query and self._has_query_prompt():
             encode_kwargs["prompt_name"] = "query"
@@ -125,9 +143,16 @@ class EmbeddingClient:
         return np.asarray(await self._run(texts, is_query), dtype=np.float32)
 
     async def _run(self, texts: list[str], is_query: bool) -> np.ndarray:
-        """Run the model in a worker thread, keeping the event loop free."""
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, self._encode, texts, is_query)
+        """Run the model in its thread, keeping the event loop free.
+
+        Single queries that wait for the model are embedded together.
+        """
+        if is_query and len(texts) == 1:
+            query = self._model_thread.submit(texts[0])
+            return (await asyncio.wrap_future(query))[np.newaxis]
+        return await asyncio.wrap_future(
+            self._model_thread.run(self._run_model, texts, is_query, self.batch_size)
+        )
 
     async def embed(
         self, texts: list[str], is_query: bool = False
