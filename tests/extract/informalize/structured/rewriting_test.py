@@ -68,6 +68,7 @@ async def test_an_unsettled_description_stays():
     [
         (None, Outcome.UNANSWERED),
         ("I cannot do the same for none of these.", Outcome.UNSETTLED),
+        ("Kind | Words\n| - | - | - | - |", Outcome.UNSETTLED),
     ],
 )
 async def test_an_answer_that_cannot_be_read_is_no_approval(kind, answer, outcome):
@@ -76,6 +77,12 @@ async def test_an_answer_that_cannot_be_read_is_no_approval(kind, answer, outcom
     ended, text, model = await run(**answers)
     assert (ended, text) == (outcome, None)
     assert model.asked.count(kind) == 3
+
+
+async def test_a_repair_that_breaks_off_is_no_refutation():
+    """Only the whole tag says that every finding is mistaken."""
+    outcome, _, _ = await run(check=[FAULT], repair=["mistaken\n<same"])
+    assert outcome is Outcome.UNSETTLED
 
 
 async def test_an_answer_in_the_wrong_form_is_asked_for_again():

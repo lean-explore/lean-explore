@@ -47,7 +47,9 @@ LONG_WORDS = 80
 _WRITING_EFFORT, _COMPARING_EFFORT = "medium", "low"
 _ENTRIES_PER_REPORT = 500
 _MAX_UNANSWERED_IN_A_ROW = 20
-"""After so many descriptions without an answer the provider counts as down."""
+"""After so many descriptions without an answer the provider is tested."""
+
+_TEST_PROMPT = "Answer with the word yes."
 
 _CREATE = (
     "CREATE TABLE IF NOT EXISTS description_rewrites ("
@@ -160,19 +162,18 @@ class _Run:
             rewritten; if not, nothing is stored.
         """
         before = material.description
-        row = {"name": material.name, "digest": _digest(before), "outcome": outcome}
+        after = description or before
+        row = {"name": material.name, "digest": _digest(after), "outcome": outcome}
         async with self.database, self.engine.begin() as connection:
-            if description:
-                row["digest"] = _digest(description)
-                changed = await connection.execute(
-                    update(Declaration)
-                    .where(Declaration.name == material.name)
-                    .where(Declaration.informalization == before)
-                    .where(Declaration.source_text == material.source)
-                    .values(informalization=description)
-                )
-                if not changed.rowcount:
-                    return False
+            stored = await connection.execute(
+                update(Declaration)
+                .where(Declaration.name == material.name)
+                .where(Declaration.informalization == before)
+                .where(Declaration.source_text == material.source)
+                .values(informalization=after)
+            )
+            if not stored.rowcount:
+                return False
             await connection.execute(text(_RECORD), row)
         return True
 
@@ -189,19 +190,35 @@ class _Run:
             return Outcome.UNSETTLED
         return outcome
 
-    def _count(self, outcome: Outcome) -> None:
+    async def _count(self, outcome: Outcome) -> None:
         self.outcomes[outcome] += 1
         if self.outcomes.total() % _ENTRIES_PER_REPORT == 0:
             logger.info("Rewriting: %s", _summary(self.outcomes))
-        self.unanswered = self.unanswered + 1 if outcome is Outcome.UNANSWERED else 0
-        if self.unanswered >= _MAX_UNANSWERED_IN_A_ROW:
+        if outcome is not Outcome.UNANSWERED:
+            self.unanswered = 0
+            return
+        self.unanswered += 1
+        if self.unanswered < _MAX_UNANSWERED_IN_A_ROW:
+            return
+        # Failures are quick, so many can end before the first good answer.
+        self.unanswered = 0
+        if not await self._is_answering():
             self.failure = "The provider does not answer"
+
+    async def _is_answering(self) -> bool:
+        try:
+            return bool(await self.models.comparer.generate(_TEST_PROMPT))
+        except ProviderConfigurationError:
+            raise
+        except Exception as error:  # Whatever it is, it is no answer.
+            logger.warning("The provider failed a test: %s", error)
+            return False
 
     async def work(self) -> None:
         """Rewrite descriptions until none is left or something ends the run."""
         while not self.failure and (name := next(self.waiting, None)):
             try:
-                self._count(await self._rewrite(name))
+                await self._count(await self._rewrite(name))
             except ProviderConfigurationError as error:
                 self.failure = str(error)
             except SQLAlchemyError as error:
@@ -210,7 +227,7 @@ class _Run:
                 self.failure = f"The database failed: {error}"
             except Exception:
                 logger.exception("The description of %s was not rewritten", name)
-                self._count(Outcome.UNSETTLED)
+                self.outcomes[Outcome.UNSETTLED] += 1
 
 
 def _summary(outcomes: Counter[Outcome]) -> str:

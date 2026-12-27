@@ -42,8 +42,9 @@ _MAX_TRIES = 3
 
 _FAULT = re.compile(r"\W*(WRONG|UNSHOWN|MISSING)\b.*\|")
 _NO_FAULT = re.compile(r"nothing found|\| *[-—–] *\| *[-—–] *\| *[-—–]")
-_NO_FAULTS = re.compile(r"^\W*none\W*$|nothing found|\| *[-—–] *\|", re.I | re.M)
+_NO_FAULTS = re.compile(r"^\W*none\W*$|nothing found", re.I | re.M)
 _DIFFERENCE = re.compile(r"\W*(LOST|CHANGED|ADDED|UNDEFINED|UNREADABLE)\b")
+_SAME = re.compile(r"<same\s*/?>")
 _NO_DIFFERENCES = re.compile(r"^\W*same\W*$", re.I | re.M)
 
 
@@ -124,10 +125,10 @@ async def _ask(
 def _read_faults(answer: str) -> list[str] | None:
     """Read the faults that a check found; None if it does not say."""
     lines = [line.strip() for line in answer.split("\n")]
-    faults = [
-        line for line in lines if _FAULT.match(line) and not _NO_FAULT.search(line)
-    ]
-    return faults if faults or _NO_FAULTS.search(answer) else None
+    rows = [line for line in lines if _FAULT.match(line)]
+    if not rows and not _NO_FAULTS.search(answer):
+        return None
+    return [line for line in rows if not _NO_FAULT.search(line)]  # Not empty ones.
 
 
 def _read_differences(answer: str) -> list[str] | None:
@@ -164,7 +165,7 @@ async def _repair(
     def read(answer: str) -> Entry | None:
         if "<statement>" in answer:
             return read_entry(answer, material.description)
-        return draft if "<same" in answer else None
+        return draft if _SAME.search(answer) else None
 
     return await _ask(
         models.writer, repair_prompt(material, draft, sheet, *findings), read

@@ -154,8 +154,30 @@ async def test_an_outage_ends_a_run(tmp_path):
     assert done.failure == "The provider does not answer"
 
 
-async def test_a_declaration_that_changes_meanwhile_keeps_its_new_text(engine):
-    """The answer is about what the declaration was."""
+async def test_failures_of_a_provider_that_works_do_not_end_a_run(tmp_path):
+    """Quick failures can come in a row while good answers take their time."""
+
+    class Moody(FakeRewriter):
+        async def generate(self, prompt):
+            if prompt == "Answer with the word yes.":
+                return "yes"
+            return await super().generate(prompt)
+
+    rows = [
+        make_declaration(f"d{number:02}", informalization=DESCRIPTION)
+        for number in range(30)
+    ]
+    engine = await create_database(tmp_path / "many.db", rows)
+    model = Moody(write=[None] * 75 + [DRAFT])
+    done = await rewrite_long_descriptions(engine, model, max_concurrent=1)
+    await engine.dispose()
+    assert done.outcomes == {Outcome.UNANSWERED: 25, Outcome.REWRITTEN: 5}
+    assert done.failure is None
+
+
+@pytest.mark.parametrize("answer", [DRAFT, "<entry 1><keep/></entry>"])
+async def test_a_declaration_that_changes_meanwhile_keeps_its_new_text(engine, answer):
+    """The answer is about what the declaration was, and settles nothing."""
 
     class Slow(FakeRewriter):
         async def generate(self, prompt):
@@ -166,7 +188,7 @@ async def test_a_declaration_that_changes_meanwhile_keeps_its_new_text(engine):
             return await super().generate(prompt)
 
     names = {"Orbit.first"}
-    await rewrite_long_descriptions(engine, Slow(), names=names)
+    await rewrite_long_descriptions(engine, Slow(write=[answer]), names=names)
     assert (await descriptions(engine))["Orbit.first"] == DESCRIPTION
     done = await rewrite_long_descriptions(engine, FakeRewriter(), names=names)
     assert done.outcomes == {Outcome.REWRITTEN: 1}
