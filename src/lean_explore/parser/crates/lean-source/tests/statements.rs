@@ -140,6 +140,18 @@ fn an_instance_does_not_wait_for_the_names_it_binds() {
 }
 
 #[test]
+fn a_type_that_binds_many_names_is_read_in_linear_time() {
+    // Copying the names bound so far at each of them would take minutes.
+    let many: String = (0..200_000).map(|at| format!("(x{at} : Nat) ")).collect();
+    let binders = format!("(h : ∀ {many}, True)");
+    assert_eq!(used(&binders, "theorem t : True"), "");
+    let shown = last(&format!(
+        "variable (n : Nat)\ntheorem t {many} : x0 = n := foo"
+    ));
+    assert!(shown.starts_with("variable (n : Nat)\n"));
+}
+
+#[test]
 fn include_and_omit() {
     let scope = "variable {α : Type*} (a b : α) (h : a = b)\n";
     let include = format!("{scope}include h\n");
