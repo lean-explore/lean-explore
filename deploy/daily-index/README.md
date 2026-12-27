@@ -37,6 +37,10 @@ Three settings bound what the model is asked, and a fourth what is shipped witho
 - `max_attempts`: how many runs may ask for one declaration's description. Only a declaration that was sent is counted, and a run in which the provider answered fewer than half of the requests counts the requests that it answered. The others may be the provider's fault or their own, so up to 20 of their declarations are asked for again, one at a time, and one counts only if the provider answers a test question right after failing on it: an outage gives nothing up. These repeated requests come on top of the limits above. After that many runs without an answer the declaration is left out of later runs, until its source changes or `build --retry-descriptions` is given, and is counted under `given_up`.
 - `max_undescribed_fraction`: the largest share of declarations that may lack a description in a version (step 8).
 
+With `rewrite_long`, a second pass rewrites the long descriptions among those that the run has just made (see "Long descriptions" in `docs/extraction-pipeline.md`). It asks for them one at a time and costs several times what describing them did, so it is off by default. Both passes together stop at `LEAN_EXPLORE_OPENROUTER_MAX_COST`; a long description that the second pass does not get to stays a paragraph. The manifest counts what it rewrote under `rewritten`.
+
+`python -m lean_explore.extract.daily rewrite <settings> --limit N` does the same for up to N long descriptions of earlier runs, within the same spending limit. It holds the build's lock, and the next build makes a version of the result. What it could not settle is not asked for again until its description changes, so repeated runs work through the whole index.
+
 The limits count declarations, not requests, tokens or money: what a declaration costs depends on the model. With the `openrouter` provider, `LEAN_EXPLORE_OPENROUTER_MAX_COST` in the environment file also limits the dollars one run spends; a run that reaches it keeps what it described. Both limits are checked before the first request, on what the update leaves to describe, and before the update is committed, so a night over the limit clears no description and can be repeated with a higher limit. `build --max-generated N` replaces both limits for one run.
 
 With `informalize.enabled` set to `false` nothing can be described again, so an update that would clear a description fails and changes nothing. Declarations that are new are added without one, up to `max_undescribed_fraction`.
@@ -246,6 +250,7 @@ A settings file is checked when a run starts. An unknown key, a missing one, a v
 | `informalize.max_generated_in_window` | `300000` | Most declarations the runs of the window may send together; `null` for no limit. |
 | `informalize.max_attempts` | `3` | Runs that may ask for one declaration's description. |
 | `informalize.max_undescribed_fraction` | `0.02` | Largest share of declarations without a description in a version. |
+| `informalize.rewrite_long` | `false` | Whether a second pass rewrites long new descriptions into a statement with lists of notation and hypotheses. |
 | `transfer.enabled` | `false` | Send each version. |
 | `transfer.destination` | `""` | rsync destination of the incoming directory; required when sending. |
 | `transfer.ssh_command` | `ssh -o BatchMode=yes` | The ssh command rsync uses. |

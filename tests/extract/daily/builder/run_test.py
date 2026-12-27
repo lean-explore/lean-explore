@@ -64,6 +64,7 @@ async def test_first_build_makes_a_version_with_a_manifest(build_settings, packa
         "undescribed": 0,
         "sent": DECLARATIONS,
         "given_up": 0,
+        "rewritten": 0,
     }
     assert set(manifest.files) == {"lean_explore.db", "index_size.json"}
     assert verify_files(result.directory, manifest) == []
@@ -123,6 +124,7 @@ async def test_second_build_counts_and_describes_only_what_changed(
         "undescribed": 0,
         "sent": 2,
         "given_up": 0,
+        "rewritten": 0,
     }
     before = rows(first.directory / "lean_explore.db")
     after = rows(second.directory / "lean_explore.db")

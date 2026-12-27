@@ -1,0 +1,150 @@
+# Example
+
+Name: TauCeti.SymplecticForm.floerJetCoeff_add_div_two_mul_norm_sq
+
+Lean code, with the variables in force above it:
+```lean
+namespace TauCeti.SymplecticForm
+open Filter Set Function MeasureTheory Topology ContinuousLinearMap
+open scoped NNReal ENNReal Manifold RealInnerProductSpace
+open CylinderSobolev
+open StripSobolev (jet jet_apply stripMeasure jetLp jetLp_mem_jetClosure coeFn_jetLp)
+variable {E : Type*} [NormedAddCommGroup E] [InnerProductSpace ℝ E] [FiniteDimensional ℝ E] {ω : SymplecticForm E} {J : AlmostComplexStructure E} {H : ℝ × ℝ → E → ℝ}
+/-- **A weight slope is a quadratic Hamiltonian, on coefficients.** If the inner product of `E` is
+the metric `ω(·, J ·)`, then for the constant structure `J`, the perturbation `K = H dt` of
+Hamiltonians `H_z` and any map `u`, the coefficient field at `z = (s, t)` of `D_u - c(s)` on jets
+is that of the linearized operator of the Hamiltonians `H_z + (c(s) / 2) ‖·‖²`, as soon as `H_z`
+is differentiable and `X_{H_z}` is differentiable at `u z`. -/
+theorem floerJetCoeff_add_div_two_mul_norm_sq (hg : ∀ v w, ω v (J w) = ⟪v, w⟫)
+    {u : ℝ × ℝ → E} {z : ℝ × ℝ} (hH : Differentiable ℝ (H z))
+    (hX : DifferentiableAt ℝ (ω.hamiltonianVectorField (H z)) (u z)) (c : ℝ → ℝ) :
+    ω.floerJetCoeff (fun _ _ ↦ J.toLinearMap.toContinuousLinearMap) (fun _ _ ↦ 0)
+        (fun z x ↦ H z x + c z.1 / 2 * ‖x‖ ^ 2) u z =
+      ω.floerJetCoeff (fun _ _ ↦ J.toLinearMap.toContinuousLinearMap) (fun _ _ ↦ 0) H u z -
+        c z.1 • fst ℝ E (E × E)
+```
+
+Lean definitions of terms it uses:
+```lean
+-- TauCeti.SymplecticForm.floerJetCoeff
+namespace TauCeti.SymplecticForm
+open Filter Set Function MeasureTheory Topology ContinuousLinearMap
+open scoped NNReal ENNReal Manifold RealInnerProductSpace
+open CylinderSobolev
+open StripSobolev (jet jet_apply stripMeasure jetLp jetLp_mem_jetClosure coeFn_jetLp)
+variable {V : Type*} [NormedAddCommGroup V] [NormedSpace ℝ V] [FiniteDimensional ℝ V]
+/-- The coefficient field of the linearized Floer operator on jets: at `z`, the linear map
+`(v, v_s, v_t) ↦ v_s + J(z, u z) v_t + A(z) v` (`TauCeti.firstOrderJetCoeff`), where `A` is the
+zeroth-order part `TauCeti.SymplecticForm.floerLinearizationCoeff`. -/
+def floerJetCoeff (ω : SymplecticForm V) (J : ℝ × ℝ → V → V →L[ℝ] V) (Ks Kt : ℝ × ℝ → V → ℝ)
+    (u : ℝ × ℝ → V) (z : ℝ × ℝ) : V × V × V →L[ℝ] V :=
+  firstOrderJetCoeff (J z (u z)) (ω.floerLinearizationCoeff J Ks Kt u z)
+
+-- ContinuousLinearMap.fst
+namespace ContinuousLinearMap
+open LinearMap (ker range)
+variable (R : Type*) [Semiring R] (M₁ : Type*) [TopologicalSpace M₁] [AddCommMonoid M₁] [Module R M₁] (M₂ : Type*) [TopologicalSpace M₂] [AddCommMonoid M₂] [Module R M₂]
+/-- `Prod.fst` as a `ContinuousLinearMap`. -/
+def fst : M₁ × M₂ →L[R] M₁ where
+  toLinearMap := LinearMap.fst R M₁ M₂
+
+-- LinearMap.toContinuousLinearMap
+namespace LinearMap
+open Filter Module Set TopologicalSpace Topology
+variable {𝕜 : Type u} [hnorm : NontriviallyNormedField 𝕜] {E : Type v} [AddCommGroup E] [Module 𝕜 E] [TopologicalSpace E] [IsTopologicalAddGroup E] [ContinuousSMul 𝕜 E] {F' : Type x} [AddCommGroup F'] [Module 𝕜 F'] [TopologicalSpace F'] [IsTopologicalAddGroup F'] [ContinuousSMul 𝕜 F'] [CompleteSpace 𝕜] [T2Space E] [FiniteDimensional 𝕜 E]
+/-- The continuous linear map induced by a linear map on a finite-dimensional space -/
+def toContinuousLinearMap : (E →ₗ[𝕜] F') ≃ₗ[𝕜] E →L[𝕜] F' where
+  toFun f := ⟨f, f.continuous_of_finiteDimensional⟩
+  invFun := (↑)
+  map_add' _ _ := rfl
+  map_smul' _ _ := rfl
+  right_inv _ := ContinuousLinearMap.coe_injective rfl
+
+-- TauCeti.SymplecticForm.hamiltonianVectorField
+namespace TauCeti.SymplecticForm
+variable {V : Type*} [NormedAddCommGroup V] [NormedSpace ℝ V] [FiniteDimensional ℝ V]
+/-- The Hamiltonian vector field, with convention `ι_X ω = dH`.
+The derivative is totalized as usual: at a nondifferentiability point this field is zero. -/
+noncomputable def hamiltonianVectorField (ω : SymplecticForm V) (H : V → ℝ) (x : V) : V :=
+  ω.toBilinForm.toContinuousBilinearMap.inverse (fderiv ℝ H x)
+
+-- Differentiable
+open Filter Asymptotics ContinuousLinearMap Set
+open scoped Topology
+variable (𝕜 : Type*) [NontriviallyNormedField 𝕜] {E : Type*} [AddCommGroup E] [Module 𝕜 E] [TopologicalSpace E] {F : Type*} [AddCommGroup F] [Module 𝕜 F] [TopologicalSpace F]
+/-- `Differentiable 𝕜 f` means that `f` is differentiable at any point. -/
+@[fun_prop]
+def Differentiable (f : E → F) :=
+  ∀ x, DifferentiableAt 𝕜 f x
+```
+
+What the declarations it depends on are, in words (helpful, not always exact; the Lean code decides):
+- Differentiable: **Differentiability.** Let $\mathbb K$ be a nontrivially normed field, and let $E$ and $F$ be $\mathbb K$-vector spaces, each equipped with a topology. A function $f:E\to F$ is differentiable if and only if it is differentiable at every point of $E$.
+- DifferentiableAt: **Differentiability at a point.** Let $\mathbb{k}$ be a nontrivially normed field, and let $E$ and $F$ be vector spaces over $\mathbb{k}$, each equipped with a topology. A function $f:E\to F$ is differentiable over $\mathbb{k}$ at $x\in E$ precisely when there exists a continuous $\mathbb{k}$-linear map $A:E\to F$ that is a derivative of $f$ at $x$.
+- TauCeti.SymplecticForm.hamiltonianVectorField: **Definition of the Hamiltonian vector field.** Let $V$ be a finite-dimensional real normed vector space, let $\omega$ be a symplectic form on $V$, and let $H\colon V\to\mathbb R$. Define $C_\omega\colon V\to V^*$ by $C_\omega(u)=\omega(u,\cdot)$, where $V^*$ is the continuous dual of $V$. The Hamiltonian vector field $X_H\colon V\to V$ is defined at each $x\in V$ by $X_H(x)=C_\omega^{-1}(DH(x))$, where $DH(x)$ is the real Fréchet derivative of ... (cut here, the rest is not shown)
+- TauCeti.SymplecticForm.floerJetCoeff: **Jet coefficient of the linearized Floer operator.** Let $V$ be a finite-dimensional real normed vector space with symplectic form $\omega$, and write $\mathcal L(V,V)$ for its space of continuous real-linear endomorphisms. Given $J:\mathbb R^2\times V\to\mathcal L(V,V)$, $K_s,K_t:\mathbb R^2\times V\to\mathbb R$, and $u:\mathbb R^2\to V$, the jet coefficient at each $z\in\mathbb R^2$ is the continuous linear map $M(z):V\times V\times V\to V$ ... (cut here, the rest is not shown)
+- LinearMap.toContinuousLinearMap: **Linear equivalence with continuous linear maps.** Let $K$ be a complete nontrivially normed field, let $E$ be a finite-dimensional Hausdorff topological vector space over $K$, and let $F$ be a topological vector space over $K$. There is a $K$-linear equivalence from the space of $K$-linear maps $E\to F$ to the space of continuous $K$-linear maps $E\to F$: it sends a linear map to the same map regarded as continuous, and its inverse forgets ... (cut here, the rest is not shown)
+- ContinuousLinearMap.fst: **Continuous linear first projection.** Let $R$ be a semiring, and let $M_1$ and $M_2$ be $R$-modules equipped with topologies. The first projection is the continuous $R$-linear map $M_1\times M_2\to M_1$ given by $(x,y)\mapsto x$.
+- TauCeti.SymplecticForm: **Symplectic form.** A symplectic form on a real vector space $V$ is a real bilinear form $\omega\colon V\times V\to\mathbb R$ that is alternating and nondegenerate. That is, $\omega(v,v)=0$ for every $v\in V$, and the only vector that pairs to zero with every vector of $V$ is the zero vector.
+- TauCeti.AlmostComplexStructure: **Pointwise almost complex structure.** An almost complex structure on a real vector space $V$ consists of a real-linear endomorphism $J\colon V\to V$ satisfying $J\circ J=-\mathrm{id}_V$.
+- NormedAddCommGroup: **Normed abelian group.** A normed abelian group is an abelian group $E$ equipped with a real-valued function $x \mapsto \|x\|$ and a metric $d$ such that $d(x,y)=\|-x+y\|$ for all $x,y\in E$.
+- InnerProductSpace: **Seminormed inner-product space.** Let $\mathbb K$ be a real-or-complex scalar field and $E$ a seminormed additive abelian group. This structure equips $E$ with a compatible seminormed $\mathbb K$-vector space structure and a function $\langle\cdot,\cdot\rangle:E\times E\to\mathbb K$ such that, for all $x,y,z\in E$ and $r\in\mathbb K$, $\|x\|^2=\operatorname{Re}\langle x,x\rangle$, $\langle x,y\rangle=\overline{\langle y,x\rangle}$, $\langle ... (cut here, the rest is not shown)
+- FiniteDimensional: **Finite-dimensional vector space.** For a division ring $K$ and a vector space $V$ over $K$, $V$ is finite-dimensional over $K$ precisely when it is finitely generated as a $K$-module.
+
+How to read the code (reliable):
+- The `variable` lines above the OTHER definitions list all that is in scope there, also what the definition does not use; they are no assumptions of this entry. What this entry assumes: EVERY binder shown with the entry itself, in its own `variable` line or its signature, also one that its statement does not seem to use, and the fields of the classes and structures among them.
+- A definition or lemma may be stated for a more special case (`[Group G]`) elsewhere; if the entry has `[Monoid G]`, the entry is about monoids.
+- If a binder name occurs twice in the binders of the entry, the later one hides the earlier one, and what was said about the earlier one does not concern the later.
+- In `ℝ≥0∞`, `a / 0 = ∞` for a ≠ 0, `0 / 0 = 0`, `0 * ∞ = 0`; in ℝ and other fields `a / 0 = 0`.
+- `[TopologicalSpace X]` beside an algebraic structure says nothing about continuity of the operations; only `IsTopologicalRing`, `IsTopologicalGroup`, `ContinuousMul`, `ContinuousAdd`, `ContinuousSMul` and the like do. Do not write "topological group/ring/module" for less.
+
+The sheet (rows):
+R1 (variable): {E : Type*}
+R2 (variable): [NormedAddCommGroup E]
+R3 (variable): [InnerProductSpace ℝ E]
+R4 (variable): [FiniteDimensional ℝ E]
+R5 (variable): {ω : SymplecticForm E}
+R6 (variable): {J : AlmostComplexStructure E}
+R7 (variable): {H : ℝ × ℝ → E → ℝ}
+R8 (assumption): (hg : ∀ v w, ω v (J w) = ⟪v, w⟫)
+R9 (assumption): {u : ℝ × ℝ → E}
+R10 (assumption): {z : ℝ × ℝ}
+R11 (assumption): (hH : Differentiable ℝ (H z))
+R12 (assumption): (hX : DifferentiableAt ℝ (ω.hamiltonianVectorField (H z)) (u z))
+R13 (assumption): (c : ℝ → ℝ)
+R14 (conclusion): ω.floerJetCoeff (fun _ _ ↦ J.toLinearMap.toContinuousLinearMap) (fun _ _ ↦ 0) (fun z x ↦ H z x + c z.1 / 2 * ‖x‖ ^ 2) u z = ω.floerJetCoeff (fun _ _ ↦ J.toLinearMap.toContinuousLinearMap) (fun _ _ ↦ 0) H u z - c z.1 • fst ℝ E (E × E)
+
+Current description:
+**A quadratic Hamiltonian shifts the Floer jet coefficient.** Let $E$ be a finite-dimensional real inner product space, $\omega$ a symplectic form on $E$, $J$ a linear almost complex structure on $E$, and $H:\mathbb R^2\times E\to\mathbb R$ a family of Hamiltonians, written $H_z(x)=H(z,x)$. Suppose $\omega(v,Jw)=\langle v,w\rangle$ for all $v,w\in E$. Fix $u:\mathbb R^2\to E$ and $z=(s,t)\in\mathbb R^2$. Assume that $H_z$ is differentiable everywhere on $E$ and that its Hamiltonian vector field $X_{H_z}$, defined by $\omega(X_{H_z},\cdot)=dH_z$, is differentiable at $u(z)$. For any $c:\mathbb R\to\mathbb R$, put $\widetilde H_{(s',t')}(x)=H_{(s',t')}(x)+\tfrac{c(s')}{2}\|x\|^2$. With the continuous linear endomorphism $J$ held constant and the $s$-Hamiltonian zero, the linearized Floer jet coefficient at $z$ along $u$ for the $t$-Hamiltonian $\widetilde H$ equals the corresponding coefficient for $H$ minus $c(s)$ times the projection $(v,a,b)\mapsto v$. Here the coefficient for a $t$-Hamiltonian $G$ is the map $(v,a,b)\mapsto a+Jb-J\,dX_{G_z}(u(z))[v]$, with Fréchet derivatives taken to be zero where they do not exist.
+
+Answer:
+<sheet>
+R1, R2, R3, R4 :: $E$ is a finite-dimensional real inner product space
+R5, R6 :: $\omega$ is a symplectic form on $E$, $J$ an almost complex structure on $E$
+R7 :: $H$ gives for each point of $\mathbb R^2$ a real function on $E$; $H_z=H(z,\cdot)$
+R8 :: $\omega(v,Jw)=\langle v,w\rangle$ for all $v,w$
+R9, R10, R13 :: $u:\mathbb R^2\to E$ any map, $z=(s,t)$ a point, $c:\mathbb R\to\mathbb R$ any function
+R11 :: $H_z$ is differentiable on all of $E$, for this $z$ only
+R12 :: the Hamiltonian vector field of $H_z$ is differentiable at the one point $u(z)$
+R14 :: with constant $J$ and first Hamiltonian zero, the jet coefficient at $z$ along $u$ for $H_z(x)+\frac{c(s)}2\|x\|^2$ is the one for $H$ minus $c(s)$ times $(v,a,b)\mapsto v$
+</sheet>
+<entry 1>
+<title>Quadratic shift of a Floer jet coefficient</title>
+<statement>At a point $z=(s,t)\in\mathbb R^2$, the Floer jet coefficients for the Hamiltonian shifted by the quadratic function $\frac{c(s)}{2}\|\cdot\|^2$ and for the original Hamiltonian satisfy $$\mathcal C\bigl(H_z+\tfrac{c(s)}{2}\|\cdot\|^2,u,z\bigr)=\mathcal C(H_z,u,z)-c(s)\operatorname{pr}_1.$$</statement>
+<in_statement>R10, R14</in_statement>
+<in_notation>R1, R2, R3, R4, R5, R6, R7, R9, R13</in_notation>
+<notation>
+$E$ :: finite-dimensional real inner product space
+$\omega$ :: symplectic form on $E$
+$J$ :: almost complex structure on $E$
+$H$ :: family of real-valued functions on $E$ parameterized by $\mathbb R^2$
+$c$ :: real-valued function on $\mathbb R$
+$u$ :: map from $\mathbb R^2$ to $E$
+$\mathcal C$ :: Floer jet coefficient of $\omega$ at $z$ for a Hamiltonian and $u$: $(v,v_s,v_t)\mapsto v_s+Jv_t+Av$ ($A$ zeroth-order part)
+$\operatorname{pr}_1$ :: projection $(v,v_s,v_t)\mapsto v$
+</notation>
+<hypotheses>
+Metric compatibility :: R8 :: The symplectic form and almost complex structure satisfy $\omega(v,Jw)=\langle v,w\rangle$ for all $v,w\in E$.
+Differentiability :: R11, R12 :: The Hamiltonian $H_z$ is differentiable on all of $E$, and its Hamiltonian vector field is differentiable at $u(z)$.
+</hypotheses>
+</entry>
