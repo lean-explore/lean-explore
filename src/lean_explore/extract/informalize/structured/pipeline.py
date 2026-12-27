@@ -202,8 +202,12 @@ class _Run:
             return
         # Failures are quick, so many can end before the first good answer.
         self.unanswered = 0
-        if not await self._is_answering():
+        answered = self._answered()
+        if not await self._is_answering() and self._answered() == answered:
             self.failure = "The provider does not answer"
+
+    def _answered(self) -> int:
+        return self.outcomes.total() - self.outcomes[Outcome.UNANSWERED]
 
     async def _is_answering(self) -> bool:
         try:

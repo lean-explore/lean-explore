@@ -1,5 +1,6 @@
 """Tests for rewriting the long descriptions of a database."""
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -152,6 +153,37 @@ async def test_an_outage_ends_a_run(tmp_path):
     await engine.dispose()
     assert done.outcomes == {Outcome.UNANSWERED: 20} and done.left == 10
     assert done.failure == "The provider does not answer"
+
+
+async def test_a_good_answer_during_the_test_of_a_provider_counts(tmp_path):
+    """The provider recovered while the test request was failing."""
+
+    class Recovering(FakeRewriter):
+        good = asyncio.Event()
+
+        async def generate(self, prompt):
+            if prompt == "Answer with the word yes.":
+                self.good.set()
+                await asyncio.sleep(0.5)
+                return None
+            if "d00" in prompt or self.good.is_set():
+                await self.good.wait()
+                return await super().generate(prompt)
+            return None
+
+    rows = [
+        make_declaration(
+            f"d{number:02}",
+            informalization=DESCRIPTION,
+            source_text=f"theorem d{number:02} : True",
+        )
+        for number in range(30)
+    ]
+    engine = await create_database(tmp_path / "many.db", rows)
+    done = await rewrite_long_descriptions(engine, Recovering(), max_concurrent=2)
+    await engine.dispose()
+    assert done.outcomes == {Outcome.UNANSWERED: 20, Outcome.REWRITTEN: 10}
+    assert done.failure is None
 
 
 async def test_failures_of_a_provider_that_works_do_not_end_a_run(tmp_path):
