@@ -27,6 +27,10 @@ impl NameSet {
         NameSet(self.0.iter().zip(&other.0).map(|(a, b)| a & !b).collect())
     }
 
+    pub fn within(&self, other: &NameSet) -> NameSet {
+        NameSet(self.0.iter().zip(&other.0).map(|(a, b)| a & b).collect())
+    }
+
     pub fn is_within(&self, other: &NameSet) -> bool {
         self.0.iter().zip(&other.0).all(|(a, b)| a & !b == 0)
     }

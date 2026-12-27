@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Embedding views and decision models no longer lose the statement of a
   declaration whose attribute, doc comment or default value holds a `:=`, such
   as `@[to_additive (attr := simp)]`. The next build embeds the whole view again.
+- Statement contexts no longer lose an instance such as `[∀ i, Group (G i)]`
+  when the file also has a variable named `i`. The next build describes the
+  affected declarations again.
 
 ### Changed
 - `ApiClient` waits 30 seconds for an answer by default instead of 10: a busy

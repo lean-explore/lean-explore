@@ -83,11 +83,15 @@ fn top_level_colon(text: &str, accept: impl Fn(bool) -> bool) -> Option<usize> {
     None
 }
 
-/// Separates the names of a group from its type. A group without a colon has no names.
+/// Separates the names of a group from its type. A group without a colon has no names, and
+/// neither has one whose colon belongs to its type, as in `[∀ i : ι, Group (G i)]`.
 pub fn split_binder(inner: &str) -> (Vec<&str>, &str) {
+    let starts_notation = |word: &str| word == "fun" || word.starts_with(['∀', '∃', 'Π', 'λ']);
     match top_level_colon(inner, |assigns| !assigns) {
-        Some(at) => (words(&inner[..at]).collect(), strip(&inner[at + 1..])),
-        None => (Vec::new(), strip(inner)),
+        Some(at) if !words(&inner[..at]).any(starts_notation) => {
+            (words(&inner[..at]).collect(), strip(&inner[at + 1..]))
+        }
+        _ => (Vec::new(), strip(inner)),
     }
 }
 

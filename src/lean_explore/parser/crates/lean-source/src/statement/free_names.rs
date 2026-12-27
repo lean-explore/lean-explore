@@ -197,6 +197,8 @@ fn read_group<'a>(
     if scan.binding {
         let (names, type_) = split_binder(inner);
         if !names.is_empty() {
+            // `∀ i j (h : i ≤ j), …`: the names before the group are bound in its type.
+            scan.bind();
             read_term(type_, &scan.scope, found, depth);
             scan.scope.extend(names);
             return;
@@ -237,6 +239,7 @@ mod tests {
         check("∀ (n : Fin n), n = n", &[], &["Fin", "n"]);
         check("∀ n : Fin n, n = m", &[], &["Fin", "n", "m"]);
         check("∃ k : Fin m", &[], &["Fin", "m"]);
+        check("∀ i j (h : i ≤ k j), G h", &[], &["k", "G"]);
         check("(n : Nat) = n", &[], &["n", "Nat"]);
         check(
             "∀ n : Fin (f n, g), n = m",

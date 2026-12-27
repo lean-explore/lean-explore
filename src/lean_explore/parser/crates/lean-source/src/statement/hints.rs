@@ -27,7 +27,8 @@ const FOUND_BY_LEAN: &str = "ModelWithCorners";
 
 /// What the binder at one position of a scope is about.
 pub struct BinderFacts {
-    /// Variables that its type mentions.
+    /// Variables that its type mentions. A name that the type binds itself is none:
+    /// `[∀ i, Group (G i)]` does not wait for a section variable `i`.
     pub needs: NameSet,
     /// The names it declares.
     pub names: NameSet,
@@ -47,13 +48,15 @@ impl BinderFacts {
         let facts = |binder: &Binder| {
             // Keys grow in the order of declaration.
             let mut shadowed = false;
-            mentioned_names(&binder.type_, |name| {
+            let mut needs = variables.set([]);
+            free_names(&binder.type_, &[], &mut |name| {
                 shadowed |= declared.get(name).is_some_and(|key| *key > binder.key);
+                variables.mark(name, &mut needs);
             });
             BinderFacts {
-                needs: mentioned(&binder.type_, variables),
+                subject: subject(&binder.type_, variables).within(&needs),
+                needs,
                 names: variables.set(binder.names.iter().map(String::as_str)),
-                subject: subject(&binder.type_, variables),
                 shadowed,
             }
         };
