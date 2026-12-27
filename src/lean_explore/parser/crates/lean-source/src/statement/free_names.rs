@@ -116,7 +116,7 @@ struct Scan<'a, 'b> {
     scope: &'b mut Bound<'a>,
     /// How many of them were bound where the region starts.
     outer: usize,
-    /// How many were bound at the first `let` since the last `;`.
+    /// How many were bound at the first `let` of the region.
     at_let: Option<usize>,
     /// How many were bound at each `if` whose `else` is still to come.
     at_ifs: Vec<usize>,
@@ -132,6 +132,14 @@ struct Scan<'a, 'b> {
 impl Scan<'_, '_> {
     fn bind(&mut self) {
         self.scope.extend(self.introduced.drain(..));
+    }
+
+    /// Forgets what was bound since an `if`, when there was one.
+    fn end_branch(&mut self, length: Option<usize>) {
+        if let Some(length) = length {
+            self.scope.truncate(length);
+            self.at_let = self.at_let.map(|at_let| at_let.min(length));
+        }
     }
 
     /// Handles a character that is neither a name, a bracket nor a space.
@@ -152,7 +160,7 @@ impl Scan<'_, '_> {
             // So does the end of the value in `let f := fun n => n; f n`. A `let` inside the
             // value can end with its line, so which one ends here is not known: rather a
             // variable too many than one that is missing.
-            if let Some(length) = self.at_let.take() {
+            if let Some(length) = self.at_let {
                 self.scope.truncate(length);
             }
         }
@@ -214,10 +222,10 @@ fn read_term<'a>(
             } else if name == "then" {
                 // What the condition binds is not bound in the branches.
                 let length = scan.at_ifs.last().copied();
-                scan.scope.truncate(length.unwrap_or(usize::MAX));
+                scan.end_branch(length);
             } else if name == "else" {
                 let length = scan.at_ifs.pop();
-                scan.scope.truncate(length.unwrap_or(usize::MAX));
+                scan.end_branch(length);
             } else if !scan.scope.contains(first) {
                 found(name);
                 found(first);
@@ -343,6 +351,13 @@ mod tests {
         check("∀ x, x = y ∧ (a; x = b)", &[], &["y", "a", "b"]);
         let layout = "let g := fun n => \n let a := n + 1\n a\n ; g n";
         check(layout, &[], &["g", "a", "n"]);
+        check(
+            "let f := let y := 0; fun m => m; f m",
+            &[],
+            &["f", "y", "m"],
+        );
+        let branch = "if ∃ x, let y := x\n y then let f := fun m => m; f m else 0";
+        check(branch, &[], &["y", "f", "m"]);
         check("if p then ∀ n, n = n else n = m", &[], &["p", "n", "m"]);
         check(
             "∀ x, if ∃ y, y = x then y else if q then x else z",
