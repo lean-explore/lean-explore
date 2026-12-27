@@ -113,13 +113,15 @@ class Described:
         given_up: Declarations left out because earlier runs asked too often.
         failure: Why the model stopped answering, if it did.
         rewritten: Long descriptions that a second pass put in the structured
-            form. The others stay paragraphs, which is no failure.
+            form. The others stay paragraphs.
+        rewrite_failure: Why that pass did not get through, if it did not.
     """
 
     sent: int = 0
     given_up: int = 0
     failure: str | None = None
     rewritten: int = 0
+    rewrite_failure: str | None = None
 
 
 @dataclass
@@ -394,15 +396,24 @@ async def _rewrite(
     options: InformalizeOptions,
     generator: TextGenerator | None,
     names: set[str],
-) -> int:
-    """Rewrite the long ones among new descriptions; return how many were."""
+) -> tuple[int, str | None]:
+    """Rewrite the long ones among new descriptions.
+
+    Returns:
+        How many were rewritten, and why not all were tried, if so. The
+        descriptions are complete without this, so no failure ends the build.
+    """
     if not options.rewrite_long or generator is None:
-        return 0
+        return 0, None
     workers = min(options.max_concurrent, _MAX_REWRITES_AT_ONCE)
-    done = await rewrite_long_descriptions(
-        engine, generator, names=names, max_concurrent=workers
-    )
-    return done.outcomes[Outcome.REWRITTEN]
+    try:
+        done = await rewrite_long_descriptions(
+            engine, generator, names=names, max_concurrent=workers
+        )
+    except Exception as error:
+        logger.exception("The long descriptions were not rewritten")
+        return 0, str(error)
+    return done.outcomes[Outcome.REWRITTEN], done.failure
 
 
 async def describe(
@@ -475,4 +486,4 @@ async def _describe(
         waiting = await _waiting(connection)
         given_up = await exhausted(connection, waiting, options.max_attempts)
     rewritten = await _rewrite(engine, options, generator, requests.asked)
-    return Described(len(requests.asked), len(given_up), failure, rewritten)
+    return Described(len(requests.asked), len(given_up), failure, *rewritten)

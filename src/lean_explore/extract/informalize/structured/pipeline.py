@@ -13,8 +13,9 @@ from collections.abc import Collection, Iterator
 from copy import copy
 from dataclasses import dataclass
 
-from sqlalchemy import func, select, text, update
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy import text, update
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from lean_explore.extract.informalize.structured.entry import (
     is_structured,
@@ -45,10 +46,17 @@ LONG_WORDS = 80
 
 _WRITING_EFFORT, _COMPARING_EFFORT = "medium", "low"
 _ENTRIES_PER_REPORT = 500
+_MAX_UNANSWERED_IN_A_ROW = 20
+"""After so many descriptions without an answer the provider counts as down."""
 
 _CREATE = (
     "CREATE TABLE IF NOT EXISTS description_rewrites ("
     "name TEXT PRIMARY KEY, digest TEXT NOT NULL, outcome TEXT NOT NULL)"
+)
+_LONG = (
+    "SELECT name, informalization, digest FROM declarations "
+    "LEFT JOIN description_rewrites USING (name) "
+    "WHERE length(informalization) > :length ORDER BY id"
 )
 _RECORD = (
     "INSERT INTO description_rewrites (name, digest, outcome) "
@@ -90,34 +98,32 @@ def _digest(description: str) -> str:
 
 
 async def long_descriptions(
-    session: AsyncSession, names: Collection[str] | None = None
+    engine: AsyncEngine,
+    names: Collection[str] | None = None,
+    limit: int | None = None,
 ) -> list[str]:
-    """Return the declarations whose description is long and not yet settled.
+    """Return declarations whose description is long and not yet settled.
 
     Args:
-        session: Session of the database.
+        engine: Engine of the working database.
         names: The declarations to choose from; None chooses from all.
+        limit: Most declarations to return; None sets no limit.
     """
-    await session.execute(text(_CREATE))
-    settled = dict(
-        (await session.execute(text("SELECT name, digest FROM description_rewrites")))
-        .tuples()
-        .all()
-    )
-    rows = await session.execute(
-        select(Declaration.name, Declaration.informalization)
-        .where(func.length(Declaration.informalization) > 2 * LONG_WORDS)
-        .order_by(Declaration.id)
-    )
-    chosen = []
-    for name, description in rows.tuples():
-        if names is not None and name not in names or description is None:
-            continue
-        if word_count(without_title(description)) <= LONG_WORDS:
-            continue
-        if not is_structured(description) and settled.get(name) != _digest(description):
-            chosen.append(name)
-    await session.commit()
+    async with engine.begin() as connection:
+        await connection.execute(text(_CREATE))
+    chosen: list[str] = []
+    async with engine.connect() as connection:
+        # Read piece by piece: all descriptions together are over a gigabyte.
+        rows = await connection.stream(text(_LONG), {"length": 2 * LONG_WORDS})
+        async for name, description, digest in rows:
+            if limit is not None and len(chosen) >= limit:
+                break
+            if names is not None and name not in names or is_structured(description):
+                continue
+            if word_count(without_title(description)) <= LONG_WORDS:
+                continue
+            if digest != _digest(description):
+                chosen.append(name)
     return chosen
 
 
@@ -125,65 +131,86 @@ async def long_descriptions(
 class _Run:
     """What the workers of a run share."""
 
-    session: AsyncSession
+    engine: AsyncEngine
     library: Library
     models: Models
     waiting: Iterator[str]
     outcomes: Counter[Outcome]
     database: asyncio.Lock
-    """Held while the session is used, which allows one use at a time."""
+    """Held while the database is used: SQLite allows one writer at a time."""
+
+    unanswered: int = 0
+    """How many descriptions in a row got no answer."""
 
     failure: str | None = None
 
     async def _material(self, name: str) -> Material | None:
-        async with self.database:
-            connection = await self.session.connection()
+        async with self.database, self.engine.connect() as connection:
             return await connection.run_sync(
                 lambda sync: gather_material(self.library, sync, name)
             )
 
     async def _store(
         self, material: Material, outcome: Outcome, description: str | None
-    ) -> None:
-        """Record an outcome, with the new description if there is one."""
-        stored = description or material.description
-        async with self.database:
+    ) -> bool:
+        """Record an outcome, with the new description if there is one.
+
+        Returns:
+            Whether the declaration still had the description that was
+            rewritten; if not, nothing is stored.
+        """
+        before = material.description
+        row = {"name": material.name, "digest": _digest(before), "outcome": outcome}
+        async with self.database, self.engine.begin() as connection:
             if description:
-                await self.session.execute(
+                row["digest"] = _digest(description)
+                changed = await connection.execute(
                     update(Declaration)
                     .where(Declaration.name == material.name)
+                    .where(Declaration.informalization == before)
+                    .where(Declaration.source_text == material.source)
                     .values(informalization=description)
                 )
-            row = {"name": material.name, "digest": _digest(stored), "outcome": outcome}
-            await self.session.execute(text(_RECORD), row)
-            await self.session.commit()
+                if not changed.rowcount:
+                    return False
+            await connection.execute(text(_RECORD), row)
+        return True
 
     async def _rewrite(self, name: str) -> Outcome:
         material = await self._material(name)
         if material is None:
-            return Outcome.UNANSWERED
+            return Outcome.UNSETTLED
         outcome, entry = await rewrite(self.models, material)
-        if outcome is not Outcome.UNANSWERED:
-            description = entry.as_markdown() if entry else None
-            await self._store(material, outcome, description)
+        if outcome is Outcome.UNANSWERED:
+            return outcome
+        description = entry.as_markdown() if entry else None
+        if not await self._store(material, outcome, description):
+            logger.warning("%s changed while it was described; left as it is", name)
+            return Outcome.UNSETTLED
         return outcome
 
+    def _count(self, outcome: Outcome) -> None:
+        self.outcomes[outcome] += 1
+        if self.outcomes.total() % _ENTRIES_PER_REPORT == 0:
+            logger.info("Rewriting: %s", _summary(self.outcomes))
+        self.unanswered = self.unanswered + 1 if outcome is Outcome.UNANSWERED else 0
+        if self.unanswered >= _MAX_UNANSWERED_IN_A_ROW:
+            self.failure = "The provider does not answer"
+
     async def work(self) -> None:
-        """Rewrite descriptions until none is left or the provider ends the run."""
-        for name in self.waiting:
-            if self.failure:
-                return
+        """Rewrite descriptions until none is left or something ends the run."""
+        while not self.failure and (name := next(self.waiting, None)):
             try:
-                outcome = await self._rewrite(name)
+                self._count(await self._rewrite(name))
             except ProviderConfigurationError as error:
                 self.failure = str(error)
-                return
+            except SQLAlchemyError as error:
+                # Going on would pay for texts that cannot be stored.
+                logger.exception("The database failed at %s", name)
+                self.failure = f"The database failed: {error}"
             except Exception:
                 logger.exception("The description of %s was not rewritten", name)
-                outcome = Outcome.UNANSWERED
-            self.outcomes[outcome] += 1
-            if self.outcomes.total() % _ENTRIES_PER_REPORT == 0:
-                logger.info("Rewriting: %s", _summary(self.outcomes))
+                self._count(Outcome.UNSETTLED)
 
 
 def _summary(outcomes: Counter[Outcome]) -> str:
@@ -217,15 +244,15 @@ async def rewrite_long_descriptions(
         _with_effort(generator, _WRITING_EFFORT),
         _with_effort(generator, _COMPARING_EFFORT),
     )
-    async with AsyncSession(engine, expire_on_commit=False) as session:
-        chosen = (await long_descriptions(session, names))[:limit]
-        logger.info("Rewriting %d long descriptions", len(chosen))
-        if not chosen:
-            return Rewritten(Counter())
-        library = await (await session.connection()).run_sync(Library.load)
-        run = _Run(session, library, models, iter(chosen), Counter(), asyncio.Lock())
-        workers = range(min(max_concurrent, len(chosen)))
-        await asyncio.gather(*(run.work() for _ in workers))
+    chosen = await long_descriptions(engine, names, limit)
+    logger.info("Rewriting %d long descriptions", len(chosen))
+    if not chosen:
+        return Rewritten(Counter())
+    async with engine.connect() as connection:
+        library = await connection.run_sync(Library.load)
+    run = _Run(engine, library, models, iter(chosen), Counter(), asyncio.Lock())
+    workers = range(min(max_concurrent, len(chosen)))
+    await asyncio.gather(*(run.work() for _ in workers))
     logger.info("Rewriting ended: %s", _summary(run.outcomes))
     if run.failure:
         logger.warning("Rewriting stopped early: %s", run.failure)

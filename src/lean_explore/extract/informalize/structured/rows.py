@@ -38,7 +38,16 @@ class Row:
 
 def without_comments(code: str) -> str:
     """Remove block comments and line comments."""
-    return re.sub(r"--[^\n]*", "", re.sub(r"/-[\s\S]*?-/", "", code))
+    kept, position = [], 0
+    while (start := code.find("/-", position)) >= 0:
+        # Searched for once: a package can hold any number of openings that
+        # nothing closes.
+        end = code.find("-/", start + 2)
+        if end < 0:
+            break
+        kept.append(code[position:start])
+        position = end + 2
+    return re.sub(r"--[^\n]*", "", "".join(kept) + code[position:])
 
 
 def _group_end(text: str, start: int) -> int:

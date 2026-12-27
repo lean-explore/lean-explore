@@ -10,6 +10,7 @@ from lean_explore.extract.informalize.structured.rows import (
     named_rows,
     render_sheet,
     split_rows,
+    without_comments,
 )
 from tests.extract.informalize.structured.helpers import DESCRIPTION, DRAFT
 
@@ -52,7 +53,7 @@ def test_row_numbers_and_ranges_are_read():
 def test_rules_find_what_is_not_said():
     """An assumption without its word, a row without a place, a lost iff."""
     entry = read_entry(DRAFT, DESCRIPTION)
-    material = Material("Orbit.dense", DESCRIPTION, CODE, split_rows(CODE), "")
+    material = Material("Orbit.dense", DESCRIPTION, CODE, CODE, split_rows(CODE), "")
     text = entry.as_text().replace("compact", "")
     found = check_by_rule(entry, text, material, is_first=True)
     assert found[0] == ('Row R5 ([CompactSpace X]): the entry nowhere says "compact".')
@@ -67,3 +68,12 @@ def test_lost_qualifiers_are_reported():
     assert lost_qualifiers(before, "$U$ is relatively open and $f \\ge 0$.") == []
     (found,) = lost_qualifiers(before, "Let $U$ be an open set and $f\\ge 0$.")
     assert 'The word "relatively" is gone' in found
+
+
+def test_comments_are_removed_in_linear_time():
+    """A found package can hold any number of openings that nothing closes."""
+    assert without_comments("a /- b /- c -/ d -/ e -- f\ng") == "a  d -/ e \ng"
+    assert without_comments("a /-/ b -/ c") == "a  c"
+    # Looking for the end again at each opening would take minutes.
+    hostile = 'def a := "' + "/-a" * 300_000 + '"'
+    assert without_comments(hostile) == hostile

@@ -1,5 +1,7 @@
 """Tests for rewriting the long descriptions of a database."""
 
+from types import SimpleNamespace
+
 import pytest
 from sqlalchemy import text
 
@@ -10,11 +12,17 @@ from lean_explore.extract.informalize.structured import (
 from lean_explore.extract.informalize.structured.library import Library
 from lean_explore.extract.informalize.structured.material import gather_material
 from lean_explore.models import InformalizationInput, StatementContext
-from lean_explore.util.openrouter_spending import Spending
-from lean_explore.util.text_generation import ProviderConfigurationError
-from tests.extract.builders import create_database, load_by_name, make_declaration
+from lean_explore.util.openrouter_spending import LIMIT_VARIABLE
+from lean_explore.util.text_generation import OpenRouterGenerator
+from tests.extract.builders import (
+    create_database,
+    llm_response,
+    load_by_name,
+    make_declaration,
+)
 from tests.extract.informalize.structured.helpers import (
     DESCRIPTION,
+    DRAFT,
     FAULT,
     REWRITTEN,
     FakeRewriter,
@@ -50,6 +58,28 @@ def declarations() -> list:
             "Flow.Minimal", source_text="structure Minimal where\n  dense : True"
         ),
     ]
+
+
+class PricedRewriter:
+    """An OpenRouter client whose every answer costs ten cents."""
+
+    def __init__(self):
+        """Start with no requests."""
+        self.model = FakeRewriter()
+        self.asked: list[dict] = []
+
+    @property
+    def sent(self) -> int:
+        """How many requests were paid for."""
+        return len(self.asked)
+
+    async def generate(self, **request):
+        """Answer one request."""
+        self.asked.append(request)
+        answer = await self.model.generate(request["messages"][0]["content"])
+        response = llm_response(answer)
+        response.usage = SimpleNamespace(cost=0.1)
+        return response
 
 
 @pytest.fixture
@@ -92,7 +122,7 @@ async def test_named_declarations_and_a_limit_restrict_a_run(engine):
 
 async def test_a_paragraph_that_stays_is_asked_for_again_once_it_changes(engine):
     """What could not be settled is not paid for every time."""
-    unsettled = {"check": [FAULT], "repair": [None]}
+    unsettled = {"check": [FAULT], "repair": [DRAFT]}
     done = await rewrite_long_descriptions(engine, FakeRewriter(**unsettled))
     assert done.outcomes == {Outcome.UNSETTLED: 2}
     assert (await descriptions(engine))["Orbit.first"] == DESCRIPTION
@@ -109,6 +139,54 @@ async def test_a_paragraph_that_stays_is_asked_for_again_once_it_changes(engine)
     assert done.outcomes == {Outcome.REWRITTEN: 1}
 
 
+async def test_an_outage_ends_a_run(tmp_path):
+    """Each description costs a wait, and a build waits for the run."""
+    rows = [
+        make_declaration(f"d{number}", informalization=DESCRIPTION)
+        for number in range(30)
+    ]
+    engine = await create_database(tmp_path / "many.db", rows)
+    done = await rewrite_long_descriptions(
+        engine, FakeRewriter(write=[None]), max_concurrent=1
+    )
+    await engine.dispose()
+    assert done.outcomes == {Outcome.UNANSWERED: 20} and done.left == 10
+    assert done.failure == "The provider does not answer"
+
+
+async def test_a_declaration_that_changes_meanwhile_keeps_its_new_text(engine):
+    """The answer is about what the declaration was."""
+
+    class Slow(FakeRewriter):
+        async def generate(self, prompt):
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text("UPDATE declarations SET source_text = 'new'")
+                )
+            return await super().generate(prompt)
+
+    names = {"Orbit.first"}
+    await rewrite_long_descriptions(engine, Slow(), names=names)
+    assert (await descriptions(engine))["Orbit.first"] == DESCRIPTION
+    done = await rewrite_long_descriptions(engine, FakeRewriter(), names=names)
+    assert done.outcomes == {Outcome.REWRITTEN: 1}
+
+
+async def test_a_text_that_cannot_be_stored_ends_a_run(engine):
+    """Going on would pay for more of them."""
+    async with engine.begin() as connection:
+        await connection.execute(
+            text(
+                "CREATE TRIGGER full BEFORE UPDATE ON declarations "
+                "BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+            )
+        )
+    model = FakeRewriter()
+    done = await rewrite_long_descriptions(engine, model, max_concurrent=1)
+    assert "disk full" in done.failure and done.left == 2
+    assert model.asked.count("write") == 1
+
+
 async def test_no_answer_leaves_the_description_for_another_run(engine):
     """An outage settles nothing."""
     done = await rewrite_long_descriptions(engine, FakeRewriter(write=[None]))
@@ -117,20 +195,29 @@ async def test_no_answer_leaves_the_description_for_another_run(engine):
     assert done.outcomes == {Outcome.REWRITTEN: 2}
 
 
-async def test_the_spending_limit_ends_a_run_and_keeps_what_is_done(engine):
-    """What was rewritten before is stored, and the rest is left."""
+async def test_the_spending_limit_ends_a_run_and_keeps_what_is_done(
+    engine, monkeypatch
+):
+    """Writer and comparer share one limit, with what was spent before."""
+    monkeypatch.setenv(LIMIT_VARIABLE, "0.65")
+    client = PricedRewriter()
+    generator = OpenRouterGenerator("some/model", "none", client=client)
+    await generator.generate("What the first pass asks")
+    done = await rewrite_long_descriptions(engine, generator, max_concurrent=1)
+    # Seven requests at ten cents: one before, three for each description.
+    assert done.outcomes == {Outcome.REWRITTEN: 2} and client.sent == 7
+    assert generator.spending.dollars == pytest.approx(0.7)
+    efforts = [request["extra_body"]["reasoning"]["effort"] for request in client.asked]
+    assert sorted(efforts[1:4]) == ["low", "medium", "medium"]
 
-    class Limited(FakeRewriter):
-        spending = Spending(limit=1.0)
 
-        async def generate(self, prompt):
-            if len(self.prompts) == 3:
-                raise ProviderConfigurationError("Spent $1.00")
-            return await super().generate(prompt)
-
-    done = await rewrite_long_descriptions(engine, Limited(), max_concurrent=1)
-    assert done.outcomes == {Outcome.REWRITTEN: 1}
-    assert (done.left, done.failure) == (1, "Spent $1.00")
+async def test_the_limit_leaves_the_rest_for_another_run(engine, monkeypatch):
+    """What was rewritten before is stored."""
+    monkeypatch.setenv(LIMIT_VARIABLE, "0.25")
+    generator = OpenRouterGenerator("some/model", client=PricedRewriter())
+    done = await rewrite_long_descriptions(engine, generator, max_concurrent=1)
+    assert done.outcomes == {Outcome.REWRITTEN: 1} and done.left == 1
+    assert "allows" in done.failure
     stored = await descriptions(engine)
     assert [stored["Orbit.first"], stored["Orbit.second"]] == [REWRITTEN, DESCRIPTION]
 

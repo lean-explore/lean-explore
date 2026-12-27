@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import pytest
 
+from lean_explore.extract.daily.builder import describing
 from lean_explore.extract.daily.builder.rewriting import run_rewriting
 from lean_explore.extract.daily.settings import InformalizeOptions
 from lean_explore.extract.daily.versions import read_manifest
@@ -89,6 +90,21 @@ async def test_the_second_pass_is_off_by_default(build_settings):
     model = LongWinded()
     await build(build_settings, 1, model)
     assert stored(build_settings) == [DESCRIPTION] and model.rewriter.asked == []
+
+
+async def test_a_failure_of_the_second_pass_does_not_end_a_build(
+    build_settings, monkeypatch
+):
+    """The descriptions are complete without it; somebody is told."""
+
+    async def fail(*arguments, **options):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(describing, "rewrite_long_descriptions", fail)
+    result = await build(rewriting(build_settings), 1, LongWinded())
+    assert result.status == "built" and result.counts["rewritten"] == 0
+    assert stored(build_settings) == [DESCRIPTION]
+    assert "disk full" in result.problems["long descriptions"]
 
 
 async def test_earlier_descriptions_are_rewritten_on_request(build_settings):

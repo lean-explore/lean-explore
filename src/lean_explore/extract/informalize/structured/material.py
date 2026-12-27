@@ -45,6 +45,9 @@ class Material:
     description: str
     """The present description."""
 
+    source: str
+    """Its source, as stored."""
+
     code: str
     rows: list[Row]
     text: str
@@ -183,4 +186,4 @@ def gather_material(
     notes = reading_notes(code + quoted + named + _own_definitions(entry, direct))
     text += "\n\nHow to read the code (reliable):\n"
     text += "\n".join(f"- {note}" for note in notes)
-    return Material(name, entry.description, code, split_rows(code), text)
+    return Material(name, entry.description, entry.source, code, split_rows(code), text)

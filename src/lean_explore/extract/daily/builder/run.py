@@ -161,6 +161,11 @@ class _Run:
             found["descriptions"] = (
                 f"The model did not describe everything: {self.described.failure}"
             )
+        if self.described.rewrite_failure:
+            found["long descriptions"] = (
+                "Some long descriptions stay paragraphs, as rewriting them "
+                f"stopped early: {self.described.rewrite_failure}"
+            )
         return found
 
 

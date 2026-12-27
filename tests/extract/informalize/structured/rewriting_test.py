@@ -18,7 +18,9 @@ from tests.extract.informalize.structured.helpers import (
 )
 
 CODE = "theorem Orbit.dense (X : Type) (h : Minimal T) : Dense (orbit T)"
-MATERIAL = Material("Orbit.dense", DESCRIPTION, CODE, split_rows(CODE), "Lean code")
+MATERIAL = Material(
+    "Orbit.dense", DESCRIPTION, CODE, CODE, split_rows(CODE), "Lean code"
+)
 
 
 async def run(**answers) -> tuple[Outcome, str | None, FakeRewriter]:
@@ -60,10 +62,42 @@ async def test_an_unsettled_description_stays():
     assert model.asked.count("repair") == 2 and model.asked.count("check") == 3
 
 
-async def test_a_draft_that_nobody_checked_is_not_taken():
-    """A checker without an answer is no approval."""
-    outcome, _, _ = await run(check=[None], repair=[DRAFT])
-    assert outcome is Outcome.UNSETTLED
+@pytest.mark.parametrize("kind", ["write", "check", "compare", "repair"])
+@pytest.mark.parametrize(
+    ("answer", "outcome"),
+    [
+        (None, Outcome.UNANSWERED),
+        ("I cannot do the same for none of these.", Outcome.UNSETTLED),
+    ],
+)
+async def test_an_answer_that_cannot_be_read_is_no_approval(kind, answer, outcome):
+    """Each request is repeated, and then the paragraph stays."""
+    answers = {"check": [FAULT], kind: [answer]}
+    ended, text, model = await run(**answers)
+    assert (ended, text) == (outcome, None)
+    assert model.asked.count(kind) == 3
+
+
+async def test_an_answer_in_the_wrong_form_is_asked_for_again():
+    """The next one counts."""
+    outcome, text, model = await run(
+        check=["Let me look.", FAULT, "NONE."], repair=["All mistaken.", DRAFT]
+    )
+    assert (outcome, text) == (Outcome.REWRITTEN, REWRITTEN)
+    assert model.asked.count("check") == 3 and model.asked.count("repair") == 2
+
+
+async def test_a_request_that_fails_is_left_to_its_client_to_repeat():
+    """Repeating it here too would multiply the attempts in an outage."""
+
+    class Down(FakeRewriter):
+        async def generate(self, prompt):
+            await super().generate(prompt)
+            raise TimeoutError
+
+    model = Down()
+    outcome, _ = await rewrite(Models(model, model), MATERIAL)
+    assert outcome is Outcome.UNANSWERED and model.asked == ["write"]
 
 
 @pytest.mark.parametrize(
