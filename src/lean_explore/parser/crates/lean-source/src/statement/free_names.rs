@@ -116,8 +116,10 @@ struct Scan<'a, 'b> {
     scope: &'b mut Bound<'a>,
     /// How many of them were bound where the region starts.
     outer: usize,
-    /// How many were bound at each `let` whose value is being read.
-    lets: Vec<usize>,
+    /// How many were bound at the first `let` since the last `;`.
+    at_let: Option<usize>,
+    /// How many were bound at each `if` whose `else` is still to come.
+    at_ifs: Vec<usize>,
     /// Names of the binder list being read, not yet bound.
     introduced: Vec<&'a str>,
     /// Whether a binder list is being read.
@@ -144,10 +146,13 @@ impl Scan<'_, '_> {
         } else if c == ',' {
             // This comma separates terms: what the first one bound is no longer bound.
             self.scope.truncate(self.outer);
-            self.lets.clear();
+            self.at_let = None;
+            self.at_ifs.clear();
         } else if c == ';' {
-            // So does the end of the value in `let f := fun n => n; f n`.
-            if let Some(length) = self.lets.pop() {
+            // So does the end of the value in `let f := fun n => n; f n`. A `let` inside the
+            // value can end with its line, so which one ends here is not known: rather a
+            // variable too many than one that is missing.
+            if let Some(length) = self.at_let.take() {
                 self.scope.truncate(length);
             }
         }
@@ -179,7 +184,8 @@ fn read_term<'a>(
     let mut scan = Scan {
         scope: bound,
         outer,
-        lets: Vec::new(),
+        at_let: None,
+        at_ifs: Vec::new(),
         introduced: Vec::new(),
         binding: false,
         awaiting_comma: false,
@@ -202,7 +208,16 @@ fn read_term<'a>(
             if scan.binding {
                 scan.introduced.push(name);
             } else if matches!(name, "let" | "have") {
-                scan.lets.push(scan.scope.names.len());
+                scan.at_let.get_or_insert(scan.scope.names.len());
+            } else if name == "if" {
+                scan.at_ifs.push(scan.scope.names.len());
+            } else if name == "then" {
+                // What the condition binds is not bound in the branches.
+                let length = scan.at_ifs.last().copied();
+                scan.scope.truncate(length.unwrap_or(usize::MAX));
+            } else if name == "else" {
+                let length = scan.at_ifs.pop();
+                scan.scope.truncate(length.unwrap_or(usize::MAX));
             } else if !scan.scope.contains(first) {
                 found(name);
                 found(first);
@@ -326,6 +341,14 @@ mod tests {
         );
         check("∀ x, let y := fun n => n; x = n", &[], &["y", "n"]);
         check("∀ x, x = y ∧ (a; x = b)", &[], &["y", "a", "b"]);
+        let layout = "let g := fun n => \n let a := n + 1\n a\n ; g n";
+        check(layout, &[], &["g", "a", "n"]);
+        check("if p then ∀ n, n = n else n = m", &[], &["p", "n", "m"]);
+        check(
+            "∀ x, if ∃ y, y = x then y else if q then x else z",
+            &[],
+            &["y", "q", "z"],
+        );
     }
 
     #[test]
