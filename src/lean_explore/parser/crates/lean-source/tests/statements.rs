@@ -115,6 +115,43 @@ fn a_bound_name_is_not_the_variable() {
 }
 
 #[test]
+fn an_instance_does_not_wait_for_the_names_it_binds() {
+    let variables = "{ι : Type*} (i n : ι) (G : ι → Type*) [∀ i, Group (G i)] [Finite n]";
+    let expected = "{ι : Type*} (G : ι → Type*) [∀ i, Group (G i)]";
+    assert_eq!(used(variables, "theorem t : Nonempty (∀ j, G j)"), expected);
+    // The colon after a bound name does not make it the name of the instance.
+    let typed = "{ι : Type*} {i : ι} (G : ι → Type*) [∀ i : ι, Group (G i)] [Act fun i : ι ↦ G i]";
+    let all = typed.replace("{i : ι} ", "");
+    assert_eq!(used(typed, "theorem t : Nonempty (∀ j, G j)"), all);
+    assert_eq!(used(typed, "theorem t : i = i"), "{ι : Type*} {i : ι}");
+    let own = "theorem t [∀ i : ι, Finite (H i)] : i = i";
+    assert_eq!(used(typed, own), "{ι : Type*} {i : ι}");
+    let pairs = "{i : Nat} (G : Nat → Type) [∀ i j (h : i ≤ j), Act (G j) (G i)]";
+    let all = pairs.replace("{i : Nat} ", "");
+    assert_eq!(used(pairs, "theorem t : Nonempty (G 0)"), all);
+    // It is no assumption on the variable `i` either.
+    let theorem = "theorem t : i = i";
+    assert_eq!(used(variables, theorem), "{ι : Type*} (i : ι)");
+    assert!(hints(&format!("variable {variables}"), theorem).is_empty());
+    // Declaring `i` again does not hide the instance from the hints.
+    let scope = "variable (G : Nat → Type) (H : Type) [∀ i, Act H (G i)]\nvariable (i : Nat)";
+    let shown = hints(scope, "theorem t : Nonempty (G 0)");
+    assert_eq!(shown, [format!("{ALSO} (H : Type) [∀ i, Act H (G i)]")]);
+}
+
+#[test]
+fn a_type_that_binds_many_names_is_read_in_linear_time() {
+    // Copying the names bound so far at each of them would take minutes.
+    let many: String = (0..200_000).map(|at| format!("(x{at} : Nat) ")).collect();
+    let binders = format!("(h : ∀ {many}, True)");
+    assert_eq!(used(&binders, "theorem t : True"), "");
+    let shown = last(&format!(
+        "variable (n : Nat)\ntheorem t {many} : x0 = n := foo"
+    ));
+    assert!(shown.starts_with("variable (n : Nat)\n"));
+}
+
+#[test]
 fn include_and_omit() {
     let scope = "variable {α : Type*} (a b : α) (h : a = b)\n";
     let include = format!("{scope}include h\n");

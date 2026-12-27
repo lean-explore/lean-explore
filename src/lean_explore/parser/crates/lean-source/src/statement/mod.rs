@@ -23,7 +23,7 @@ mod variables;
 
 use crate::{Decl, DeclKind, Parsed, Span};
 use binders::{Binder, binder_groups, split_binder, split_signature};
-use free_names::free_names;
+use free_names::{Bound, free_names};
 use scope::{Scope, ScopeAt, visit_scopes};
 use std::rc::Rc;
 use text::strip;
@@ -129,14 +129,14 @@ fn used_binders(scope: &Scope, signature: &str, body: &str) -> Vec<Binder> {
     // A declaration's own binders hide section variables of the same name, but only from
     // where they are bound.
     let (binders, type_) = split_signature(signature);
-    let mut bound = Vec::new();
+    let mut bound = Bound::default();
     for (_, inner) in binder_groups(binders) {
         let (names, binder_type) = split_binder(inner);
-        free_names(binder_type, &bound, &mut mark);
+        free_names(binder_type, &mut bound, &mut mark);
         bound.extend(names);
     }
-    free_names(type_, &bound, &mut mark);
-    free_names(body, &bound, &mut mark);
+    free_names(type_, &mut bound, &mut mark);
+    free_names(body, &mut bound, &mut mark);
     let mut instances = vec![false; scope.binders.len()];
     let mut changed = true;
     while changed {

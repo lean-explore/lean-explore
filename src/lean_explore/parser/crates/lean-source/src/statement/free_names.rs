@@ -8,9 +8,40 @@ use super::text::{
     char_at, cut, first_component, identifier_end, identifiers, mask_strings, words,
 };
 use super::unicode::{is_space, is_word};
+use std::collections::HashMap;
 
 /// Brackets nested deeper than this are not read: no written statement is.
 const MAX_DEPTH: usize = 400;
+
+/// The names bound at a point of a text, in the order of binding.
+#[derive(Default)]
+pub struct Bound<'a> {
+    names: Vec<&'a str>,
+    /// How often each name is bound: a type can list any number of them.
+    counts: HashMap<&'a str, usize>,
+}
+
+impl<'a> Bound<'a> {
+    pub fn extend(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        for name in names {
+            self.names.push(name);
+            *self.counts.entry(name).or_default() += 1;
+        }
+    }
+
+    /// Forgets the names bound since there were `length` of them.
+    fn truncate(&mut self, length: usize) {
+        for name in self.names.drain(length.min(self.names.len())..) {
+            if let Some(count) = self.counts.get_mut(name) {
+                *count -= 1;
+            }
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.counts.get(name).is_some_and(|count| *count > 0)
+    }
+}
 
 /// Finds the end of binder notation at an offset: names up to a comma or an arrow are bound.
 fn notation_end(masked: &str, at: usize, c: char) -> Option<usize> {
@@ -23,7 +54,8 @@ fn notation_end(masked: &str, at: usize, c: char) -> Option<usize> {
         'f' if masked[at..].starts_with("fun") => {
             let before = masked[..at].chars().next_back();
             let after = masked[at + 3..].chars().next();
-            (!before.is_some_and(is_word) && !after.is_some_and(is_word)).then_some(at + 3)
+            let goes_on = |c| is_word(c) || matches!(c, '\'' | '!' | '?');
+            (!before.is_some_and(is_word) && !after.is_some_and(goes_on)).then_some(at + 3)
         }
         _ => None,
     }
@@ -79,9 +111,15 @@ fn set_builder_bar(inner: &str) -> Option<usize> {
 }
 
 /// Where the reading of one bracketed region stands.
-struct Scan<'a> {
+struct Scan<'a, 'b> {
     /// Names bound at this point.
-    scope: Vec<&'a str>,
+    scope: &'b mut Bound<'a>,
+    /// How many of them were bound where the region starts.
+    outer: usize,
+    /// How many were bound at the first `let` of the region.
+    at_let: Option<usize>,
+    /// How many were bound at each `if` whose `else` is still to come.
+    at_ifs: Vec<usize>,
     /// Names of the binder list being read, not yet bound.
     introduced: Vec<&'a str>,
     /// Whether a binder list is being read.
@@ -91,13 +129,21 @@ struct Scan<'a> {
     awaiting_comma: bool,
 }
 
-impl<'a> Scan<'a> {
+impl Scan<'_, '_> {
     fn bind(&mut self) {
-        self.scope.append(&mut self.introduced);
+        self.scope.extend(self.introduced.drain(..));
+    }
+
+    /// Forgets what was bound since an `if`, when there was one.
+    fn end_branch(&mut self, length: Option<usize>) {
+        if let Some(length) = length {
+            self.scope.truncate(length);
+            self.at_let = self.at_let.map(|at_let| at_let.min(length));
+        }
     }
 
     /// Handles a character that is neither a name, a bracket nor a space.
-    fn punctuation(&mut self, c: char, ends_binders: bool, outer: &[&'a str]) {
+    fn punctuation(&mut self, c: char, ends_binders: bool) {
         if self.binding {
             // A comma or an arrow ends the list, and so does a predicate such as `∈`.
             self.bind();
@@ -107,8 +153,16 @@ impl<'a> Scan<'a> {
             self.awaiting_comma = false;
         } else if c == ',' {
             // This comma separates terms: what the first one bound is no longer bound.
-            self.scope.clear();
-            self.scope.extend_from_slice(outer);
+            self.scope.truncate(self.outer);
+            self.at_let = None;
+            self.at_ifs.clear();
+        } else if c == ';' {
+            // So does the end of the value in `let f := fun n => n; f n`. A `let` inside the
+            // value can end with its line, so which one ends here is not known: rather a
+            // variable too many than one that is missing.
+            if let Some(length) = self.at_let {
+                self.scope.truncate(length);
+            }
         }
     }
 }
@@ -118,18 +172,28 @@ impl<'a> Scan<'a> {
 ///
 /// Binder notation and set-builder notation bind names to the end of the term they stand
 /// in: the bracketed region, or the next comma that separates terms. A binder's own type is
-/// read before its name is bound. `bound` are the names bound where the term stands.
-pub fn free_names<'a>(text: &'a str, bound: &[&'a str], found: &mut dyn FnMut(&'a str)) {
+/// read before its name is bound. `bound` are the names bound where the term stands; they are
+/// the same afterwards.
+pub fn free_names<'a>(text: &'a str, bound: &mut Bound<'a>, found: &mut dyn FnMut(&'a str)) {
     read_term(text, bound, found, 0);
 }
 
-fn read_term<'a>(text: &'a str, bound: &[&'a str], found: &mut dyn FnMut(&'a str), depth: usize) {
+fn read_term<'a>(
+    text: &'a str,
+    bound: &mut Bound<'a>,
+    found: &mut dyn FnMut(&'a str),
+    depth: usize,
+) {
     if text.is_empty() || depth > MAX_DEPTH {
         return;
     }
     let masked = mask_strings(text);
+    let outer = bound.names.len();
     let mut scan = Scan {
-        scope: bound.to_vec(),
+        scope: bound,
+        outer,
+        at_let: None,
+        at_ifs: Vec::new(),
         introduced: Vec::new(),
         binding: false,
         awaiting_comma: false,
@@ -151,7 +215,18 @@ fn read_term<'a>(text: &'a str, bound: &[&'a str], found: &mut dyn FnMut(&'a str
             let first = first_component(name);
             if scan.binding {
                 scan.introduced.push(name);
-            } else if !scan.scope.contains(&first) {
+            } else if matches!(name, "let" | "have") {
+                scan.at_let.get_or_insert(scan.scope.names.len());
+            } else if name == "if" {
+                scan.at_ifs.push(scan.scope.names.len());
+            } else if name == "then" {
+                // What the condition binds is not bound in the branches.
+                let length = scan.at_ifs.last().copied();
+                scan.end_branch(length);
+            } else if name == "else" {
+                let length = scan.at_ifs.pop();
+                scan.end_branch(length);
+            } else if !scan.scope.contains(first) {
                 found(name);
                 found(first);
             }
@@ -160,25 +235,32 @@ fn read_term<'a>(text: &'a str, bound: &[&'a str], found: &mut dyn FnMut(&'a str
             let end = find_at_depth(&masked, at, angle_step, |_, _, depth| depth == 0);
             let inner = cut(text, next, end);
             if scan.binding {
-                // A pattern, as in `fun ⟨a, b⟩ => …`, binds its names.
-                identifiers(inner, |name| scan.introduced.push(name));
+                // A pattern, as in `fun ⟨a, .mk b c⟩ => …`, binds its names but not those
+                // of constructors.
+                identifiers(inner, |name| {
+                    let start = name.as_ptr() as usize - inner.as_ptr() as usize;
+                    if !inner[..start].ends_with('.') {
+                        scan.introduced.push(name);
+                    }
+                });
             } else {
-                read_term(inner, &scan.scope, found, depth + 1);
+                read_term(inner, scan.scope, found, depth + 1);
             }
             at = after(&masked, end);
         } else if scan.binding && c == ':' {
             // `∀ n : Fin n, …`: the type is read before `n` is bound.
             let end = binder_type_end(&masked, next);
-            read_term(cut(text, next, end), &scan.scope, found, depth + 1);
+            read_term(cut(text, next, end), scan.scope, found, depth + 1);
             scan.bind();
             at = end;
         } else {
             if !is_space(c) {
-                scan.punctuation(c, ends_binders(&masked, at, c), bound);
+                scan.punctuation(c, ends_binders(&masked, at, c));
             }
             at = next;
         }
     }
+    scan.scope.truncate(outer);
 }
 
 /// The offset after the character at `at`.
@@ -190,41 +272,48 @@ fn after(text: &str, at: usize) -> usize {
 fn read_group<'a>(
     inner: &'a str,
     bracket: char,
-    scan: &mut Scan<'a>,
+    scan: &mut Scan<'a, '_>,
     found: &mut dyn FnMut(&'a str),
     depth: usize,
 ) {
     if scan.binding {
         let (names, type_) = split_binder(inner);
         if !names.is_empty() {
-            read_term(type_, &scan.scope, found, depth);
+            // `∀ i j (h : i ≤ j), …`: the names before the group are bound in its type.
+            scan.bind();
+            read_term(type_, scan.scope, found, depth);
             scan.scope.extend(names);
             return;
         }
     }
     let bar = (bracket == '{').then(|| set_builder_bar(inner)).flatten();
     let Some(bar) = bar else {
-        return read_term(inner, &scan.scope, found, depth);
+        return read_term(inner, scan.scope, found, depth);
     };
     let (mut names, mut type_) = split_binder(&inner[..bar]);
     if names.is_empty() {
         (names, type_) = (words(&inner[..bar]).collect(), "");
     }
-    read_term(type_, &scan.scope, found, depth);
-    names.extend_from_slice(&scan.scope);
-    read_term(&inner[bar + 1..], &names, found, depth);
+    read_term(type_, scan.scope, found, depth);
+    let before = scan.scope.names.len();
+    scan.scope.extend(names);
+    read_term(&inner[bar + 1..], scan.scope, found, depth);
+    scan.scope.truncate(before);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::free_names;
+    use super::{Bound, free_names};
     use std::collections::BTreeSet;
 
     fn check(text: &str, bound: &[&str], expected: &[&str]) {
         let mut found = BTreeSet::new();
-        free_names(text, bound, &mut |name| {
+        let mut names = Bound::default();
+        names.extend(bound.iter().copied());
+        free_names(text, &mut names, &mut |name| {
             found.insert(name.to_owned());
         });
+        assert_eq!(names.names, bound, "{text}");
         let expected: BTreeSet<String> = expected.iter().map(|name| name.to_string()).collect();
         assert_eq!(found, expected, "{text}");
     }
@@ -237,6 +326,7 @@ mod tests {
         check("∀ (n : Fin n), n = n", &[], &["Fin", "n"]);
         check("∀ n : Fin n, n = m", &[], &["Fin", "n", "m"]);
         check("∃ k : Fin m", &[], &["Fin", "m"]);
+        check("∀ i j (h : i ≤ k j), G h", &[], &["k", "G"]);
         check("(n : Nat) = n", &[], &["n", "Nat"]);
         check(
             "∀ n : Fin (f n, g), n = m",
@@ -251,7 +341,29 @@ mod tests {
         check("fun x : Nat ↦ x + y", &[], &["Nat", "y"]);
         check("∑ i ∈ s, f i", &[], &["s", "f"]);
         check("∀ x y, ∃ z, x = y ∧ z = w", &[], &["w"]);
-        check("funny fun' x", &[], &["funny", "x"]);
+        check("funny fun' x", &[], &["funny", "fun'", "x"]);
+        check(
+            "let f := fun n : Nat => n; n = m",
+            &[],
+            &["f", "Nat", "n", "m"],
+        );
+        check("∀ x, let y := fun n => n; x = n", &[], &["y", "n"]);
+        check("∀ x, x = y ∧ (a; x = b)", &[], &["y", "a", "b"]);
+        let layout = "let g := fun n => \n let a := n + 1\n a\n ; g n";
+        check(layout, &[], &["g", "a", "n"]);
+        check(
+            "let f := let y := 0; fun m => m; f m",
+            &[],
+            &["f", "y", "m"],
+        );
+        let branch = "if ∃ x, let y := x\n y then let f := fun m => m; f m else 0";
+        check(branch, &[], &["y", "f", "m"]);
+        check("if p then ∀ n, n = n else n = m", &[], &["p", "n", "m"]);
+        check(
+            "∀ x, if ∃ y, y = x then y else if q then x else z",
+            &[],
+            &["y", "q", "z"],
+        );
     }
 
     #[test]
@@ -261,6 +373,7 @@ mod tests {
         check("{x : (α | β) | p (x | y)}", &[], &["α", "β", "p", "y"]);
         check("∃ x, ⟨x, h x⟩ = y", &[], &["h", "y"]);
         check("fun ⟨a, b⟩ => a + b + c", &[], &["c"]);
+        check("fun ⟨.mk a b, c⟩ => mk a b c", &[], &["mk"]);
         check("⟨fun n => n, n⟩", &[], &["n"]);
         check("∀ p : (α × ⟨β, γ⟩), p = q", &[], &["α", "β", "γ", "q"]);
     }

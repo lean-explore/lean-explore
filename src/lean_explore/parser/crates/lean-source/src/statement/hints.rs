@@ -5,7 +5,7 @@
 //! are listed, and so is the local notation of the file that the statement uses.
 
 use super::binders::{Binder, is_closing, is_opening};
-use super::free_names::free_names;
+use super::free_names::{Bound, free_names};
 use super::scope::{Scope, mentioned};
 use super::text::{blank_comments, mask_strings, mentioned_names, normalize, strip};
 use super::unicode::{is_alnum, is_word};
@@ -27,7 +27,8 @@ const FOUND_BY_LEAN: &str = "ModelWithCorners";
 
 /// What the binder at one position of a scope is about.
 pub struct BinderFacts {
-    /// Variables that its type mentions.
+    /// Variables that its type mentions. A name that the type binds itself is none:
+    /// `[∀ i, Group (G i)]` does not wait for a section variable `i`.
     pub needs: NameSet,
     /// The names it declares.
     pub names: NameSet,
@@ -47,13 +48,15 @@ impl BinderFacts {
         let facts = |binder: &Binder| {
             // Keys grow in the order of declaration.
             let mut shadowed = false;
-            mentioned_names(&binder.type_, |name| {
+            let mut needs = variables.set([]);
+            free_names(&binder.type_, &mut Bound::default(), &mut |name| {
                 shadowed |= declared.get(name).is_some_and(|key| *key > binder.key);
+                variables.mark(name, &mut needs);
             });
             BinderFacts {
-                needs: mentioned(&binder.type_, variables),
+                subject: subject(&binder.type_, variables).within(&needs),
+                needs,
                 names: variables.set(binder.names.iter().map(String::as_str)),
-                subject: subject(&binder.type_, variables),
                 shadowed,
             }
         };
@@ -162,9 +165,9 @@ fn used_notations<'s>(notations: &'s [String], shown: &str) -> Vec<&'s str> {
 fn notation_variables(notation: &str, variables: &Variables) -> NameSet {
     let mut found = variables.set([]);
     if let Some((left, right)) = notation.split_once("=>") {
-        let mut parameters = Vec::new();
-        mentioned_names(left, |name| parameters.push(name));
-        free_names(right, &parameters, &mut |name| {
+        let mut parameters = Bound::default();
+        mentioned_names(left, |name| parameters.extend([name]));
+        free_names(right, &mut parameters, &mut |name| {
             variables.mark(name, &mut found)
         });
     }
