@@ -21,7 +21,8 @@
     "window_days": 7,
     "max_generated_in_window": 300000,
     "max_attempts": 3,
-    "max_undescribed_fraction": 0.02
+    "max_undescribed_fraction": 0.02,
+    "rewrite_long": false
   },
   "transfer": {
     "enabled": true,

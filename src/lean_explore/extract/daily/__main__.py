@@ -28,6 +28,7 @@ from typing import NoReturn, TypedDict, TypeVar
 import click
 
 from lean_explore.extract.daily.builder import BuildOptions, BuildResult, run_build
+from lean_explore.extract.daily.builder.rewriting import run_rewriting
 from lean_explore.extract.daily.notify import NOTICES_NAME, Notices, notify
 from lean_explore.extract.daily.publisher import (
     PublishError,
@@ -204,6 +205,26 @@ def _report_build(settings: BuildSettings, result: BuildResult) -> None:
         _end(told, HELD_EXIT_STATUS)
     if not told:
         sys.exit(UNREPORTED_EXIT_STATUS)
+
+
+@main.command()
+@_SETTINGS
+@click.option(
+    "--limit",
+    type=click.IntRange(min=1),
+    required=True,
+    help="Rewrite at most this many descriptions.",
+)
+def rewrite(settings_file: Path, limit: int) -> None:
+    """Put long descriptions of the working database in the structured form."""
+    settings = _load(load_build_settings, settings_file)
+    try:
+        done = asyncio.run(run_rewriting(settings, limit))
+    except ExtractionBusyError as error:
+        logger.warning("%s", error)
+        sys.exit(LOCKED_EXIT_STATUS)
+    outcomes = {each.value: count for each, count in done.outcomes.items()}
+    click.echo(json.dumps({**outcomes, "left": done.left, "failure": done.failure}))
 
 
 @main.command(name="publish")

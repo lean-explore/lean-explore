@@ -59,6 +59,10 @@ class InformalizeOptions:
         max_undescribed_fraction: Largest share of the declarations that may
             lack a description in a version. A build above it is held: the
             working database stays up to date, and no version is made.
+        rewrite_long: Whether a second pass rewrites the long ones among a
+            run's new descriptions into a statement with lists of notation
+            and hypotheses. It costs several times what describing them does,
+            and stops at the same spending limit.
     """
 
     enabled: bool = True
@@ -72,6 +76,7 @@ class InformalizeOptions:
     max_generated_in_window: int | None = 300000
     max_attempts: int = 3
     max_undescribed_fraction: float = 0.02
+    rewrite_long: bool = False
 
     @property
     def resolved_model(self) -> str | None:

@@ -23,9 +23,11 @@ to date either way, and whether a version with that many declarations
 undescribed is made is decided afterwards (see ``run``).
 """
 
+import contextlib
 import hashlib
 import logging
 from collections.abc import Awaitable, Callable, Collection, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 
@@ -36,6 +38,10 @@ from lean_explore.extract.daily.settings import InformalizeOptions
 from lean_explore.extract.informalize.pipeline import (
     generator_for_run,
     informalize_declarations,
+)
+from lean_explore.extract.informalize.structured import (
+    Outcome,
+    rewrite_long_descriptions,
 )
 from lean_explore.extract.update import UpdateSummary
 from lean_explore.util.text_generation import ProviderConfigurationError, TextGenerator
@@ -67,6 +73,9 @@ _CONTROL_PROMPT = (
 
 _CONFIRMED_AT_ONCE = 20
 """Most declarations that one run asks for again to tell who is at fault."""
+
+_MAX_REWRITES_AT_ONCE = 100
+"""Descriptions rewritten at a time; each prompt is long, and hosts slow down."""
 
 Database = AsyncConnection | AsyncSession
 """What a query is run on: a connection, or an update's open transaction."""
@@ -103,11 +112,14 @@ class Described:
         sent: Declarations the model was asked to describe.
         given_up: Declarations left out because earlier runs asked too often.
         failure: Why the model stopped answering, if it did.
+        rewritten: Long descriptions that a second pass put in the structured
+            form. The others stay paragraphs, which is no failure.
     """
 
     sent: int = 0
     given_up: int = 0
     failure: str | None = None
+    rewritten: int = 0
 
 
 @dataclass
@@ -377,6 +389,22 @@ async def _confirm(
     return requests.asked
 
 
+async def _rewrite(
+    engine: AsyncEngine,
+    options: InformalizeOptions,
+    generator: TextGenerator | None,
+    names: set[str],
+) -> int:
+    """Rewrite the long ones among new descriptions; return how many were."""
+    if not options.rewrite_long or generator is None:
+        return 0
+    workers = min(options.max_concurrent, _MAX_REWRITES_AT_ONCE)
+    done = await rewrite_long_descriptions(
+        engine, generator, names=names, max_concurrent=workers
+    )
+    return done.outcomes[Outcome.REWRITTEN]
+
+
 async def describe(
     engine: AsyncEngine,
     options: InformalizeOptions,
@@ -384,6 +412,8 @@ async def describe(
     generator: TextGenerator | None = None,
 ) -> Described:
     """Describe the declarations that have no description, within the limits.
+
+    One model serves every request, so that they share a spending limit.
 
     Args:
         engine: Engine of the working database.
@@ -408,6 +438,29 @@ async def describe(
         raise InformalizationBudgetError(len(wanted), allowed)
     if not wanted:
         return Described(given_up=len(skipped))
+    async with AsyncExitStack() as stack:
+        # A provider that cannot be set up is reported when it is asked.
+        with contextlib.suppress(RuntimeError):
+            generator = await stack.enter_async_context(
+                generator_for_run(
+                    generator,
+                    options.provider,
+                    options.resolved_model,
+                    options.reasoning_effort,
+                )
+            )
+        return await _describe(engine, options, today, generator, wanted, skipped)
+
+
+async def _describe(
+    engine: AsyncEngine,
+    options: InformalizeOptions,
+    today: date,
+    generator: TextGenerator | None,
+    wanted: dict[str, str],
+    skipped: set[str],
+) -> Described:
+    """Ask for the wanted descriptions, and record what came of it."""
     # Counted in full first, so that a run that dies has still been counted.
     number = await _start_requests(engine, today, len(wanted))
     requests = _Requests()
@@ -419,5 +472,7 @@ async def describe(
     attempted = {name: wanted[name] for name in counted}
     await _finish_requests(engine, number, len(requests.asked), attempted)
     async with engine.connect() as connection:
-        given_up = await exhausted(connection, await _waiting(connection), limit)
-    return Described(len(requests.asked), len(given_up), failure)
+        waiting = await _waiting(connection)
+        given_up = await exhausted(connection, waiting, options.max_attempts)
+    rewritten = await _rewrite(engine, options, generator, requests.asked)
+    return Described(len(requests.asked), len(given_up), failure, rewritten)

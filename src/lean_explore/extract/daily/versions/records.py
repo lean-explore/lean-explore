@@ -69,7 +69,8 @@ class Counts(TypedDict, total=False):
       dependencies, and ``newly_described`` ones, with a description that
       version did not have.
     - Of its build: ``sent``, the declarations the model was asked to
-      describe, and ``given_up``, those it is no longer asked for.
+      describe, ``given_up``, those it is no longer asked for, and
+      ``rewritten``, the long descriptions it put in the structured form.
     - Of its indices, once published: ``vectors``, ``names`` and, with an
       additional embedding view, ``view_vectors``.
     """
@@ -83,6 +84,7 @@ class Counts(TypedDict, total=False):
     newly_described: int
     sent: int
     given_up: int
+    rewritten: int
     vectors: int
     names: int
     view_vectors: int

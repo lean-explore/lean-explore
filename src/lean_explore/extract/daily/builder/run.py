@@ -314,6 +314,7 @@ def _make_version(
     counts = describe_database(database, layout.database(state.version))
     counts["sent"] = run.described.sent
     counts["given_up"] = run.described.given_up
+    counts["rewritten"] = run.described.rewritten
     changed = any(
         (
             counts["added"],
