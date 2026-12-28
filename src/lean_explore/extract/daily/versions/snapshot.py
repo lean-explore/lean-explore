@@ -135,6 +135,7 @@ def snapshot_database(database: Path, destination: Path) -> None:
         # The build server's records of its requests are not part of a version.
         copy.execute("DROP TABLE IF EXISTS description_attempts")
         copy.execute("DROP TABLE IF EXISTS description_requests")
+        copy.execute("DROP TABLE IF EXISTS description_rewrites")
         copy.commit()
         embedded = copy.execute(
             "SELECT count(*) FROM declarations "

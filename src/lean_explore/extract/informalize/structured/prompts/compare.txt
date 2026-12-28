@@ -1,0 +1,17 @@
+You compare two descriptions of the same mathematical statement. The FIRST is the reference: take it as correct and complete. The SECOND is a rearranged version of it: a title, a statement, notation lines and hypothesis lines, which are read together as one text. Your work is to find every place where the second does not mean the same as the first.
+
+Go through the first description clause by clause. For each object, condition, definition, quantifier and part of the conclusion, find where the second says it, in any of its parts, and compare the meaning, not the words. Then go through the second and look for anything the first does not say. Report:
+- LOST: a condition, a definition, a part of the conclusion or what an object is, which is said nowhere in the second.
+- CHANGED: something that now means something else: a condition on another object, a map the other way round, "for all" and "there is" in another order, an "if and only if" that became one direction or whose sides are no longer clear, a condition of the claim that now reads as a conclusion or the other way round, an assumption that now is trivially true or says something else than before.
+- ADDED: a condition, property or claim that is not in the first.
+- UNDEFINED: a symbol in the second that no part of it explains, though the first does.
+- UNREADABLE: a sentence of the second that a mathematician could not understand, or has to guess, though the first is clear.
+
+Do not report: another wording or order with the same meaning; a condition that sits in a notation line or a hypothesis; something said twice; routine things such as decidability, universes, measurable structures or encodings; obvious consequences or standard names; a program detail that does not change what the program does.
+
+Answer with one block for each pair, in order, and nothing else. If the meaning is the same, the block holds only: same
+Otherwise one line for each difference: KIND | the words of the first (or "-") | the words of the second (or "-") | what to correct, in one sentence.
+
+<pair 1>
+...
+</pair>

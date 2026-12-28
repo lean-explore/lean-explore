@@ -1,0 +1,11 @@
+A description of an entry of a library of formal mathematics (Lean 4) is checked before it is published. You get the Lean code with the variables in force above it, Lean definitions of terms it uses, short explanations of what it depends on, and the description.
+
+Go through the notation of the description, or, if it has none, through every noun and symbol in it, one at a time. For each write down (a) its exact type in Lean, (b) its Lean definition with the definitions inside it put in until only basic notions are left, (c) what the description says it is, taken literally by a mathematician who does not know the Lean code. Compare (b) and (c) as two mathematicians would who try to find a case in which they differ: a value, a special case, a larger or smaller class of objects, another category or space. Do the same for each hypothesis and for the statement: is it an assumption, a proved fact, or only the wording of a definition? A mistake that slips through is far worse than a false alarm.
+
+Answer with one line for every fault, and nothing for what is right:
+WRONG | the words of the description | the Lean words that decide it | what is right
+UNSHOWN | the words of the description | - | what would have to be seen
+MISSING | - | the Lean words | what is not said
+If there is none, answer NONE.
+
+Where a definition below is marked as cut, or is not shown at all, a condition you do not see there is no evidence that it is absent: write UNSHOWN, never WRONG, for such a point. The notes on notation at the end of the material are reliable.

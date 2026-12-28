@@ -160,6 +160,25 @@ once, with any provider. A provider that answers none of the first few groups
 ends it too, once the groups already in flight have finished. Descriptions
 made before a run ends this way are still written.
 
+### Long descriptions
+
+A paragraph of more than 80 words, a formula counting as one, is hard to read.
+A second pass (`extract/informalize/structured`) rewrites such a description
+into a statement followed by two Markdown lists, `**Notation**` and
+`**Hypotheses**`. The scheduled build runs it when `informalize.rewrite_long`
+is set; the extraction commands do not.
+
+Each description is worked on alone. The model sees the declaration's code
+split into numbered rows, more of the definitions it rests on than the first
+pass shows, and the present description. It says what each row means before it
+writes. Another request then checks the draft against the Lean code, one
+compares it with the present description, and rules look for assumptions that
+are not mentioned. The writer judges what was found and corrects the draft, at
+most twice. If the last check still finds a fault, the paragraph stays.
+
+The new text replaces the old one under the same fingerprint, so it is reused
+like any other description.
+
 ### Providers
 
 | `--informalize-provider` | Sends requests through | Needs | Default model |
