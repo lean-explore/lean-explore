@@ -79,7 +79,12 @@ def test_everything_a_manifest_says_survives_being_read(version):
         "not_fetched": {},
         "left_out": {"demo": "it is broken"},
         "limited": {},
-        "embedding": {"model": "a", "max_seq_length": 512, "dimension": None},
+        "embedding": {
+            "model": "a",
+            "max_seq_length": 512,
+            "dimension": None,
+            "text_version": 2,
+        },
         "adopted": True,
     }
     text = json.dumps(document, indent=2, sort_keys=True) + "\n"

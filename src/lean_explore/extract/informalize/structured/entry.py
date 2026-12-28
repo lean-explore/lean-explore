@@ -17,8 +17,21 @@ is shown, and which a reader that knows it can take apart again::
 import re
 from dataclasses import dataclass
 
-NOTATION_HEADING = "**Notation**"
-HYPOTHESES_HEADING = "**Hypotheses**"
+from lean_explore.util.descriptions import (
+    HYPOTHESES_HEADING,
+    NOTATION_HEADING,
+    is_structured,
+)
+
+__all__ = [
+    "Entry",
+    "Hypothesis",
+    "Notation",
+    "is_structured",
+    "read_entry",
+    "without_title",
+    "word_count",
+]
 
 _COMMON_WORDS = frozenset(
     "that with from this then where which have such let and for each every "
@@ -110,12 +123,6 @@ class Entry:
             lines = [f"- {_one_line(h.text)}" for h in self.hypotheses]
             parts += [HYPOTHESES_HEADING, "\n".join(lines)]
         return "\n\n".join(parts)
-
-
-def is_structured(description: str) -> bool:
-    """Whether a stored description already has one of the two lists."""
-    headings = (NOTATION_HEADING, HYPOTHESES_HEADING)
-    return any(f"\n\n{heading}\n\n- " in description for heading in headings)
 
 
 def without_title(description: str) -> str:

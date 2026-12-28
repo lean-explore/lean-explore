@@ -335,6 +335,9 @@ def test_adoption_beside_an_interrupted_first_publication(servers):
     status, _ = server.run("adopt", server.root.parent / "only", "--as", FIRST)
 
     assert status == 0 and server.links() == (FIRST, None)
+    # Which text its vectors were made from is not known.
+    manifest = read_manifest(version_directory(server.root, FIRST))
+    assert manifest.details["embedding"].text_version == 1
     server.backend.load(FIRST)
     server.settle()
     assert server.links() == (SECOND, FIRST) and server.backend.served == SECOND

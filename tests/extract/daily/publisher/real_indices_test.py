@@ -159,7 +159,7 @@ def test_real_indices_are_built_and_only_new_text_is_embedded(published):
     manifest = read_manifest(version)
     assert "informalization_faiss.index" in manifest.files
     assert manifest.details["embedding"] == EmbeddingRecord(
-        model="fake-a", max_seq_length=512, dimension=16
+        model="fake-a", max_seq_length=512, dimension=16, text_version=2
     )
     with closing(sqlite3.connect(version / "lean_explore.db")) as connection:
         embedded = connection.execute(

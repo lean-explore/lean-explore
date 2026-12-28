@@ -2,7 +2,7 @@
 
 Reads declarations from the database and generates informalization embeddings
 for semantic search. Embeddings from previous extraction databases are reused
-first (keyed by informalization text); only the misses are generated.
+first (keyed by the embedded text); only the misses are generated.
 
 Only each declaration's id and informalization are read, and embeddings are
 written in bulk as the float32 bytes the model produced. While one batch is
@@ -42,6 +42,7 @@ from lean_explore.extract._tasks import cancel_and_wait, finish_if_cancelled, su
 from lean_explore.extract.progress import RateColumn, create_progress
 from lean_explore.models import Declaration
 from lean_explore.util import EmbeddingClient
+from lean_explore.util.descriptions import embedded_text
 from lean_explore.util.device import cuda_devices
 
 __all__ = ["EmbeddingCaches", "RateColumn", "generate_embeddings"]
@@ -98,7 +99,7 @@ async def _rows_needing_embeddings(
         limit: Maximum number of declarations to read (None for all)
 
     Returns:
-        The id and informalization of each declaration needing an embedding.
+        The id and text to embed of each declaration needing an embedding.
     """
     statement = select(_DECLARATIONS.c.id, _DECLARATIONS.c.informalization).where(
         _DECLARATIONS.c.informalization.isnot(None),
@@ -107,7 +108,7 @@ async def _rows_needing_embeddings(
     if limit:
         statement = statement.limit(limit)
     result = await session.execute(statement)
-    return [(row_id, text) for row_id, text in result if text]
+    return [(row_id, embedded_text(text)) for row_id, text in result if text]
 
 
 async def _write_embeddings(
@@ -356,9 +357,7 @@ async def _find_rows(
         The embeddings found in the cache, and the declarations without one.
     """
     rows = await _rows_needing_embeddings(session, limit)
-    hits, remaining = split_cache_hits(
-        rows, caches.by_informalization, key=lambda row: row[1]
-    )
+    hits, remaining = split_cache_hits(rows, caches.by_text, key=lambda row: row[1])
     logger.info(
         "Found %d declarations needing embeddings, %d of them in the cache",
         len(rows),
@@ -419,6 +418,7 @@ async def generate_embeddings(
     embedding_server_url: str | None = None,
     devices: Sequence[str] = (),
     cache_databases: Sequence[Path] | None = None,
+    cache_text_version: int = 1,
 ) -> None:
     """Generate embeddings for all declarations.
 
@@ -439,6 +439,9 @@ async def generate_embeddings(
         cache_databases: The databases to copy embeddings of the same text
             from, in place of every database found under the data and cache
             directories. Empty copies none.
+        cache_text_version: The ``EMBEDDED_TEXT_VERSION`` that their embeddings
+            were made with. With an earlier one, or where it is not known,
+            descriptions with lists are embedded again.
 
     Raises:
         ValueError: If the settings are invalid, the model reports no size or
@@ -449,7 +452,7 @@ async def generate_embeddings(
     logger.info("Discovering existing databases for embedding cache...")
     if cache_databases is None:
         cache_databases = discover_database_files()
-    caches = load_embedding_caches(list(cache_databases))
+    caches = load_embedding_caches(list(cache_databases), cache_text_version)
 
     async with AsyncSession(engine, expire_on_commit=False) as session:
         hits, remaining = await _find_rows(session, limit, caches)

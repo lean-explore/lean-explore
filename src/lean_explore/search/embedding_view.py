@@ -25,6 +25,7 @@ import numpy as np
 
 from lean_explore.search import generations
 from lean_explore.search.statements import statement_text
+from lean_explore.util.descriptions import embedded_text
 
 logger = logging.getLogger(__name__)
 
@@ -32,12 +33,13 @@ EMBEDDING_VIEW_DIRNAME = "embedding_view"
 """Directory of the view, beside the FAISS index, unless configured."""
 
 VIEW_FORMAT = 1
-VIEW_TEXT_VERSION = 3
+VIEW_TEXT_VERSION = 4
 """Raise this when ``view_text`` gives another text for some declaration.
 
-Vectors of an earlier view are reused only if it has the same version. Version 1,
+Vectors of an earlier view are reused only as far as its version allows. Version 1,
 which views do not record, ended a statement at the first ``:=`` anywhere.
-Version 2 still did when there was none outside brackets.
+Version 2 still did when there was none outside brackets. Version 3 differs only
+for descriptions with lists, which it embedded as they are stored.
 """
 
 VIEW_FILES = ("meta.json", "vectors.npy")
@@ -67,7 +69,7 @@ def view_text(
     statement = statement_text(source)[:STATEMENT_LIMIT]
     if view == "formal":
         return f"{name}\n{statement}"
-    return f"{name}\n{statement}\n{informalization or ' '}"
+    return f"{name}\n{statement}\n{embedded_text(informalization or ' ')}"
 
 
 @dataclass(frozen=True)
@@ -121,7 +123,7 @@ def build_embedding_view(
         order = order[known.rows[order] < 0]
     for start in range(0, len(order), batch):
         chunk = order[start : start + batch]
-        rows = np.asarray(encode([texts[i] for i in chunk]), dtype=np.float32)
+        rows = np.asarray(encode([texts[int(i)] for i in chunk]), dtype=np.float32)
         rows /= np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-12)
         if vectors is None:
             vectors = np.zeros((len(texts), rows.shape[1]), dtype=np.float16)
