@@ -11,13 +11,14 @@ from sqlalchemy import Table, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from lean_explore.models import Declaration
+from lean_explore.util.descriptions import embedded_text
 
 logger = logging.getLogger(__name__)
 
 _DECLARATIONS = cast(Table, Declaration.__table__)
 
 PendingRow = tuple[int, str]
-"""A declaration's id and the informalization to embed."""
+"""A declaration's id and the text of its informalization to embed."""
 
 
 async def stored_sizes(session: AsyncSession) -> set[int]:
@@ -37,7 +38,8 @@ async def rows_of_another_size(session: AsyncSession, size: int) -> list[Pending
         column.isnot(None),
         func.length(column) != size,
     )
-    return [(row_id, text) for row_id, text in await session.execute(statement) if text]
+    result = await session.execute(statement)
+    return [(row_id, embedded_text(text)) for row_id, text in result if text]
 
 
 async def clear_unembeddable(session: AsyncSession, size: int) -> None:

@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import Session
 
 from lean_explore.models import Declaration
+from lean_explore.util.descriptions import is_structured
 
 if TYPE_CHECKING:
     from lean_explore.search.embedding_view import KnownVectors
@@ -104,9 +105,9 @@ def _known_vectors(
     except (OSError, ValueError, KeyError) as error:
         logger.warning("Embedding the whole view: %s", error)
         return None
-    made_with = (made.model, made.view, made.max_length, made.text_version)
-    wanted = (model_name, view, EMBEDDING_VIEW_MAX_LENGTH, VIEW_TEXT_VERSION)
-    if made_with != wanted:
+    made_with = (made.model, made.view, made.max_length)
+    wanted = (model_name, view, EMBEDDING_VIEW_MAX_LENGTH)
+    if made_with != wanted or made.text_version not in (3, VIEW_TEXT_VERSION):
         logger.info("Embedding the whole view: the earlier one was made otherwise")
         return None
     rows = _fingerprinted_rows(
@@ -115,7 +116,12 @@ def _known_vectors(
     if len(rows) != len(made) or _fingerprint(rows) != made.fingerprint:
         logger.warning("Embedding the whole view: the earlier one is out of date")
         return None
-    row_of = {_digest(text): row for row, text in enumerate(_view_texts(rows, view))}
+    lists_as_stored = made.text_version == 3
+    row_of = {
+        _digest(text): row
+        for row, text in enumerate(_view_texts(rows, view))
+        if not (lists_as_stored and is_structured(rows[row].informalization or ""))
+    }
     found = np.array([row_of.get(_digest(text), -1) for text in texts], dtype=np.int64)
     logger.info("Reusing %d of %d view vectors", np.sum(found >= 0), len(texts))
     return KnownVectors(made.vectors, found)

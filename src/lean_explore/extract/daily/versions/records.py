@@ -34,11 +34,14 @@ class EmbeddingRecord:
         model: The embedding model.
         max_seq_length: Longest text, in tokens.
         dimension: Length of each vector, or None without any.
+        text_version: The ``EMBEDDED_TEXT_VERSION`` of the texts; the first
+            for a version that does not record it.
     """
 
     model: str
     max_seq_length: int
     dimension: int | None
+    text_version: int = 1
 
 
 class _PackageSource(TypedDict):
@@ -200,6 +203,9 @@ def parse_details(value: object) -> Details:
             ),
             dimension=expect_optional(
                 int, embedding.get("dimension"), "embedding.dimension"
+            ),
+            text_version=expect(
+                int, embedding.get("text_version", 1), "embedding.text_version"
             ),
         )
     if "adopted" in found:

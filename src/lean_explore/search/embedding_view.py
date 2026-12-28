@@ -25,6 +25,7 @@ import numpy as np
 
 from lean_explore.search import generations
 from lean_explore.search.statements import statement_text
+from lean_explore.util.descriptions import embedded_text
 
 logger = logging.getLogger(__name__)
 
@@ -32,12 +33,13 @@ EMBEDDING_VIEW_DIRNAME = "embedding_view"
 """Directory of the view, beside the FAISS index, unless configured."""
 
 VIEW_FORMAT = 1
-VIEW_TEXT_VERSION = 3
+VIEW_TEXT_VERSION = 4
 """Raise this when ``view_text`` gives another text for some declaration.
 
-Vectors of an earlier view are reused only if it has the same version. Version 1,
+Vectors of an earlier view are reused only as far as its version allows. Version 1,
 which views do not record, ended a statement at the first ``:=`` anywhere.
-Version 2 still did when there was none outside brackets.
+Version 2 still did when there was none outside brackets. Version 3 differs only
+for descriptions with lists, which it embedded as they are stored.
 """
 
 VIEW_FILES = ("meta.json", "vectors.npy")
@@ -67,7 +69,7 @@ def view_text(
     statement = statement_text(source)[:STATEMENT_LIMIT]
     if view == "formal":
         return f"{name}\n{statement}"
-    return f"{name}\n{statement}\n{informalization or ' '}"
+    return f"{name}\n{statement}\n{embedded_text(informalization or ' ')}"
 
 
 @dataclass(frozen=True)

@@ -35,6 +35,7 @@ from lean_explore.extract.index import (
     build_text_index,
 )
 from lean_explore.extract.resolve import database_url_for
+from lean_explore.util.descriptions import EMBEDDED_TEXT_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +114,16 @@ def embedding_record(database: Path, settings: PublishSettings) -> EmbeddingReco
         model=settings.resolved_embedding_model,
         max_seq_length=settings.embedding_max_seq_length,
         dimension=lengths[0][0] // 4 if lengths else None,
+        text_version=EMBEDDED_TEXT_VERSION,
     )
+
+
+def _recorded_embedding(live: Path) -> EmbeddingRecord | None:
+    """Return what the live version records of its embeddings, if it does."""
+    try:
+        return read_manifest(live).details.get("embedding")
+    except (OSError, ValueError):
+        return None
 
 
 def reusable_database(settings: PublishSettings, live: Path | None) -> Path | None:
@@ -128,10 +138,7 @@ def reusable_database(settings: PublishSettings, live: Path | None) -> Path | No
     """
     if live is None or not settings.reuse_embeddings:
         return None
-    try:
-        recorded = read_manifest(live).details.get("embedding")
-    except (OSError, ValueError):
-        recorded = None
+    recorded = _recorded_embedding(live)
     made_with = (recorded.model, recorded.max_seq_length) if recorded else None
     wanted = (settings.resolved_embedding_model, settings.embedding_max_seq_length)
     if made_with != wanted:
@@ -168,6 +175,7 @@ async def embed_and_index(
         PublishError: If the embeddings do not share one dimension.
     """
     reused = reusable_database(settings, live)
+    recorded = _recorded_embedding(live) if live else None
     engine = create_async_engine(database_url_for(staging))
     try:
         await generate_embeddings(
@@ -177,6 +185,7 @@ async def embed_and_index(
             max_seq_length=settings.embedding_max_seq_length,
             devices=settings.embedding_devices,
             cache_databases=[reused] if reused else [],
+            cache_text_version=recorded.text_version if recorded else 1,
         )
         record = embedding_record(staging / DATABASE_NAME, settings)
         await build_faiss_indices(engine, output_directory=staging)

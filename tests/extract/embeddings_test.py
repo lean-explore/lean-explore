@@ -48,15 +48,15 @@ class TestEmbeddingCacheLoading:
 
         caches = _load_embedding_caches([first, second])
 
-        assert list(caches.by_informalization) == ["Text A."]
-        assert caches.by_informalization["Text A."] == struct.pack("1f", 1.0)
+        assert list(caches.by_text) == ["Text A."]
+        assert caches.by_text["Text A."] == struct.pack("1f", 1.0)
 
     def test_corrupt_database_is_skipped(self, tmp_path):
         """Unreadable databases are skipped."""
         corrupt = tmp_path / "corrupt.db"
         corrupt.write_text("not a database")
 
-        assert _load_embedding_caches([corrupt]).by_informalization == {}
+        assert _load_embedding_caches([corrupt]).by_text == {}
 
 
 class TestGenerateEmbeddings:
@@ -96,7 +96,7 @@ class TestGenerateEmbeddings:
         assert stored["Raw"].informalization_embedding is None
         assert stored["Done"].informalization_embedding == pytest.approx(CACHED_VECTOR)
 
-    async def test_reuses_embeddings_by_informalization_text(
+    async def test_reuses_embeddings_by_text_text(
         self, tmp_path, previous_runs, embedder
     ):
         """Embeddings of identical text in previous runs are copied, not recomputed."""
@@ -114,6 +114,37 @@ class TestGenerateEmbeddings:
 
         assert embedder.batches == [["About B."]]
         assert stored["A"].informalization_embedding == pytest.approx(CACHED_VECTOR)
+
+    @pytest.mark.parametrize(("version", "embedded"), [(1, 1), (2, 0)])
+    async def test_lists_are_embedded_as_sentences(
+        self, tmp_path, embedder, version, embedded
+    ):
+        """An embedding of the lists as they are stored is not reused."""
+        text = "**A.** B.\n\n**Notation**\n\n- $X$: space"
+        plain, listed = informalized("Plain", "Listed")
+        listed.informalization = text
+        cache = write_database(
+            tmp_path / "earlier.db",
+            [
+                make_declaration(name, informalization=each, embedding=CACHED_VECTOR)
+                for name, each in (("P", "About Plain."), ("L", text))
+            ],
+        )
+
+        stored = await embed_new_database(
+            tmp_path,
+            [plain, listed],
+            cache_databases=[cache],
+            cache_text_version=version,
+        )
+
+        sentences = "**A.** B. Here $X$ is space."
+        assert embedder.batches == [[sentences]] * embedded
+        assert stored["Plain"].informalization_embedding == pytest.approx(CACHED_VECTOR)
+        assert stored["Listed"].informalization_embedding == pytest.approx(
+            fake_vector(sentences) if embedded else CACHED_VECTOR
+        )
+        assert stored["Listed"].informalization == text
 
     async def test_all_cached_creates_no_client(
         self, tmp_path, previous_runs, no_embedder
