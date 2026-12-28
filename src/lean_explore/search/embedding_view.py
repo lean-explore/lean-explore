@@ -123,7 +123,7 @@ def build_embedding_view(
         order = order[known.rows[order] < 0]
     for start in range(0, len(order), batch):
         chunk = order[start : start + batch]
-        rows = np.asarray(encode([texts[i] for i in chunk]), dtype=np.float32)
+        rows = np.asarray(encode([texts[int(i)] for i in chunk]), dtype=np.float32)
         rows /= np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-12)
         if vectors is None:
             vectors = np.zeros((len(texts), rows.shape[1]), dtype=np.float16)
