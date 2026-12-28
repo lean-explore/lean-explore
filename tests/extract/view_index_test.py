@@ -88,20 +88,23 @@ async def test_nothing_changed(tmp_path, embedded):
     np.testing.assert_array_equal(new, old)
 
 
-@pytest.mark.parametrize(("version", "again"), [(3, ["b"]), (4, [])])
+@pytest.mark.parametrize(
+    ("version", "view", "again"),
+    [(3, "combined", ["b"]), (3, "formal", []), (4, "combined", [])],
+)
 async def test_lists_of_the_earlier_text_are_embedded_again(
-    tmp_path, embedded, version, again
+    tmp_path, embedded, version, view, again
 ):
     """Version 3 differs only for descriptions with lists."""
     texts = [("a", "A."), ("b", "B.\n\n**Hypotheses**\n\n- C.")]
-    old = await _build(tmp_path / "old", _rows(texts))
+    old = await _build(tmp_path / "old", _rows(texts), view=view)
     (meta,) = (tmp_path / "old" / "embedding_view").rglob("meta.json")
     meta.write_text(
         json.dumps(json.loads(meta.read_text()) | {"text_version": version})
     )
     embedded.clear()
 
-    new = await _build(tmp_path / "new", _rows(texts), tmp_path / "old")
+    new = await _build(tmp_path / "new", _rows(texts), tmp_path / "old", view=view)
 
     assert embedded == again
     np.testing.assert_array_equal(new, old)

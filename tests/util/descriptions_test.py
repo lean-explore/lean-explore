@@ -5,9 +5,18 @@ import pytest
 from lean_explore.util.descriptions import embedded_text, is_structured
 
 STATEMENT = "**Maximum.** $f$ attains\n\n$$\\sup f.$$"
-NOTATION = "\n\n**Notation**\n\n- $X$: compact space\n- maps $f$: continuous: real"
+NOTATION = """
+
+**Notation**
+
+- $X$: compact space
+- $f : X \\to Y$: continuous: real
+- countably $k$-rectifiable: covered"""
 HYPOTHESES = "\n\n**Hypotheses**\n\n- $X$ is not empty.\n- One\n  more."
-AS_NOTATION = " Here $X$ is compact space; maps $f$ is continuous: real."
+AS_NOTATION = (
+    " Here $X$ is compact space; $f : X \\to Y$ is continuous: real; "
+    "countably $k$-rectifiable is covered."
+)
 AS_HYPOTHESES = " $X$ is not empty. One more."
 
 

@@ -116,7 +116,7 @@ def _known_vectors(
     if len(rows) != len(made) or _fingerprint(rows) != made.fingerprint:
         logger.warning("Embedding the whole view: the earlier one is out of date")
         return None
-    lists_as_stored = made.text_version == 3
+    lists_as_stored = view == "combined" and made.text_version == 3
     row_of = {
         _digest(text): row
         for row, text in enumerate(_view_texts(rows, view))

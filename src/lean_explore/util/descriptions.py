@@ -18,6 +18,9 @@ Only descriptions with lists differ between version 1, which embedded every
 description as it is stored, and version 2.
 """
 
+_LABEL = re.compile(r"\A((?:\$[^$]*\$|[^$:])+): ")
+"""A symbol, with the words of its label and the colon after it."""
+
 _LIST = re.compile(r"\n\n(\*\*(?:Notation|Hypotheses)\*\*)\n\n(?=- )")
 
 
@@ -36,7 +39,7 @@ def embedded_text(description: str) -> str:
     for heading, lines in zip(lists[::2], lists[1::2]):
         entries = [" ".join(entry.split()) for entry in f"\n{lines}".split("\n- ")[1:]]
         if heading == NOTATION_HEADING:
-            meanings = [entry.replace("$: ", "$ is ", 1) for entry in entries]
+            meanings = [_LABEL.sub(r"\1 is ", entry) for entry in entries]
             text += f" Here {'; '.join(meanings)}."
         else:
             text += f" {' '.join(entries)}"
